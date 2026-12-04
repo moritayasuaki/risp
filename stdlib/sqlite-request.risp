@@ -1,0 +1,10 @@
+; Process adapter for plain rustc output. The installed Risp interpreter
+; implements this transport directly against the platform SQLite library.
+(def main () ((path String) (mode String) (sql String) (params String)) (Result U32)
+  (begin
+    (let-ok reply (try-sqlite-transport (list String path mode sql params)))
+    (let status U32 (field reply 0))
+    (drop (if (is-zero status)
+              (write-stdout-bytes (bytes-from-utf8 (field (field reply 1) 0)))
+              (write-stderr-bytes (bytes-from-utf8 (field (field reply 1) 1)))))
+    (ok status)))

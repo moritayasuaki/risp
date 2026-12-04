@@ -1,8 +1,11 @@
 //! Kernel §23. Check proof blocks in source order against a single prepared module.
 //! Bound variables use de Bruijn indices. All semantic terms stored in a context
 //! or signature have already been checked and normalized.
+mod file_contract;
 mod resolve;
-use risp_kernel::{identifier, Error, Kind, Mode, Node, Ready, Result, Tree, Type};
+use risp_kernel::{
+    identifier, Error, Expr, ExprNode, Kind, Mode, Node, Ready, Result, Tree, Type, Value,
+};
 use std::{collections::HashMap, rc::Rc};
 
 type V = Rc<Form>;
@@ -19,6 +22,11 @@ enum Form {
     Core(String),
     // Module identity is implicit: no signature or conversion crosses modules.
     Evidence(String, u32, u32, u32),
+    AffineEvidence(String),
+    FileWriter(String),
+    WriteEvidence(String),
+    WriterFactory(String),
+    FactoryEvidence(String),
     Lam(V),
     App(V, V),
 }
@@ -27,12 +35,19 @@ fn family(name: &str, args: Vec<V>) -> V {
     Rc::new(Form::Family(name.to_owned(), args))
 }
 
+const BUILTIN_FAMILIES: &[&str] = &[
+    "Word",
+    "WordFn",
+    "Returns",
+    "WordAffine",
+    "FileWriter",
+    "WritesText",
+    "WriterFactory",
+    "LogsThenWritesCaptured",
+];
+
 fn error(kind: Kind, tree: &Tree, message: &str) -> Error {
-    Error {
-        kind,
-        offset: tree.start,
-        message: message.to_owned(),
-    }
+    Error::new(kind, tree.start, message.to_owned())
 }
 
 fn name(tree: &Tree) -> Result<&str> {
@@ -48,7 +63,9 @@ fn binder_name(tree: &Tree) -> Result<&str> {
     let n = name(tree)?;
     match n {
         "lf" | "family" | "rule" | "theorem" | "type" | "Pi" | "lam" | "app" | "the" | "core"
-        | "by-run" | "Word" | "WordFn" | "Returns" => {
+        | "by-run" | "by-affine" | "file-writer" | "by-write-file" | "writer-factory"
+        | "by-writer-factory" => Err(error(Kind::FrontError, tree, "reserved LF binder name")),
+        _ if BUILTIN_FAMILIES.contains(&n) => {
             Err(error(Kind::FrontError, tree, "reserved LF binder name"))
         }
         _ => Ok(n),
@@ -104,8 +121,19 @@ impl<'a> Proof<'a> {
             ready,
             public,
             kinds: HashMap::from([
+                ("FileWriter".into(), universe.clone()),
+                (
+                    "WritesText".into(),
+                    Rc::new(Form::Pi(family("FileWriter", vec![]), universe.clone())),
+                ),
+                ("WriterFactory".into(), universe.clone()),
+                (
+                    "LogsThenWritesCaptured".into(),
+                    Rc::new(Form::Pi(family("WriterFactory", vec![]), universe.clone())),
+                ),
                 ("Word".into(), universe.clone()),
                 ("WordFn".into(), universe),
+                ("WordAffine".into(), returns.clone()),
                 ("Returns".into(), returns),
             ]),
             constants: HashMap::new(),
@@ -117,11 +145,11 @@ impl<'a> Proof<'a> {
 
     fn charge(&mut self, depth: usize) -> Result<()> {
         if depth > 256 || self.remaining == 0 {
-            return Err(Error {
-                kind: Kind::Limit,
-                offset: self.offset,
-                message: "Limit(proof): LF checking or conversion budget exhausted".into(),
-            });
+            return Err(Error::new(
+                Kind::Limit,
+                self.offset,
+                "Limit(proof): LF checking or conversion budget exhausted",
+            ));
         }
         self.remaining -= 1;
         Ok(())
@@ -190,7 +218,13 @@ impl<'a> Proof<'a> {
                 self.equal(x, y, d + 1)? && self.equal(a, b, d + 1)?
             }
             (Form::Bound(x), Form::Bound(y)) => x == y,
-            (Form::Core(x), Form::Core(y)) | (Form::Rule(x), Form::Rule(y)) => x == y,
+            (Form::Core(x), Form::Core(y))
+            | (Form::Rule(x), Form::Rule(y))
+            | (Form::AffineEvidence(x), Form::AffineEvidence(y))
+            | (Form::FileWriter(x), Form::FileWriter(y))
+            | (Form::WriteEvidence(x), Form::WriteEvidence(y))
+            | (Form::WriterFactory(x), Form::WriterFactory(y))
+            | (Form::FactoryEvidence(x), Form::FactoryEvidence(y)) => x == y,
             (Form::Word(x), Form::Word(y)) => x == y,
             (Form::Evidence(f, n, m, k), Form::Evidence(g, x, y, j)) => {
                 (f, n, m, k) == (g, x, y, j)
@@ -210,7 +244,7 @@ impl<'a> Proof<'a> {
                     Kind::FrontError,
                     tree,
                     "unexpected string literal in LF",
-                ))
+                ));
             }
             Node::List(_) => {
                 let (h, args) = tree.form()?;
@@ -274,6 +308,19 @@ impl<'a> Proof<'a> {
         }
         let (value, actual) = self.infer(t, ctx, d + 1)?;
         if !self.equal(&actual, expected, d + 1)? {
+            if let Form::Family(head, indices) = &*actual {
+                if let ("WordAffine", [f, a, b]) = (head.as_str(), indices.as_slice()) {
+                    if let (Form::Core(f), Form::Word(a), Form::Word(b)) = (&**f, &**a, &**b) {
+                        return Err(error(
+                            Kind::StaticError,
+                            t,
+                            &format!(
+                                "LF type mismatch: proof establishes (WordAffine (core {f}) {a} {b})"
+                            ),
+                        ));
+                    }
+                }
+            }
             return Err(error(Kind::StaticError, t, "LF type mismatch"));
         }
         Ok(value)
@@ -288,7 +335,7 @@ impl<'a> Proof<'a> {
                     Kind::StaticError,
                     tree,
                     "a view is ineligible for core",
-                ))
+                ));
             }
             None => return Err(error(Kind::FrontError, tree, "unknown executable function")),
         };
@@ -312,6 +359,31 @@ impl<'a> Proof<'a> {
             ));
         }
         Ok(f.to_owned())
+    }
+
+    // Return (a,b) for the function x ↦ a*x+b modulo 2^32. Match the prepared
+    // expression, including its resolved binder identity, never a source spelling.
+    fn affine(&mut self, expr: &Expr, parameter: usize, d: usize) -> Result<(u32, u32)> {
+        self.charge(d)?;
+        match &expr.node {
+            ExprNode::Literal(Value::U32(n)) => return Ok((0, *n)),
+            ExprNode::Place(p, true) if p.root == parameter && p.fields.is_empty() => {
+                return Ok((1, 0));
+            }
+            ExprNode::Primitive(op, args) if op == "add" => {
+                if let [left, right] = args.as_slice() {
+                    let (a, b) = self.affine(left, parameter, d + 1)?;
+                    let (c, e) = self.affine(right, parameter, d + 1)?;
+                    return Ok((a.wrapping_add(c), b.wrapping_add(e)));
+                }
+            }
+            _ => {}
+        }
+        Err(Error::new(
+            Kind::StaticError,
+            expr.offset,
+            "by-affine supports the U32 parameter, word literals and add",
+        ))
     }
 
     fn infer(&mut self, t: &Tree, ctx: &mut Context, d: usize) -> Result<(V, V)> {
@@ -359,6 +431,29 @@ impl<'a> Proof<'a> {
                 Rc::new(Form::Core(self.function(f)?)),
                 family("WordFn", vec![]),
             )),
+            (
+                op @ ("file-writer" | "by-write-file" | "writer-factory" | "by-writer-factory"),
+                [f],
+            ) => self.file_contract(op, f, t),
+            ("by-affine", [fun]) => {
+                let f = self.function(fun)?;
+                let decl = &self.ready.functions()[&f];
+                let (a, b) = self
+                    .affine(&decl.body, decl.signature.params[0].id, d + 1)
+                    .map_err(|mut e| {
+                        e.offset = t.start;
+                        e
+                    })?;
+                let ty = family(
+                    "WordAffine",
+                    vec![
+                        Rc::new(Form::Core(f.clone())),
+                        Rc::new(Form::Word(a)),
+                        Rc::new(Form::Word(b)),
+                    ],
+                );
+                Ok((Rc::new(Form::AffineEvidence(f)), ty))
+            }
             ("by-run", [fun, arg, bound]) => {
                 let f = self.function(fun)?;
                 let n = numeral(arg)?;
@@ -412,8 +507,7 @@ impl<'a> Proof<'a> {
             while let Form::Pi(_, b) = head {
                 head = b;
             }
-            if !matches!(head,Form::Family(h,_) if !matches!(h.as_str(),"Word"|"WordFn"|"Returns"))
-            {
+            if !matches!(head, Form::Family(h, _) if !BUILTIN_FAMILIES.contains(&h.as_str())) {
                 return Err(error(
                     Kind::StaticError,
                     t,
@@ -441,6 +535,44 @@ pub(crate) fn check(blocks: &[Tree], ready: &Ready, public: &[String]) -> Result
         }
     }
     Ok(())
+}
+
+/// Check a separately supplied specification in a fresh LF signature. External
+/// contracts can compose lemmas but cannot introduce unchecked object-logic rules.
+pub(crate) fn contract(source: &str, ready: &Ready, public: &[String]) -> Result<Vec<String>> {
+    let blocks = risp_kernel::read(source)?;
+    let mut theorems = Vec::new();
+    for block in &blocks {
+        let ("lf", decls) = block.form()? else {
+            return Err(error(
+                Kind::FrontError,
+                block,
+                "expected only LF blocks in a proof contract",
+            ));
+        };
+        for declaration in decls {
+            match declaration.form()? {
+                ("theorem", [n, _, _]) => theorems.push(binder_name(n)?.to_owned()),
+                ("rule", _) => {
+                    return Err(error(
+                        Kind::StaticError,
+                        declaration,
+                        "a proof contract must establish its theorems without assumed rules",
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    check(&blocks, ready, public)?;
+    if theorems.is_empty() {
+        return Err(Error::new(
+            Kind::FrontError,
+            0,
+            "a proof contract requires at least one theorem",
+        ));
+    }
+    Ok(theorems)
 }
 
 #[cfg(test)]
@@ -481,6 +613,146 @@ mod tests {
                 .kind,
             Kind::FrontError
         );
+    }
+
+    #[test]
+    fn affine_reflection_checks_the_resolved_function_on_all_words() {
+        let law = "(lf (theorem law (WordAffine (core f) 2 1) (by-affine f)))";
+        let public = ["f".to_owned(), "g".to_owned()];
+        let check_body = |body, claim: &str, names: &[String]| {
+            let ready = prepare(&format!(
+                "(def f () ((x U32)) U32 {body})
+                                          (def g () ((x U32)) U32 (add x (add x 1)))"
+            ))?;
+            check(&read(claim)?, &ready, names)
+        };
+        let body = "(add (add x 4294967295) (add x 2))";
+        check_body(body, law, &public).unwrap();
+        let example = include_str!("../../lf/word-property.risp");
+        crate::prepare(example).unwrap();
+        assert_eq!(
+            crate::prepare(&example.replace("(add x 1)", "(add x 2)"))
+                .unwrap_err()
+                .kind,
+            Kind::StaticError
+        );
+        for (other, claim) in [
+            ("(add x 1)", law.to_owned()),
+            (body, law.replace("2 1", "2 2")),
+            (body, law.replace("by-affine f", "by-affine g")),
+            ("(if (is-zero x) 1 (add x (add x 1)))", law.to_owned()),
+            ("(f x)", law.to_owned()),
+            (
+                "(begin (print \"effect\") (add x (add x 1)))",
+                law.to_owned(),
+            ),
+            (
+                body,
+                "(lf (rule forged (WordAffine (core f) 2 1)))".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                check_body(other, &claim, &public).unwrap_err().kind,
+                Kind::StaticError
+            );
+        }
+        assert_eq!(
+            check_body(body, law, &[]).unwrap_err().kind,
+            Kind::StaticError
+        );
+    }
+
+    #[test]
+    fn proof_contract_has_its_own_goals_and_signature() {
+        let source = "(def twice-plus-one () ((x U32)) U32 (add (add x x) 1))";
+        let contract = include_str!("../../lf/word-contract.lf");
+        let ready = crate::prepare(source).unwrap();
+        assert_eq!(
+            ready.prove_contract(contract).unwrap(),
+            ["output-is-twice-input-plus-one"]
+        );
+        assert!(crate::prepare(&source.replace("x x", "x 0"))
+            .unwrap()
+            .prove_contract(contract)
+            .is_err());
+        assert!(crate::prepare("")
+            .unwrap()
+            .prove_contract(contract)
+            .is_err());
+        for invalid in [
+            "",
+            "(lf)",
+            "(lf (family Empty type))",
+            source,
+            "(lf (family FalseProp type) (rule assume FalseProp) (theorem law FalseProp assume))",
+        ] {
+            assert!(ready.prove_contract(invalid).is_err(), "{invalid}");
+        }
+        let injected = crate::prepare(&format!(
+            "{source} (lf (family FalseProp type) (rule injected FalseProp))"
+        ))
+        .unwrap();
+        assert!(injected
+            .prove_contract("(lf (theorem law FalseProp injected))")
+            .is_err());
+        assert!(crate::prepare(&format!("{source} {contract}")).unwrap()
+            .prove_contract("(lf (theorem law (WordAffine (core twice-plus-one) 2 1) output-is-twice-input-plus-one))").is_err());
+    }
+
+    #[test]
+    fn file_contract_tracks_the_exact_primitive_and_argument_order() {
+        let program = include_str!("../../lf/write-text.risp");
+        let spec = include_str!("../../lf/write-text.lf");
+        let ready = crate::prepare(program).unwrap();
+        assert_eq!(
+            ready.prove_contract(spec).unwrap(),
+            ["save-writes-its-arguments"]
+        );
+        crate::prepare(&format!("{program}\n{spec}")).unwrap();
+        let renamed = program
+            .replace("path", "destination")
+            .replace("text", "payload");
+        crate::prepare(&renamed)
+            .unwrap()
+            .prove_contract(spec)
+            .unwrap();
+        let changed = [
+            program.replace("(write-file path text)", "(write-file text path)"),
+            program.replace(
+                "(write-file path text)",
+                "(begin (write-file \"unexpected\" \"data\") (write-file path text))",
+            ),
+            program.replace(
+                "(write-file path text)",
+                "(begin (eprint \"opening\") (write-file path text))",
+            ),
+            program.replace(
+                "(write-file path text)",
+                "(begin (write-file path text) (eprint \"done\"))",
+            ),
+            program.replace("(write-file path text)", "(write-file path \"constant\")"),
+            program.replace("(write-file path text)", "(unit)"),
+            program.replace("(path String)", "(mut path String)"),
+            program
+                .replace("(path String)", "(path U32)")
+                .replace("(write-file path text)", "(unit)"),
+        ];
+        for source in changed {
+            let err = crate::prepare(&source)
+                .unwrap()
+                .prove_contract(spec)
+                .unwrap_err();
+            assert_eq!(err.kind, Kind::StaticError, "{source}");
+        }
+        let both = format!("{program}\n{}", program.replace("def save ", "def other "));
+        assert!(crate::prepare(&both)
+            .unwrap()
+            .prove_contract(&spec.replace("by-write-file save", "by-write-file other"))
+            .is_err());
+        assert!(crate::prepare(&format!(
+            "{program} (lf (rule forged (WritesText (file-writer save))))"
+        ))
+        .is_err());
     }
 
     #[test]

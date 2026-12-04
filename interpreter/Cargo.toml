@@ -5,7 +5,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+desktop-editor = []
+
 [dependencies]
+risp-grants = { path = "../grants" }
 risp-services = { path = "../services" }
 risp-signals = { path = "../signals" }
 risp-kernel = { path = "../kernel" }

@@ -1,0 +1,240 @@
+;; Bootstrap syntax trees use JSON strings for source tokens, including the
+;; original quotes and escapes of a string literal, and JSON arrays for lists.
+(def lex-equal () ((a U32) (b U32)) Bool
+  (i64-equal (u32-to-i64 a) (u32-to-i64 b)))
+
+(def lex-between () ((b U32) (lo U32) (hi U32)) Bool
+  (if (i64-le (u32-to-i64 lo) (u32-to-i64 b))
+      (i64-le (u32-to-i64 b) (u32-to-i64 hi)) #f))
+
+(def lex-letter () ((b U32)) Bool
+  (if (lex-between b 65 90) #t (lex-between b 97 122)))
+
+(def lex-digit () ((b U32)) Bool (lex-between b 48 57))
+
+;; Callers first establish that a >= b.
+(def lex-sub () ((a U32) (b U32)) U32
+  (begin
+    (let result (i64-to-u32 (i64-sub (u32-to-i64 a) (u32-to-i64 b))))
+    (field result 1)))
+
+(def lex-identifier-start () ((b U32)) Bool
+  (if (lex-equal b 95) #t (lex-letter b)))
+
+(def lex-identifier-byte () ((b U32)) Bool
+  (if (lex-equal b 45) #t
+    (if (lex-digit b) #t (lex-identifier-start b))))
+
+(def lex-identifier () ((text String)) Bool
+  (begin
+    (let-mut first #t)
+    (let-mut valid #t)
+    (for-each b (bytes-to-list (bytes-from-utf8 text))
+      (begin
+        (assign-root valid (if valid
+          (if first (lex-identifier-start b) (lex-identifier-byte b)) #f))
+        (assign-root first #f)
+        (unit)))
+    (if first #f valid)))
+
+(def lex-valid-atom () ((text String)) Bool
+  (if (string-equal text "#t") #t
+  (if (string-equal text "#f") #t
+    (begin
+      (let chars (bytes-to-list (bytes-from-utf8 (string-concat text ""))))
+      (let first (list-get-or chars 0 0))
+      (if (lex-identifier-start first) (lex-identifier text)
+      (if (if (lex-equal first 43) #t (lex-equal first 45))
+        (begin (let parsed (parse-i64 text)) (field parsed 0))
+        (begin (let parsed (parse-u32 text)) (field parsed 0))))))))
+
+(def lex-hex-digit () ((b U32)) U32
+  (if (lex-digit b) (lex-sub b 48)
+  (if (lex-between b 65 70) (add 10 (lex-sub b 65))
+  (if (lex-between b 97 102) (add 10 (lex-sub b 97)) 16))))
+
+(def lex-append-hex () ((value U32) (digit U32)) U32
+  (begin (let twice (add value value))
+         (let four (add twice twice))
+         (let eight (add four four))
+         (add (add eight eight) digit)))
+
+;; All raw text received by the reader is UTF-8. A C1 control character is
+;; encoded as C2 80 .. C2 9F. Escaped Unicode must denote a scalar value.
+(def lex-valid-string () ((text String)) Bool
+  (begin
+    (let-mut mode "plain")
+    (let-mut valid #t)
+    (let-mut digits 0)
+    (let-mut scalar 0)
+    (let-mut previous 0)
+    (for-each b (bytes-to-list (bytes-from-utf8 text))
+      (begin
+        (drop (if (string-equal mode "plain")
+          (if (lex-equal b 92)
+              (begin (assign-root mode "escape") (unit))
+              (if (if (lex-between b 0 31) #t
+                    (if (lex-equal b 127) #t
+                      (if (lex-equal previous 194) (lex-between b 128 159) #f)))
+                  (begin (assign-root valid #f) (unit)) (unit)))
+        (if (string-equal mode "escape")
+          (if (lex-equal b 117)
+              (begin (assign-root mode "brace") (unit))
+              (begin
+                (drop (if (if (lex-equal b 34) #t (if (lex-equal b 92) #t
+                      (if (lex-equal b 110) #t (if (lex-equal b 114) #t (lex-equal b 116)))))
+                    (unit) (begin (assign-root valid #f) (unit))))
+                (assign-root mode "plain")
+                (unit)))
+        (if (string-equal mode "brace")
+          (begin
+            (drop (if (lex-equal b 123) (unit) (begin (assign-root valid #f) (unit))))
+            (assign-root digits 0) (assign-root scalar 0)
+            (assign-root mode "hex") (unit))
+          (if (lex-equal b 125)
+            (begin
+              (drop (if (if (lex-between digits 1 6)
+                    (if (lex-between scalar 0 1114111)
+                      (if (lex-between scalar 55296 57343) #f #t) #f) #f)
+                  (unit) (begin (assign-root valid #f) (unit))))
+              (assign-root mode "plain") (unit))
+            (begin
+              (let digit (lex-hex-digit b))
+              (drop (if (if (lex-equal digit 16) #t (lex-equal digits 6))
+                  (begin (assign-root valid #f) (unit))
+                  (begin (assign-root scalar (lex-append-hex scalar digit)) (unit))))
+              (assign-root digits (add digits 1)) (unit)))))))
+        (assign-root previous b) (unit)))
+    (if (string-equal mode "plain") valid #f)))
+
+(def lex-space () ((b U32)) Bool
+  (if (lex-equal b 32) #t (if (lex-equal b 9) #t
+    (if (lex-equal b 10) #t (lex-equal b 13)))))
+
+(def lex-delimiter () ((b U32)) Bool
+  (if (lex-space b) #t (if (lex-equal b 40) #t (if (lex-equal b 41) #t
+    (if (lex-equal b 59) #t (lex-equal b 34))))))
+
+;; Only complete spans of an already valid UTF-8 source string are converted.
+(def lex-text () ((word (List U32))) String
+  (begin
+    (let packed (bytes-from-list word))
+    (let decoded (bytes-to-utf8 (field (field packed 1) 0)))
+    (field (field decoded 1) 0)))
+
+(def lex-error () ((message String) (offset U32)) String
+  (string-concat message (string-concat " at byte " (format-u32 offset))))
+
+;; Only the reader can introduce @. Guest identifiers cannot spell it. Carry
+;; original coordinates on host primitives in restricted translations.
+(def lex-located () ((raw String) (file String) (offset U32) (line U32) (column U32)) String
+  (if (string-equal file "") raw
+    (if (string-contains " print eprint read-line next-line read-file write-file try-read-file try-write-file "
+                         (string-concat " " (string-concat raw " ")))
+      (string-join (list String raw file (format-u32 offset) (format-u32 line) (format-u32 column)) "@")
+      raw)))
+
+(def lex-tokens () ((source String) (file String)) (Result (List String))
+  (begin
+    (let-mut tokens (list String))
+    (let-mut word (list U32))
+    (let-mut quoted #f)
+    (let-mut escaped #f)
+    (let-mut comment #f)
+    (let-mut offset 0)
+    (let-mut start 0)
+    (let-mut line 1)
+    (let-mut column 1)
+    (let-mut open-offset 0)
+    (let-mut open-line 1)
+    (let-mut open-column 1)
+    (let-mut error "")
+    ;; The trailing space flushes the last bare token. It cannot close a string.
+    (for-each b (bytes-to-list (bytes-from-utf8 (string-concat source " ")))
+      (begin
+        (drop (if (string-equal error "")
+          (if comment
+            (if (lex-between b 128 255)
+              (begin (assign-root error (lex-error "non-ASCII comment" offset)) (unit))
+              (if (lex-equal b 10) (begin (assign-root comment #f) (unit)) (unit)))
+          (if quoted
+            (begin
+              (assign-root word (list-push word b))
+              (if escaped (begin (assign-root escaped #f) (unit))
+              (if (lex-equal b 92) (begin (assign-root escaped #t) (unit))
+              (if (lex-equal b 34)
+                (begin
+                  (let raw (lex-text word))
+                  (assign-root word (list U32))
+                  (drop (if (lex-valid-string (string-concat raw ""))
+                    (begin (assign-root tokens (list-push tokens raw)) (unit))
+                    (begin (assign-root error (lex-error "invalid string literal" start)) (unit))))
+                  (assign-root quoted #f) (unit))
+                (unit)))))
+            (if (lex-delimiter b)
+              (begin
+                (drop (if (is-zero (list-len word)) (unit)
+                  (begin
+                    (let raw (lex-text word))
+                    (assign-root word (list U32))
+                    (if (lex-valid-atom (string-concat raw ""))
+                      (begin (assign-root tokens (list-push tokens
+                        (lex-located raw (string-concat file "") open-offset open-line open-column))) (unit))
+                      (begin (assign-root error (lex-error "invalid atom" start)) (unit))))))
+                (if (lex-equal b 40) (begin (assign-root tokens (list-push tokens "("))
+                  (assign-root open-offset offset) (assign-root open-line line)
+                  (assign-root open-column column) (unit))
+                (if (lex-equal b 41) (begin (assign-root tokens (list-push tokens ")")) (unit))
+                (if (lex-equal b 59) (begin (assign-root comment #t) (unit))
+                (if (lex-equal b 34)
+                  (begin (assign-root start offset) (assign-root quoted #t)
+                         (assign-root word (list U32 34)) (unit)) (unit))))))
+              (begin
+                (drop (if (is-zero (list-len word))
+                  (begin (assign-root start offset) (unit)) (unit)))
+                (assign-root word (list-push word b)) (unit)))))
+          (unit)))
+        (drop (if (lex-equal b 10)
+          (begin (assign-root line (add line 1)) (assign-root column 1) (unit))
+          (if (lex-between b 128 191) (unit)
+            (begin (assign-root column (add column 1)) (unit)))))
+        (assign-root offset (add offset 1)) (unit)))
+    (if (string-equal error "")
+      (if quoted (err (List String) (lex-error "unclosed string" start)) (ok tokens))
+      (err (List String) error))))
+
+(def boot-read () ((source String)) (Result (List Json))
+  (boot-read-located source ""))
+
+(def boot-read-located () ((source String) (file String)) (Result (List Json))
+  (begin
+    (let-ok tokens (lex-tokens source file))
+    (let-mut depth 0)
+    (let-mut parents (map-empty (List Json)))
+    (let-mut children (list Json))
+    (let-mut error "")
+    (for-each token tokens
+      (if (string-equal error "")
+        (if (string-equal token "(")
+          (if (lex-equal depth 256)
+              (begin (assign-root error "source nesting exceeds 256") (unit))
+              (begin
+                (assign-root parents (map-put parents (format-u32 depth) children))
+                (assign-root children (list Json))
+                (assign-root depth (add depth 1))
+                (unit)))
+        (if (string-equal token ")")
+          (if (is-zero depth)
+              (begin (assign-root error "unmatched closing parenthesis") (unit))
+              (begin
+                (assign-root depth (lex-sub depth 1))
+                (let key (format-u32 depth))
+                (let outer (map-get-or parents key (list Json)))
+                (assign-root parents (map-put parents key (list Json)))
+                (assign-root children (list-push outer (json-array children)))
+                (unit)))
+          (begin (assign-root children (list-push children (json-string token))) (unit))))
+        (unit)))
+    (if (string-equal error "")
+        (if (is-zero depth) (ok children) (err (List Json) "unclosed list"))
+        (err (List Json) error))))

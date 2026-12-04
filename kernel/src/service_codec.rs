@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub type Decoded<T> = (bool, (T, String));
 pub type Child = Decoded<(u32, (String, String))>;
+pub const SQLITE_REQUEST: &str = "--sqlite-request";
 
 fn decoded<T: Default>(r: Result<T, String>) -> Decoded<T> {
     match r {
@@ -162,15 +163,7 @@ pub fn sqlite_driver_args(
     statement: String,
     params: String,
 ) -> Vec<String> {
-    vec![
-        "-I".into(),
-        "-c".into(),
-        super::SQLITE_DRIVER.into(),
-        path,
-        mode,
-        statement,
-        params,
-    ]
+    vec![SQLITE_REQUEST.into(), path, mode, statement, params]
 }
 pub fn sqlite_decode_response(child: Child) -> Decoded<Json> {
     decoded(output(child).and_then(|(out, _)| formats::parse(&out)))

@@ -66,7 +66,7 @@ Use `?` placeholders and pass a `(List Json)` of values. For example, `(sqlite-q
 
 A transaction takes a `(List Json)` of objects, each with a `sql` string and an optional `params` array. If a statement fails, earlier writes in that batch roll back. The adapter controls transaction boundaries and rejects SQL that explicitly begins, commits, rolls back, saves or attaches another database. Each operation opens its own connection and waits up to five seconds for a database lock. Use a filesystem path to preserve data across calls. A `:memory:` database lasts one call.
 
-The interpreter and `risp build` use SQLite directly through parameterized prepared statements. The raw `emit-script` output compiled with plain rustc uses Python 3 with its sqlite3 standard module. That fallback embeds the adapter and passes bound values through a JSON argument. All three modes buffer query results in memory. [Runnable note recorder](../examples/record-note.risp) · [Library](../stdlib/sqlite.risp) · [Driver](../stdlib/sqlite_driver.py)
+The interpreter and `risp build` use SQLite directly through parameterized prepared statements. Plain rustc builds of `emit-script` output invoke the installed `risp` command on the executable search path. Its bundled Risp adapter sends the path, mode, SQL and JSON parameters to the same native service. The low-level `sqlite-driver-args` operation produces the arguments for this `risp` command. Use `risp build` to deploy a SQLite application on a machine with just the runtime libraries. All three modes buffer query results in memory. [Runnable note recorder](../examples/record-note.risp) · [Library](../stdlib/sqlite.risp) · [Risp adapter](../stdlib/sqlite-request.risp)
 
 ## Verification
 

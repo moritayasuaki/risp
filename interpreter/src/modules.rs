@@ -14,6 +14,12 @@ enum SourceId {
     Stdin,
 }
 
+#[derive(Clone, Copy)]
+enum Imports {
+    All,
+    EmbeddedOnly,
+}
+
 impl SourceId {
     fn label(&self) -> String {
         match self {
@@ -29,6 +35,7 @@ impl SourceId {
         name: &str,
         project_base: &Path,
         packages: &mut crate::packages::Resolver,
+        imports: Imports,
     ) -> std::result::Result<Self, String> {
         match name {
             "std/cli" => return Ok(Self::Standard("std/cli")),
@@ -42,6 +49,9 @@ impl SourceId {
             "std/test" => return Ok(Self::Standard("std/test")),
             _ if name.starts_with("std/") => return Err(format!("unknown standard module {name}")),
             _ => {}
+        }
+        if matches!(imports, Imports::EmbeddedOnly) {
+            return Err("restricted source may import only embedded std/ modules".into());
         }
         if let Some(import) = name.strip_prefix("pkg/") {
             let package = (|| {
@@ -115,20 +125,16 @@ impl SourceId {
 }
 
 fn front(offset: usize, msg: impl Into<String>) -> Error {
-    Error {
-        offset,
-        kind: Kind::FrontError,
-        message: msg.into(),
-    }
+    Error::new(Kind::FrontError, offset, msg)
 }
 
 fn decode(bytes: Vec<u8>, label: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|bad| {
-        let error = Error {
-            offset: bad.utf8_error().valid_up_to(),
-            kind: Kind::ReadError,
-            message: "source must be valid UTF-8".into(),
-        };
+        let error = Error::new(
+            Kind::ReadError,
+            bad.utf8_error().valid_up_to(),
+            "source must be valid UTF-8",
+        );
         crate::diagnostic::annotate(error, label, &String::from_utf8_lossy(bad.as_bytes()))
     })
 }
@@ -156,6 +162,7 @@ impl Module {
         forms: Vec<Tree>,
         base: &Path,
         packages: &mut crate::packages::Resolver,
+        imports: Imports,
     ) -> Result<Self> {
         let mut module = Self {
             id,
@@ -166,7 +173,7 @@ impl Module {
             exports: BTreeSet::new(),
         };
         module
-            .read_declarations(base, packages)
+            .read_declarations(base, packages, imports)
             .map_err(|e| at_module(e, &module))?;
         Ok(module)
     }
@@ -175,6 +182,7 @@ impl Module {
         &mut self,
         base: &Path,
         packages: &mut crate::packages::Resolver,
+        imports: Imports,
     ) -> Result<()> {
         let mut exports = None;
         for t in &self.forms {
@@ -191,7 +199,7 @@ impl Module {
                     };
                     let from = self
                         .id
-                        .resolve(path, base, packages)
+                        .resolve(path, base, packages, imports)
                         .map_err(|e| front(t.start, e))?;
                     let mut selected = Vec::new();
                     for n in rest {
@@ -323,7 +331,7 @@ fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edit
     }
 }
 
-fn mask_shebang(mut text: String) -> String {
+pub(crate) fn mask_shebang(mut text: String) -> String {
     if text.starts_with("#!") {
         let end = text.find('\n').unwrap_or(text.len());
         text.replace_range(..end, &" ".repeat(end));
@@ -352,11 +360,11 @@ impl LoadedSource {
         &self.text
     }
     /// Translate a linked source offset back to the file containing the expression.
-    pub fn locate(&self, mut error: Error) -> Error {
+    pub(crate) fn origin_at(&self, offset: usize) -> (&str, &str, usize) {
         match &self.map {
-            SourceMap::Single(label) => crate::diagnostic::annotate(error, label, &self.text),
+            SourceMap::Single(label) => (label, &self.text, offset.min(self.text.len())),
             SourceMap::Linked { files, marks } => {
-                let i = marks.partition_point(|mark| mark.0 <= error.offset) - 1;
+                let i = marks.partition_point(|mark| mark.0 <= offset) - 1;
                 let (global, local, file) = marks[i];
                 let (label, text) = &files[file];
                 // Rewritten names can be longer than the original token, and each
@@ -365,10 +373,14 @@ impl LoadedSource {
                     .get(i + 1)
                     .filter(|m| m.2 == file)
                     .map_or(text.len(), |m| m.1);
-                error.offset = local.saturating_add(error.offset - global).min(end);
-                crate::diagnostic::annotate(error, label, text)
+                (label, text, local.saturating_add(offset - global).min(end))
             }
         }
+    }
+    pub fn locate(&self, mut error: Error) -> Error {
+        let (label, text, offset) = self.origin_at(error.offset);
+        error.offset = offset;
+        crate::diagnostic::annotate(error, label, text)
     }
     pub fn analyze(&self) -> Result<Vec<String>> {
         let mut names = analyze(&self.text).map_err(|e| self.locate(e))?;
@@ -390,7 +402,7 @@ fn at_module(error: Error, module: &Module) -> Error {
     crate::diagnostic::annotate(error, &module.id.label(), &module.text)
 }
 
-fn load(id: SourceId, input: String) -> Result<LoadedSource> {
+fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
     let text = mask_shebang(input);
     let forms = read(&text).map_err(|e| crate::diagnostic::annotate(e, &id.label(), &text))?;
     if !forms
@@ -408,7 +420,7 @@ fn load(id: SourceId, input: String) -> Result<LoadedSource> {
         _ => PathBuf::from("."),
     };
     let mut packages = crate::packages::Resolver::default();
-    let entry = Module::parse(id.clone(), text, forms, &base, &mut packages)?;
+    let entry = Module::parse(id.clone(), text, forms, &base, &mut packages, imports)?;
     let root_names = entry.names.clone();
     let public = entry.exports.clone();
     let mut modules = Vec::new();
@@ -445,7 +457,8 @@ fn load(id: SourceId, input: String) -> Result<LoadedSource> {
             let label = child.label();
             let locate = |e| crate::diagnostic::annotate(e, &label, &text);
             let forms = read(&text).map_err(locate)?;
-            let dependency = Module::parse(child.clone(), text, forms, &base, &mut packages)?;
+            let dependency =
+                Module::parse(child.clone(), text, forms, &base, &mut packages, imports)?;
             stack.push((dependency, 0));
         } else {
             let (module, _) = stack.pop().expect("finished module");
@@ -548,15 +561,43 @@ fn load(id: SourceId, input: String) -> Result<LoadedSource> {
 
 /// Read a source file and its imports. All paths resolve from the importing file.
 pub fn load_file(path: &Path) -> Result<LoadedSource> {
+    load_entry(path, Imports::All)
+}
+
+/// Load the program normally, then read a separate proof-only file without linking
+/// it into the program or giving its declarations access to program-local LF rules.
+pub fn prove_file(program: &Path, contract: &Path) -> Result<Vec<String>> {
+    let ready = load_file(program)?.prepare()?;
+    let id = SourceId::File(contract.to_owned());
+    let text = id.read(&Default::default())?;
+    ready
+        .prove_contract(&text)
+        .map_err(|e| crate::diagnostic::annotate(e, &id.label(), &text))
+}
+
+/// Loading source happens before runtime grants exist. Restricted scripts can
+/// link embedded standard modules without opening any guest-selected paths.
+pub fn load_restricted_file(path: &Path) -> Result<LoadedSource> {
+    load_entry(path, Imports::EmbeddedOnly)
+}
+
+fn load_entry(path: &Path, imports: Imports) -> Result<LoadedSource> {
     let path = fs::canonicalize(path).map_err(|e| front(0, format!("{}: {e}", path.display())))?;
     let id = SourceId::File(path);
     let input = id.read(&Default::default())?;
-    load(id, input)
+    load(id, input, imports)
+}
+
+/// Check an unsaved buffer using its document's path for imports and diagnostics.
+pub(crate) fn load_buffer(path: &Path, input: String) -> Result<LoadedSource> {
+    // A new document might not have been saved to disk yet.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    load(SourceId::File(path), input, Imports::All)
 }
 
 /// Resolve a script read from stdin, interpreting relative paths from the working directory.
 pub fn load_stdin(input: String) -> Result<LoadedSource> {
-    load(SourceId::Stdin, input)
+    load(SourceId::Stdin, input, Imports::All)
 }
 
 pub fn load_stdin_bytes(bytes: Vec<u8>) -> Result<LoadedSource> {

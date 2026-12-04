@@ -1,0 +1,89 @@
+(import "../editor.risp" editor-action editor-title editor-send editor-startup editor-read editor-write
+                         editor-keywords editor-types)
+(import "std/test" expect)
+
+;; Compare the complete sequence. The ordering matters when the user cancels.
+(def steps () ((action String) (dirty Bool) (running Bool) (input-open Bool)) String
+  (string-join (editor-action action dirty running input-open) " "))
+
+(def test-unsaved-new () () Bool
+  (string-equal (steps "new" #t #t #t)
+                "confirm-save stop-session new-document clear-interactions refresh-title status-ready"))
+
+(def test-new-from-idle () () Bool
+  (string-equal (steps "new" #f #f #f)
+                "new-document clear-interactions refresh-title status-ready"))
+
+(def test-open-preserves-running-session-until-load-succeeds () () (Result Unit)
+  (begin
+    (let-ok checked (expect (string-equal (steps "open" #t #t #t)
+                                          "choose-open confirm-save load-document")
+                            "Open must allow cancellation before replacing either pane"))
+    (expect (string-equal (steps "opened" #f #t #t)
+                          "stop-session clear-interactions refresh-title status-ready")
+            "A successful Open should detach the old session")))
+
+(def test-close-dirty () () Bool
+  (string-equal (steps "close" #t #t #t) "confirm-save stop-session close-window"))
+
+(def test-restart () () (Result Unit)
+  (begin
+    (let-ok old (expect (string-equal (steps "run" #t #t #f)
+                                      "stop-session clear-interactions start-session")
+                        "Rerun must replace the process and preserve unsaved source"))
+    (expect (string-equal (steps "started" #t #t #t) "status-running focus-input")
+            "Only a successful Run should focus the input")))
+
+(def test-stop () () (Result Unit)
+  (begin
+    (let-ok active (expect (string-equal (steps "stop" #f #t #f) "stop-session status-stopped")
+                           "An active session can be stopped after EOF"))
+    (expect (string-equal (steps "stop" #f #f #f) "") "Stop on an idle session does nothing")))
+
+(def test-input-lifecycle () () (Result Unit)
+  (begin
+    (let-ok alive (expect (string-equal (steps "send" #f #t #t) "send-input") "Send open input"))
+    (let-ok eof (expect (string-equal (steps "eof" #f #t #t) "close-input status-input-closed")
+                        "EOF must close the pipe before updating the status"))
+    (let-ok closed (expect (string-equal (steps "send" #f #t #f) "") "Disable Send after EOF"))
+    (let-ok twice (expect (string-equal (steps "eof" #f #t #f) "") "EOF is sent once"))
+    (expect (string-equal (steps "send" #f #f #t) "") "Disable Send on a stopped session")))
+
+(def test-save-and-title () () (Result Unit)
+  (begin
+    (let-ok save (expect (string-equal (steps "save" #t #t #t) "save-document") "Save in place"))
+    (let-ok copy (expect (string-equal (steps "save-as" #t #t #t) "save-document-as") "Choose a new path"))
+    (let-ok after (expect (string-equal (steps "saved" #f #t #t) "refresh-title") "Update the title on success"))
+    (let-ok dirty (expect (string-equal (editor-title "雪.risp" #t) "雪.risp * — Risp") "Mark unsaved changes"))
+    (expect (string-equal (editor-title "雪.risp" #f) "雪.risp — Risp") "Show a clean title after Save")))
+
+(def test-tutorial-and-interaction-text () () (Result Unit)
+  (begin
+    (let-ok starter (expect (string-contains (editor-startup) "(hello)\n") "Run the starter function"))
+    (let-ok empty-line (expect (string-equal (editor-send "") "\n") "A blank input line is valid"))
+    (expect (string-equal (editor-send "one\ntwo") "one\ntwo\n") "Preserve multiline interaction text")))
+
+(def test-save-open-roundtrip () () (Result Unit)
+  (begin
+    (let-ok path (try-temp-file))
+    (let content "(print \"雪\")\n")
+    (let-ok written (editor-write (string-concat path "") (string-concat content "")))
+    (let-ok readback (editor-read path))
+    (expect (string-equal content readback) "Saving and reading should preserve UTF-8 and the final newline")))
+
+(def test-open-missing () () (Result Unit)
+  (begin
+    (let-ok path (try-temp-file))
+    (let-ok removed (try-remove-file (string-concat path "")))
+    (match-result (editor-read path)
+      (ok content (err Unit "Opening a missing document unexpectedly succeeded"))
+      (err message (expect (if (string-equal message "") #f #t) "Return the read diagnostic")))))
+
+(def test-syntax-vocabulary () () (Result Unit)
+  (begin
+    (let keywords (string-concat " " (string-concat (editor-keywords) " ")))
+    (let types (string-concat " " (string-concat (editor-types) " ")))
+    (let-ok definition (expect (string-contains keywords " def ") "A definition begins with a keyword"))
+    (let-ok binding (expect (string-contains keywords " let-ok ") "Preserve hyphenated keywords"))
+    (let-ok result (expect (string-contains types " Unit ") "Recognize the starter's return type"))
+    (expect (if (string-contains types " let-ok ") #f #t) "Keywords have their own style")))

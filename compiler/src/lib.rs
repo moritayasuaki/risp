@@ -55,11 +55,7 @@ fn host_method(op: &str) -> Option<&'static str> {
 }
 
 fn invalid(message: &str) -> Error {
-    Error {
-        kind: Kind::RuntimeFault,
-        offset: 0,
-        message: format!("invalid compiler IR: {}", message),
-    }
+    Error::new(Kind::RuntimeFault, 0, format!("invalid compiler IR: {}", message))
 }
 
 fn place(p: &Place) -> String {
@@ -166,6 +162,7 @@ struct Emitter<'a> {
     generics: &'a [(String, bool)],
     next_temp: usize,
     host_io: bool,
+    restricted_sites: bool,
     closures: bool,
     collections: bool,
     record_streams: bool,
@@ -193,6 +190,7 @@ impl<'a> Emitter<'a> {
             closures: module.uses_closures(),
             collections: module.uses_collections(),
             record_streams: false,
+            restricted_sites: false,
             host_io: module.uses_host_extension()
                 && module
                     .functions()
@@ -367,6 +365,14 @@ impl<'a> Emitter<'a> {
         xs.iter().map(|x| self.expr(x)).collect()
     }
 
+    fn request_site(&self, offset: usize) -> String {
+        if self.restricted_sites {
+            format!("host.set_request_site({offset}); ")
+        } else {
+            String::new()
+        }
+    }
+
     fn primitive(&mut self, op: &str, xs: &[Expr], offset: usize, ty: &Type) -> Result<String> {
         if let Some(operation) = risp_kernel::ListOp::from_name(op) {
             return self.list_operation(operation, xs);
@@ -396,8 +402,9 @@ impl<'a> Emitter<'a> {
             } else {
                 format!("risp_io(result, {op:?}, {offset})?")
             };
+            let site = self.request_site(offset);
             return Ok(format!(
-                "{{ let p = {path}; let f = {callback}; let file = host.open_read(&p); let result = record_stream::visit(file, record_stream::Records::{next}, |row| -> std::io::Result<bool> {{ {body} }})?; {finish} }}"
+                "{{ let p = {path}; let f = {callback}; {site}let file = host.open_read(&p); let result = record_stream::visit(file, record_stream::Records::{next}, |row| -> std::io::Result<bool> {{ {body} }})?; {finish} }}"
             ));
         }
         if let Some(method) = host_method(op) {
@@ -411,9 +418,10 @@ impl<'a> Emitter<'a> {
                 args.push(format!("&{param}"));
             }
             if method == "sqlite_transport" {
-                args.push("SQLITE_DRIVER".into());
+                args.push("service_codec::SQLITE_REQUEST".into());
             }
             let method_call = format!("host.{method}({})", args.join(", "));
+            bindings.push_str(&self.request_site(offset));
             let optional = matches!(method, "next_line" | "env_get");
             let call = if op.starts_with("try-") {
                 let result = if optional {
@@ -800,18 +808,10 @@ fn append_library(source: &mut String, library: risp_kernel::ScriptLibrary) {
         risp_kernel::ScriptLibrary::Regex => {
             ("text_regex", include_str!("../../kernel/src/text_regex.rs"))
         }
-        risp_kernel::ScriptLibrary::Services => {
-            writeln!(
-                source,
-                "\nconst SQLITE_DRIVER: &str = {:?};",
-                include_str!("../../stdlib/sqlite_driver.py")
-            )
-            .unwrap();
-            (
-                "service_codec",
-                include_str!("../../kernel/src/service_codec.rs"),
-            )
-        }
+        risp_kernel::ScriptLibrary::Services => (
+            "service_codec",
+            include_str!("../../kernel/src/service_codec.rs"),
+        ),
     };
     writeln!(source, "\nmod {module} {{\n{code}\n}}").unwrap();
 }
@@ -906,7 +906,7 @@ fn main() {
 "#;
 
 mod script;
-pub use script::{emit_script, script_arguments};
+pub use script::{emit_restricted_script, emit_script, script_arguments, SourceSite};
 
 mod comparison;
 mod format_ops;

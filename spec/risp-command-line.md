@@ -9,11 +9,17 @@ risp FILE [ARG]...
 risp run FILE -- [ARG]...
 risp emit-script FILE
 risp build FILE [-o EXECUTABLE]
+risp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG]...
+risp build-restricted FILE [-o EXECUTABLE]
 ```
+
+Restricted scripts and their native executables require caller-supplied grants for text file access and guest stderr. [Restricted scripts and function proofs](restricted-scripts.md)
 
 Each invocation forwards raw UTF-8 arguments to the public `main`. It may take zero arguments, a fixed sequence of strings, or one `(List String)`. A `Unit` result exits with status zero. A `U32` result returns its low eight bits as the status. A `(Result Unit)` or `(Result U32)` uses its successful payload as above. A failure writes its diagnostic and LF to stderr and exits 1. `emit-script` produces standalone Rust that reads argv at runtime. A leading `#!/usr/bin/env risp` is accepted. Use `risp run FILE NAME` for a named portable call. [Script types, imports and examples](scripting.md)
 
 ## Source preparation
+
+Use `risp prove PROGRAM CONTRACT.lf` to check a separate proof file against the program's public functions. A successful run prints the theorem names. `risp prove --json PROGRAM CONTRACT.lf` reports them in a `theorems` array or emits a versioned diagnostic and exits nonzero. Both inputs are filenames. [Prove an arithmetic property](risp-kernel-spec.md#prove-a-function-property-for-every-word) · [Prove what a returned writer does](risp-kernel-spec.md#prove-what-a-returned-writer-does)
 
 Run `risp test` to discover public test functions in the project’s `tests/` directory. To select a file or directory explicitly, use `risp test PATH`. [Writing and running script tests](script-tests.md)
 
@@ -68,6 +74,10 @@ rustc --edition=2024 /tmp/risp-inc.rs -o /tmp/risp-inc
 The output is `(word 42)`. A function receiving a symbol may receive any valid host spelling, including one absent from the source. A pair of separately tagged values and a cons inside a datum have distinct encodings.
 
 ## Diagnostics and evidence
+
+`risp check --json FILE` checks source and LF theorems and writes one versioned JSON record to stdout. Success is `{"version":1,"ok":true}` with exit status 0. A rejected source exits 1. Its record has `ok:false`, a stable `code`, a `class`, a human-readable `message`, and a zero-based byte `offset`. When an original source location is available, `file`, `line` and `column` identify it. Lines and Unicode-character columns start at one. Imported definitions use their original file and local offset. Pass `-` for source from stdin.
+
+Use the codes `risp.read`, `risp.front`, `risp.static`, `risp.interface`, `risp.limit`, `risp.host` and `risp.runtime` to classify checker failures. A restricted invocation with `--json` reports its first genuine host denial on stdout with code `risp.permission.denied` and class `PermissionDenied`. A script can recover from a checked operation and exit successfully after this event. Its own diagnostic stream remains stderr. A restricted executable embeds original file locations at build time.
 
 Successful commands exit zero. Preparation and interface errors exit nonzero with the class and a diagnostic on standard error. `ReadError` concerns source bytes, `FrontError` concerns grammar and resolution, `StaticError` concerns typing, loans, staging and LF premises, and `InterfaceError` concerns a host request. Exhausting a resource gives a phase-labelled limit. At a written LF bound, exhaustion of the replay derivation height itself gives `StaticError`. `RuntimeFault` on a validated call indicates an implementation defect.
 

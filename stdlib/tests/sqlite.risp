@@ -1,0 +1,16 @@
+(import "std/sqlite" sqlite-query)
+(import "std/test" expect)
+
+(def test-bound-text () () (Result Unit)
+  (begin
+    (let-ok result
+      (sqlite-query ":memory:" "SELECT ? AS note" (list Json (json-string "it's Risp 🌱"))))
+    (expect (string-equal (json-stringify result)
+              "{\"columns\":[\"note\"],\"rows\":[[\"it's Risp 🌱\"]]}")
+            "SQLite should return the bound text unchanged")))
+
+(def test-invalid-query () () (Result Unit)
+  (begin
+    (let reply (sqlite-query ":memory:" "SELECT * FROM missing" (list Json)))
+    (expect (string-contains (field (field reply 1) 1) "no such table")
+            "SQLite should report the missing table")))

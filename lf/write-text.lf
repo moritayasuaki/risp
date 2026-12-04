@@ -1,0 +1,4 @@
+(lf
+  (theorem save-writes-its-arguments
+    (WritesText (file-writer save))
+    (by-write-file save)))

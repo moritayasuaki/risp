@@ -1,5 +1,5 @@
 //! Establish LF grammar and lexical membership independently of proof inference.
-use super::{binder, binder_name, error, name, numeral};
+use super::{binder, binder_name, error, name, numeral, BUILTIN_FAMILIES};
 use risp_kernel::{Kind, Node, Ready, Result, Tree};
 use std::collections::HashSet;
 
@@ -85,7 +85,11 @@ impl<'a> Names<'a> {
                 self.term(f, scope)?;
                 self.term(a, scope)
             }
-            ("core", [f]) => self.executable(f),
+            (
+                "core" | "by-affine" | "file-writer" | "by-write-file" | "writer-factory"
+                | "by-writer-factory",
+                [f],
+            ) => self.executable(f),
             ("by-run", [f, n, k]) => {
                 self.executable(f)?;
                 numeral(n)?;
@@ -122,7 +126,7 @@ impl<'a> Names<'a> {
 
 pub(super) fn check(blocks: &[Tree], module: &Ready) -> Result<()> {
     let mut names = Names {
-        kinds: HashSet::from(["Word", "WordFn", "Returns"]),
+        kinds: BUILTIN_FAMILIES.iter().copied().collect(),
         terms: HashSet::new(),
         module,
     };

@@ -1,6 +1,6 @@
 //! Whole-module preparation and portable calls for Draft 0.9.
 pub mod build;
-mod diagnostic;
+pub mod diagnostic;
 pub mod host;
 mod lf;
 pub mod modules;
@@ -126,6 +126,11 @@ pub fn prepare(input: &str) -> Result<Ready> {
 }
 
 impl Ready {
+    /// Check a separate, assumption-free LF contract against the prepared public functions.
+    pub fn prove_contract(&self, source: &str) -> Result<Vec<String>> {
+        lf::contract(source, &self.core, &self.public)
+    }
+
     /// Checked residual function graphs for independent ownership verification.
     pub fn typing_certificate(&self) -> String {
         self.core.typing_certificate()
@@ -160,11 +165,7 @@ impl Ready {
         if self.public.iter().any(|s| s == name) {
             Ok(())
         } else {
-            Err(Error {
-                kind: Kind::InterfaceError,
-                offset: 0,
-                message: format!("unknown public function {name}"),
-            })
+            Err(Error::new(Kind::InterfaceError, 0, format!("unknown public function {name}")))
         }
     }
     /// Includes effects reachable through helper functions and dynamic call targets.
@@ -191,11 +192,7 @@ impl Ready {
         self.public_call(name)?;
         self.core
             .effect_scheme_at(name, stage)
-            .ok_or_else(|| Error {
-                kind: Kind::InterfaceError,
-                offset: 0,
-                message: format!("stage {stage} exceeds the callback result depth of {name}"),
-            })
+            .ok_or_else(|| Error::new(Kind::InterfaceError, 0, format!("stage {stage} exceeds the callback result depth of {name}")))
     }
     /// Invoke using streams, filesystem and interrupt delivery supplied by the embedder.
     pub fn invoke_with_host(

@@ -3,11 +3,7 @@ use crate::{Datum, Error, Kind, Result, Type, Value};
 use risp_kernel::{identifier, read_portable, Node, Tree};
 
 fn invalid() -> Error {
-    Error {
-        kind: Kind::InterfaceError,
-        offset: 0,
-        message: "invalid portable call syntax".into(),
-    }
+    Error::new(Kind::InterfaceError, 0, "invalid portable call syntax")
 }
 fn one(s: &str) -> Result<Tree> {
     let mut trees = read_portable(s).map_err(|mut e| {

@@ -1,30 +1,13 @@
-use risp_interpreter::{host, modules, ProcessHost, Value};
+mod editor;
+
+use risp_interpreter::{diagnostic::json_string, host, modules, ProcessHost, Value};
 use std::{
     env,
     error::Error,
     io::{self, Read, Write},
     path::Path,
 };
-const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check|analyze|describe|origins|residual|metadata|flow-graphs|certificate FILE\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
-fn json_string(value: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp edit [FILE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check [--json] FILE\nrisp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG...]\nrisp build-restricted FILE [-o EXECUTABLE]\nrisp analyze|describe|origins|residual|metadata|flow-graphs|certificate FILE\nrisp prove [--json] PROGRAM CONTRACT.lf\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
 fn origins_json(ready: &risp_interpreter::Ready) -> String {
     // Every emitted string is a §2 identifier or an implementation tag.
     let rows = ready
@@ -69,15 +52,78 @@ fn run() -> Result<u8, Box<dyn Error>> {
         }
         return Ok(0);
     }
-    if first == "repl" {
+    if first == "edit" {
+        let file = argv.next();
         if argv.next().is_some() {
-            return Err("usage: risp repl".into());
+            return Err("usage: risp edit [FILE]".into());
         }
-        risp_interpreter::repl::run()?;
+        return editor::launch(file.as_deref());
+    }
+    if first == "repl" {
+        match argv.collect::<Vec<_>>().as_slice() {
+            [] => risp_interpreter::repl::run()?,
+            [flag, document, snapshot] if flag == "--editor-buffer" => {
+                risp_interpreter::repl::run_editor(Path::new(document), Path::new(snapshot))?;
+            }
+            _ => return Err("usage: risp repl".into()),
+        }
         return Ok(0);
     }
     if first == "test" {
         return risp_interpreter::test_runner::run(&argv.collect::<Vec<_>>());
+    }
+    if first == "prove" {
+        let args = argv.collect::<Vec<_>>();
+        let (program, contract, json) = match args.as_slice() {
+            [prog, spec] => (prog, spec, false),
+            [flag, prog, spec] if flag == "--json" => (prog, spec, true),
+            _ => return Err("usage: risp prove [--json] PROGRAM CONTRACT.lf".into()),
+        };
+        return match modules::prove_file(Path::new(program), Path::new(contract)) {
+            Ok(names) => {
+                if json {
+                    let names = names
+                        .iter()
+                        .map(|n| json_string(n))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!(r#"{{"version":1,"ok":true,"theorems":[{names}]}}"#);
+                } else {
+                    println!("Proved ({})", names.join(" "));
+                }
+                Ok(0)
+            }
+            Err(e) if json => {
+                println!("{}", risp_interpreter::diagnostic::json(&e));
+                Ok(1)
+            }
+            Err(e) => Err(e.into()),
+        };
+    }
+    if first == "check" && argv.clone().any(|a| a == "--json") {
+        let args = argv.collect::<Vec<_>>();
+        let file = match args.as_slice() {
+            [flag, file] if flag == "--json" && file != "--json" => file,
+            [file, flag] if flag == "--json" && file != "--json" => file,
+            _ => return Err("usage: risp check --json FILE".into()),
+        };
+        let input = if file == "-" {
+            let mut bytes = Vec::new();
+            io::stdin().read_to_end(&mut bytes)?;
+            modules::load_stdin_bytes(bytes)
+        } else {
+            modules::load_file(Path::new(file))
+        };
+        return match input.and_then(|input| input.prepare()) {
+            Ok(_) => {
+                println!(r#"{{"version":1,"ok":true}}"#);
+                Ok(0)
+            }
+            Err(error) => {
+                println!("{}", risp_interpreter::diagnostic::json(&error));
+                Ok(1)
+            }
+        };
     }
     let command = matches!(
         first.as_str(),
@@ -94,6 +140,8 @@ fn run() -> Result<u8, Box<dyn Error>> {
             | "trace"
             | "emit"
             | "build"
+            | "build-restricted"
+            | "restricted"
             | "emit-script"
     );
     let (op, file) = if command {
@@ -101,7 +149,11 @@ fn run() -> Result<u8, Box<dyn Error>> {
     } else {
         ("script".to_owned(), first)
     };
-    let input = if file == "-" {
+    let input = if matches!(op.as_str(), "restricted" | "build-restricted") {
+        modules::load_restricted_file(Path::new(&file))?
+    } else if op == "script" && file == risp_kernel::SQLITE_REQUEST {
+        modules::load_stdin(include_str!("../../stdlib/sqlite-request.risp").to_owned())?
+    } else if file == "-" {
         let mut bytes = Vec::new();
         io::stdin().read_to_end(&mut bytes)?;
         modules::load_stdin_bytes(bytes)?
@@ -120,7 +172,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
         return Ok(0);
     }
     let ready = input.prepare()?;
-    if op == "build" {
+    if op == "build" || op == "build-restricted" {
         let path = Path::new(&file);
         let output: std::path::PathBuf = match argv.next().as_deref() {
             None if file != "-" => {
@@ -129,10 +181,43 @@ fn run() -> Result<u8, Box<dyn Error>> {
                 name.into()
             }
             Some("-o") if argv.len() == 1 => argv.next().unwrap().into(),
-            _ => return Err("usage: risp build FILE [-o EXECUTABLE]".into()),
+            _ => return Err(format!("usage: risp {op} FILE [-o EXECUTABLE]").into()),
         };
-        risp_interpreter::build::executable(&ready, path, &output)?;
+        if op == "build-restricted" {
+            risp_interpreter::build::restricted_executable(&ready, path, &output, &input)?;
+        } else {
+            risp_interpreter::build::executable(&ready, path, &output)?;
+        }
         return Ok(0);
+    }
+    if op == "restricted" {
+        let invocation = risp_grants::Invocation::parse(argv)?;
+        let args = ready.script_arguments(invocation.args)?;
+        let mut host = risp_kernel::RestrictedHost::with_once(
+            &invocation.reads,
+            &invocation.writes,
+            &invocation.write_once,
+            invocation.stderr,
+        )?;
+        let result = ready.invoke_with_host("main", &[], args, None, &mut host);
+        if let Some((site, reason)) = host.take_denial() {
+            risp_interpreter::diagnostic::report_denial(&input, site, &reason, invocation.json);
+            // A hard host failure has just been reported. Checked I/O can
+            // recover, in which case the script still chooses its exit status.
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind == risp_interpreter::Kind::HostError)
+            {
+                return Ok(1);
+            }
+        }
+        let value = result.map_err(|e| input.locate(e))?;
+        return match value {
+            Value::Failure(message) if invocation.stderr => Err(message.into()),
+            Value::Failure(_) => Err("script returned an error".into()),
+            Value::Success(value) => script_exit(*value),
+            plain => script_exit(plain),
+        };
     }
     if op == "script"
         || (op == "run" && (argv.peek().is_none() || argv.peek().map(String::as_str) == Some("--")))
@@ -154,11 +239,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
             Value::Failure(message) => return Err(message.into()),
             plain => plain,
         };
-        return match status {
-            Value::Unit => Ok(0),
-            Value::U32(status) => Ok(status as u8),
-            _ => Err("InterfaceError: invalid script exit value".into()),
-        };
+        return script_exit(status);
     }
     match (op.as_str(), argv.next()) {
         ("check", None) => println!("Ready ({})", ready.public_names().join(" ")),
@@ -310,6 +391,14 @@ fn run() -> Result<u8, Box<dyn Error>> {
     }
     Ok(0)
 }
+fn script_exit(value: Value) -> Result<u8, Box<dyn Error>> {
+    match value {
+        Value::Unit => Ok(0),
+        Value::U32(status) => Ok(status as u8),
+        _ => Err("InterfaceError: invalid script exit value".into()),
+    }
+}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(status) => std::process::ExitCode::from(status),

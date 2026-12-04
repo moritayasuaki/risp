@@ -42,10 +42,34 @@ pub fn executable(
     source: &Path,
     destination: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    build(ready, source, destination, None)
+}
+
+pub fn restricted_executable(
+    ready: &crate::Ready,
+    source: &Path,
+    destination: &Path,
+    input: &crate::modules::LoadedSource,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sites = crate::diagnostic::native_sites(input)?;
+    build(ready, source, destination, Some(&sites))
+}
+
+fn build(
+    ready: &crate::Ready,
+    source: &Path,
+    destination: &Path,
+    restricted_sites: Option<&[risp_compiler::SourceSite]>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if destination.exists() && source.canonicalize().ok() == destination.canonicalize().ok() {
         return Err("the executable and input file must have different paths".into());
     }
-    let emitted = ready.emit_script()?;
+    let emitted = if let Some(sites) = restricted_sites {
+        ready.public_call("main")?;
+        risp_compiler::emit_restricted_script(&ready.core, sites)?
+    } else {
+        ready.emit_script()?
+    };
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -66,6 +90,34 @@ pub fn executable(
     .arg(&main)
     .arg("-o")
     .arg(&binary);
+    if restricted_sites.is_some() {
+        let library = scratch.0.join("librisp_grants.rlib");
+        for (name, content) in [
+            ("grants.rs", include_str!("../../grants/src/lib.rs")),
+            ("unix.rs", include_str!("../../grants/src/unix.rs")),
+            (
+                "invocation.rs",
+                include_str!("../../grants/src/invocation.rs"),
+            ),
+        ] {
+            fs::write(scratch.0.join(name), content)?;
+        }
+        compile(
+            Command::new(&rustc)
+                .args([
+                    "--edition=2021",
+                    "--crate-type=rlib",
+                    "--crate-name",
+                    "risp_grants",
+                ])
+                .arg(scratch.0.join("grants.rs"))
+                .arg("-o")
+                .arg(&library),
+        )?;
+        let mut dependency = std::ffi::OsString::from("risp_grants=");
+        dependency.push(library);
+        cmd.arg("--extern").arg(dependency);
+    }
     if ready
         .core
         .uses_script_library(risp_kernel::ScriptLibrary::Services)

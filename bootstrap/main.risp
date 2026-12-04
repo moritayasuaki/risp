@@ -1,0 +1,28 @@
+;; Read each file independently; all definitions share the same namespace.
+(def boot-file () ((path String) (restricted Bool)) (Result (List Json))
+  (begin (let label (if restricted (bytes-to-hex (bytes-from-utf8 path)) ""))
+         (let-ok source (try-read-file path)) (boot-read-located source label)))
+
+(def main () ((files (List String))) (Result Unit)
+  (begin
+    (let restricted (string-equal (list-get-or files 0 "") "--restricted"))
+    (if (em-eq (list-len files) (if restricted 1 0))
+      (err Unit "usage: rispc [--restricted] SOURCE.risp [SOURCE.risp ...]")
+      (begin
+        (let-mut skip-option restricted)
+        (let-mut forms (list Json))
+        (let-mut failure "")
+        (for-each path files
+          (if skip-option
+            (begin (assign-root skip-option #f) (unit))
+            (if (string-equal failure "")
+              (match-result (boot-file (string-concat path "") restricted)
+                (ok parsed (for-each form parsed
+                  (begin (assign-root forms (list-push forms form)) (unit))))
+                (err message (begin
+                  (assign-root failure (string-concat path (string-concat ": " message)))
+                  (unit))))
+              (unit))))
+        (if (string-equal failure "")
+          (begin (let-ok generated (boot-module forms restricted)) (ok (print generated)))
+          (err Unit failure))))))

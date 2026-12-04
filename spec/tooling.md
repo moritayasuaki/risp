@@ -1,5 +1,34 @@
 # Interactive evaluation and packages
 
+## Use the graphical editor
+
+Open a Terminal and run `risp edit`, or open an existing file with `risp edit examples/hello-world.risp`. The executable includes the Risp editor program. Risp evaluates its actions and performs document I/O. The native host supplies the widgets, file dialogs, atomic save, and pipes to a separate Risp session. [Editor program](../interpreter/editor/editor.risp) · [Risp tests](../interpreter/editor/tests/controller.risp)
+
+To try the desktop version on a Mac with Rust, Cargo, a C++17 compiler and Homebrew, run these commands in Terminal. If you already have the checkout, start in its root and use the last command. Install FLTK first if it is missing.
+
+```sh
+brew install fltk
+git clone https://github.com/moritayasuaki/risp.git
+cd risp
+cargo run --locked --offline -p risp-interpreter --features desktop-editor -- edit
+```
+
+On Linux, install the FLTK 1.4+ development libraries, including `fltk-config`, and run the same Cargo command from the checkout. To install or update the `risp` command on your path, run `cargo install --locked --offline --path interpreter --features desktop-editor --force` in the repository root.
+
+1. Start with `risp edit`. The **Definitions** pane contains a function named `hello` and a call to it. Click **Run** to see `Hello, world!` in **Interactions**.
+2. Type `(hello)` in the input at the bottom and press Return to call the same function. Try `:effects (hello)` to see `(print)`. Shift+Return inserts a new line.
+3. Change the greeting in **Definitions** and press ⌘R on Mac or Ctrl+R on Linux. Run starts a fresh session from the current text, including unsaved edits. Use **Save** to keep your changes in a UTF-8 file.
+
+To try the writer example, use **Open** to select `examples/factory-io.risp`, then click **Run**. Enter `:type (writer "notes.txt")` to see `(Fn (String) Unit)` and `:effects (writer "notes.txt")` to see `(eprint)`. Both inspections leave the file untouched. To check what the returned callback writes, run `./target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf` in Terminal from the checkout. It prints `Proved (writer-logs-then-writes)`. [Writer source](../examples/factory-io.risp) · [LF contract](../lf/writer-factory.lf)
+
+Run checks the module declarations together, then evaluates top-level expressions in order. When you open a script that only defines functions, invoke the one you want in Interactions, such as `(hello)` or `(main)`. Relative imports and file operations use the document’s directory. An untitled document uses the directory where you launched the editor.
+
+To use the greeting as a command-line script, replace the final top-level `(hello)` with `(def main () () Unit (hello))`, save it as `greeting.risp`, and run `risp greeting.risp` in Terminal. You can also call `(main)` in Interactions after clicking **Run**.
+
+When a program calls `(read-line)`, type the input text in the same box and press Return. **Run → Send End of Input** closes the input stream. **Stop** ends the running session, including a program waiting for input. Press **Run** to start again.
+
+To explore the editor itself, open `risp edit interpreter/editor/editor.risp` from the checkout and click **Run**. Enter `(editor-action "run" #f #t #t)` in Interactions to see the three requests issued by Run during an active session: stop the old session, clear the transcript, and start a new one. Enter `:effects (editor-read "lesson.risp")` to inspect the file-read effect. After editing the controller, use `risp test interpreter/editor/tests` to check your changes. Rebuild the executable to use them in the installed editor.
+
 ## Try code in the REPL
 
 Run `risp repl` from the directory containing your script. Enter an expression and press Return. The interpreter waits for the rest of an open list or quoted string. A semicolon starts a comment through the end of the physical line. A physical newline inside a REPL string becomes a newline in its value. In a script file, write that newline as `\n`.

@@ -1,0 +1,10 @@
+;; The checker derives the coefficients from the function body.
+(def twice-plus-one () ((x U32)) U32 (add (add x 1) x))
+
+(lf
+  (theorem twice-plus-one-law
+    (WordAffine (core twice-plus-one) 2 1)
+    (by-affine twice-plus-one))
+  (theorem reused-law
+    (WordAffine (core twice-plus-one) 2 1)
+    twice-plus-one-law))

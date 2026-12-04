@@ -1,0 +1,102 @@
+(import "check.risp" child passed)
+(import "std/test" expect)
+
+;; Use a temporary working directory and relative grant names. The compiler
+;; and linker run outside the restricted guest.
+(def compile-restricted () ((compiler String) (directory String) (rustc String) (file String)) (Result String)
+  (begin
+    (let-ok translated (child compiler (list String "--restricted" file)
+                        (map-put (map-empty String) "PATH" "")))
+    (let-ok rust (passed "restricted rispc" translated))
+    (let-ok source (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat source "") rust))
+    (let-ok bin (try-temp-file))
+    (let-ok linked (child rustc (list String "--edition=2021" "--crate-name" "reviewed_write"
+      "--extern" (string-concat "risp_boot_restricted_rt=" (path-join directory "librisp_boot_restricted_rt.rlib"))
+      "-L" (string-concat "dependency=" directory) source "-o" (string-concat bin "")) (map-empty String)))
+    (let-ok built (passed "restricted rustc" linked))
+    (ok bin)))
+
+(def one-shot () ((compiler String) (directory String) (rustc String)) (Result Unit)
+  (begin
+    (let-ok src (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat src "") (string-join (list String
+      "(def main () ((dest String)) (Result Unit)"
+      "  (begin (let-ok first (try-write-file (string-concat dest \"\") \"first\"))"
+      "         (let-ok again (try-write-file dest \"second\")) (ok (unit))))") "\n")))
+    (let-ok bin (compile-restricted compiler directory rustc src))
+    (let-ok dest (try-temp-file))
+    (let name (path-name dest))
+    (let-ok run (try-run-process-with bin (list String "--write-once" (string-concat name "")
+      "--json" "--" name) (path-parent dest) (map-empty String) 0))
+    (let-ok denied (expect (if (is-zero (field run 0)) #f
+      (string-contains (field (field run 1) 0) "risp.permission.denied")) "expected second write denial"))
+    (let-ok data (try-read-file dest))
+    (expect (string-equal data "first") "second write replaced the first")))
+
+(def check-files () ((compiler String) (directory String) (rustc String)) (Result Unit)
+  (begin
+    (let example "examples/reviewed-write.risp")
+    (let-ok bin (compile-restricted (string-concat compiler "") (string-concat directory "")
+                 (string-concat rustc "") (string-concat example "")))
+    (let-ok input (try-temp-file))
+    (let-ok output (try-temp-file))
+    (let-ok protected (try-temp-file))
+    (let-ok seeded (try-write-file (string-concat input "") "雪,hello"))
+    (let-ok sentinel (try-write-file (string-concat protected "") "keep"))
+    (let folder (path-parent input))
+    (let read-name (path-name input))
+    (let write-name (path-name output))
+    (let other (path-name protected))
+    (let-ok preview (try-run-process-with (string-concat bin "") (list String
+      "--read" (string-concat read-name "") "--stderr" "--"
+      "preview" (string-concat read-name "") (string-concat other "")) (string-concat folder "") (map-empty String) 0))
+    (let-ok previewed (expect (is-zero (field preview 0)) "preview required a write grant"))
+    (let-ok message (expect (string-equal (field (field preview 1) 1)
+      (string-concat "Would replace " (string-concat other "\n"))) "wrong preview output"))
+    (let-ok unchanged (try-read-file (string-concat protected "")))
+    (let-ok untouched (expect (string-equal unchanged "keep") "preview changed the file"))
+    (let-ok run (try-run-process-with (string-concat bin "") (list String
+      "--read" (string-concat read-name "") "--write" (string-concat write-name "") "--"
+      "apply" (string-concat read-name "") (string-concat write-name "")) (string-concat folder "") (map-empty String) 0))
+    (let-ok accepted (passed "permitted write" run))
+    (let-ok copied (try-read-file output))
+    (let-ok copied-ok (expect (string-equal copied "雪,hello") "wrong granted output"))
+    (let-ok blocked (try-run-process-with bin (list String "--json" "--read" (string-concat read-name "")
+      "--write" write-name "--" "apply" read-name other) folder (map-empty String) 0))
+    (let-ok denied (expect (if (is-zero (field blocked 0)) #f #t) "unauthorized write succeeded"))
+    (let report (field (field blocked 1) 0))
+    (let-ok parsed (from-tagged (json-parse report)))
+    (let lookup (json-get parsed "code"))
+    (let-ok code (from-checked (json-as-string (field lookup 1)) "missing diagnostic code"))
+    (let-ok valid (expect (string-equal code "risp.permission.denied") "wrong denial diagnostic"))
+    (let location (json-get parsed "file"))
+    (let-ok label (from-checked (json-as-string (field location 1)) "missing filename"))
+    (let-ok file-ok (expect (string-equal label example) "diagnostic names the wrong source file"))
+    (let-ok original (try-read-file example))
+    (let before (list-get-or (string-split original "(try-write-file") 0 ""))
+    (let offset (json-get parsed "offset"))
+    (let-ok site-ok (expect (string-equal (json-stringify (field offset 1))
+                    (format-i64 (bytes-len (bytes-from-utf8 before)))) "wrong write location"))
+    (let-ok preserved (try-read-file protected))
+    (let-ok safe (expect (string-equal preserved "keep") "protected file changed"))
+    (let-ok once (one-shot compiler directory rustc))
+    (ok (print "Restricted rispc passed read-only preview, permitted copy, write-once enforcement and denial diagnostics."))))
+
+(def main () ((compiler String) (directory String) (rustc String)) (Result Unit)
+  (begin
+    (let-ok cfg (child (string-concat rustc "") (list String "--print" "cfg") (map-empty String)))
+    (let-ok target (passed "rustc target configuration" cfg))
+    (let supported (if (string-contains target "target_os=\"macos\"") #t
+      (if (string-contains target "target_os=\"linux\"")
+        (if (string-contains target "target_arch=\"x86_64\"") #t
+          (if (string-contains target "target_arch=\"x86\"") #t (string-contains target "target_arch=\"aarch64\"")))
+        #f)))
+    (if supported (check-files compiler directory rustc)
+      (begin
+        (let-ok bin (compile-restricted compiler directory rustc "examples/reviewed-write.risp"))
+        (let-ok run (child bin (list String "--read" "unavailable" "--" "preview" "unavailable" "out") (map-empty String)))
+        (let-ok denied (expect (if (is-zero (field run 0)) #f
+          (string-contains (field (field run 1) 1) "restricted file grants are unavailable on this platform"))
+          "unsupported platform accepted a file grant"))
+        (ok (print "Restricted rispc rejected file grants on this platform."))))))

@@ -4,6 +4,7 @@ use risp_kernel::{binding_name, read, ExprNode, Stmt, Tree};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const HELP: &str = "Enter an expression, a def, a view, an import, or (let name [Type] expression).
@@ -208,11 +209,78 @@ impl Input {
 }
 
 pub fn run() -> Result<()> {
+    interactions(Session::default())
+}
+
+/// Load one editor buffer, then let interactions use the same definitions and host.
+/// The launcher starts this process in the document's directory so subsequent
+/// interactions and program I/O resolve relative paths exactly as they do during Run.
+pub fn run_editor(source_name: &Path, snapshot: &Path) -> Result<()> {
+    let session = load_editor_buffer(source_name, std::fs::read_to_string(snapshot)?)?;
+    interactions(session)
+}
+
+fn load_editor_buffer(source_name: &Path, source: String) -> Result<Session> {
+    let source = modules::mask_shebang(source);
+    let label = source_name.to_string_lossy();
+    let (declarations, expressions): (Vec<_>, Vec<_>) = read(&source)
+        .map_err(|e| crate::diagnostic::annotate(e, &label, &source))?
+        .into_iter()
+        .partition(|t| {
+            matches!(
+                t.form(),
+                Ok(("def" | "view" | "import" | "export" | "lf" | "staged", _))
+            )
+        });
+
+    // Preserve byte positions and line breaks so the module checker reports
+    // errors against the document even when expressions precede its definitions.
+    let mut module = source.as_bytes().to_vec();
+    for t in &expressions {
+        for byte in &mut module[t.start..t.end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    let module = String::from_utf8(module).expect("masked whole UTF-8 spans");
+    let ready = modules::load_buffer(source_name, module)?.prepare()?;
+    let mut session = Session::default();
+    // Staged definitions become ordinary functions only after preparation.
+    // For ordinary programs keep the import declarations, including aliases,
+    // so expressions in the editor share the document's vocabulary.
+    let (declaration_text, forms) = if declarations
+        .iter()
+        .any(|t| matches!(t.form(), Ok(("staged", _))))
+    {
+        (ready.residual(), read(ready.residual())?)
+    } else {
+        (source.as_str(), declarations)
+    };
+    for t in forms {
+        let name = match t.form()? {
+            ("def" | "view", [name, ..]) => Some(binding_name(name)?),
+            ("import", _) => None,
+            _ => continue,
+        };
+        session
+            .declarations
+            .push((name, declaration_text[t.start..t.end].to_owned()));
+    }
+    for t in expressions {
+        session.form(&t, &source, Mode::Evaluate).map_err(|e| {
+            let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
+            format!("{label}:{line}: while evaluating a top-level form\n{e}")
+        })?;
+    }
+    Ok(session)
+}
+
+fn interactions(mut session: Session) -> Result<()> {
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
     let mut input = Input::default();
     let mut mode = Mode::Evaluate;
-    let mut session = Session::default();
     loop {
         if interactive {
             eprint!(

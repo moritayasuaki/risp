@@ -126,10 +126,12 @@ sys.stderr.write('418 ' + method + '\\n{"x-example":["one","two"]}')
     assert not recorded.exists()
 
 
-def runtime_env(command, **extra):
+def runtime_env(command, http=False, **extra):
     env = {**os.environ, **extra}
-    if not str(command[0]).endswith("-raw"):
-        env["PATH"] = ""
+    raw = str(command[0]).endswith("-raw")
+    # Raw HTTP uses curl. Raw SQLite needs only the freshly built Risp helper.
+    if not (raw and http):
+        env["PATH"] = str(RISP.parent) if raw else ""
     return env
 
 
@@ -151,7 +153,8 @@ def offline(command, db):
     assert sql("transaction", "", [batch[0]]) == [{"changes": 1, "lastrowid": 2}]
     assert "parameter" in sql("query", "SELECT ?", [[1, 2]], 1)
     assert "integer" in sql("query", "SELECT ?", [2 ** 80], 1).lower()
-    assert "finite" in run(command, "execute", db, "INSERT INTO notes (body) VALUES (?)", "[1e9999]", code=1)
+    assert "finite" in run(command, "execute", db, "INSERT INTO notes (body) VALUES (?)", "[1e9999]",
+                           code=1, env=runtime_env(command))
     assert "transaction item" in sql("transaction", "", [[], {}], 1)
     assert "syntax" in sql("query", "SELEC 1", [], 1)
     assert run(command, "replace", r"(\w+):([0-9]+)", "é abc:12; x:3", "$2/$$$1") == "é 12/$abc; 3/$x\n"
@@ -192,7 +195,7 @@ def live(commands, tmp):
         url = f"http://127.0.0.1:{server.server_port}"
         try:
             for command in commands:
-                env = runtime_env(command, **proxy)
+                env = runtime_env(command, http=True, **proxy)
                 for method, path, body, code in [("POST", "/echo", "@test 🌍", 200),
                                                  ("GET", "/missing", "", 404), ("HEAD", "/", "", 200)]:
                     reply = json.loads(run(command, "request", method, url + path, body, env=env))
@@ -208,7 +211,7 @@ def live(commands, tmp):
                 assert json.loads(reply["body"]) == 'quotes: "🌍"'
                 assert server.observed[-1][2]["Content-Type"] == "application/json"
             for command in runners(ROOT / "examples/fetch-text.risp", tmp):
-                env = runtime_env(command, **proxy)
+                env = runtime_env(command, http=True, **proxy)
                 assert run(command, url, env=env) == "sample🌍\n"
                 failed = subprocess.run([*command, url + "/missing"], env=env, capture_output=True, timeout=10)
                 assert (failed.returncode, failed.stdout, failed.stderr) == (1, "sample🌍\n".encode(), b"")
@@ -239,7 +242,7 @@ def main():
         offline_http(commands[1], tmp)  # Raw rustc emission uses the external curl adapter.
         db = tmp / "example.sqlite"
         for command in runners(ROOT / "examples/record-note.risp", tmp):
-            run(command, db, "today's note")
+            run(command, db, "today's note", env=runtime_env(command))
         with sqlite3.connect(db) as connection:
             assert connection.execute("SELECT body FROM notes ORDER BY rowid").fetchall() == [("today's note",)] * 3
         # A direct service instruction also needs its native adapter in a deployed build.

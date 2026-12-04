@@ -1236,6 +1236,64 @@ The function below has executable type `U32 → U32`. The theorem `inc-at-41` na
 
 In the first theorem, `32` bounds evaluation derivation height (§7). Changing the function body to `(add x 2)` makes replay produce evidence for `43`, so the claim about `42` fails. In the second theorem, `h` is a hypothesis that a given function `f` returns its input on every word. Applying `h` to `41` substitutes `41` for both occurrences of `n` in `Returns f n n`. This derives a conditional theorem about any `f`. The replay for `inc` proves just the one concrete call.
 
+#### Prove a function property for every word
+
+Write the specification beside the function. This theorem says that for every `U32` argument `x`, calling `twice-plus-one` terminates and returns `2*x+1` with 32-bit wrapping arithmetic.
+
+```lisp
+(def twice-plus-one () ((x U32)) U32 (add (add x 1) x))
+
+(lf
+  (theorem twice-plus-one-law
+    (WordAffine (core twice-plus-one) 2 1)
+    (by-affine twice-plus-one)))
+```
+
+Run `risp check lf/word-property.risp` from the checkout. The checker reads the executable body, computes its input coefficient and constant offset, and compares those with the claim. Changing the literal `1` in the body to `2` makes the same theorem fail with a diagnostic identifying the property the new body establishes. The checked theorem name is available to later declarations in the file. A person or an AI can write either the specification or the implementation, then use the same command to check their agreement. [Runnable proof](../lf/word-property.risp)
+
+The reflected body may contain its single word parameter, word literals, and nested binary `add`. The argument has coefficients `(1,0)`, a constant `k` has `(0,k)`, and addition combines coefficients and offsets modulo 2³². The restricted grammar ensures termination and excludes host effects. Programs with calls, conditionals, or mutable local state require another proof method. For example, `by-run` can check an eligible function at a particular input.
+
+Keep a specification in a separate file when someone else supplies the implementation. Running the following command prints `Proved (output-is-twice-input-plus-one)`.
+
+```sh
+risp prove lf/word-property.risp lf/word-contract.lf
+```
+
+The contract has its own LF signature and resolves `core` names against the program's public functions. It must contain at least one theorem. It can declare families and proved lemmas, and an explicit `Pi` binder may express a conditional theorem. A bare `rule` in a contract is rejected because it introduces an assumption. Removing inline proofs or adding assumed rules in the implementation cannot discharge the separate contract. Use `risp prove --json PROGRAM CONTRACT.lf` to get a list of checked theorem names on success or a structured diagnostic on failure. [Independent contract](../lf/word-contract.lf)
+
+#### Prove which data a function requests to write
+
+```lisp
+(def save () ((path String) (text String)) Unit (write-file path text))
+
+(lf (theorem save-writes-its-arguments
+      (WritesText (file-writer save))
+      (by-write-file save)))
+```
+
+Run `risp prove lf/write-text.risp lf/write-text.lf` to check this claim from a separate specification. For all pairs of strings, the function issues one text-write request with the first argument as its destination and the second as its contents. The host determines whether the write succeeds or fails. Under the restricted host, the denied request preserves the protected files. Changing the body to `(write-file text path)` keeps the same effect row and causes the proof to fail. [Writer](../lf/write-text.risp) · [Independent contract](../lf/write-text.lf) · [Lean semantics](../lf/LFWriteContract.lean)
+
+The protected family `WritesText` takes one `FileWriter`. Its `file-writer` index identifies a public, monomorphic function with two immutable owned `String` parameters and result `Unit`. The proof form checks that its entire body is a single `write-file` on the two resolved parameter bindings in order. Calls through helpers, conditional writes and additional logging fall outside this rule.
+
+#### Prove what a returned writer does
+
+The `writer` function in `examples/factory-io.risp` takes a path, logs `"opening"` and returns a callback. Keep this LF theorem in a separate file to check both stages against the actual definition.
+
+```lisp
+(lf
+  (theorem writer-logs-then-writes
+    (LogsThenWritesCaptured (writer-factory writer))
+    (by-writer-factory writer)))
+```
+
+```sh
+target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf
+```
+
+For every path, creating the callback issues exactly one `eprint` request with the source's string literal. A successful log returns the callback with that path in its environment. For every supplied text, invoking that same callback issues exactly one `write-file` request with the captured path as destination and the text as contents. A successful write returns `Unit`. Discarding the callback skips the write. A failed log yields no callback. Both the interpreter and compiled I/O model preserve this order, including on host errors. Checking the proof itself performs no program I/O. [Function](../examples/factory-io.risp) · [Runnable contract](../lf/writer-factory.lf)
+
+The factory must be public and monomorphic, with one immutable owned `String` parameter and result `(Fn (String) Unit)`. The proof rule recognizes a literal stderr log followed by a returned lambda that captures the parameter and directly writes its own string argument there. Renaming either parameter preserves the proof. Swapping path and text, substituting a constant path or logging again at invocation invalidates it. Changing the log literal alone preserves the claim. The host still decides whether each request succeeds. [Host semantics](risp-host-io.md#capturing-a-factory-argument)
+
 #### Declarations and checking
 
 An `(lf decl*)` block can appear anywhere among the top-level forms. All blocks in one file share an ordered proof signature. Reserve the LF grammar words and built-in names inside blocks. Rule and theorem names have their own namespace, distinct from executable globals. A declaration can refer to earlier LF declarations and the built-in signature. Its name must be fresh. A binder scopes over its body and uses capture-avoiding substitution. The symbol `type` is the kind of LF types. LF term binders range over inhabitants of such types.
@@ -1245,7 +1303,9 @@ decl ::= (family F K) | (rule c A) | (theorem c A t)
 K    ::= type | (Pi (x A) K)
 A,B  ::= F | (F t+) | (Pi (x A) B)
 t,u  ::= x | c | n | (lam x t) | (app t u) | (the A t)
-       | (core f) | (by-run f n k)
+       | (core f) | (by-run f n k) | (by-affine f)
+       | (file-writer f) | (by-write-file f)
+       | (writer-factory f) | (by-writer-factory f)
 ```
 
 Here `F` ranges over family constants including the built-ins, and `n,k` are §2 numerals. A family declaration introduces a fresh opaque family of the well-formed kind `K`. Applying a family consumes one Π binder per index, checking the index and substituting it in the remaining kind until `type` is reached. A rule introduces an object-logic assumption of well-formed type `A`. After opening its leading Π binders, the result must have a user-declared family as its head. A theorem checks its body against a well-formed `A` and then introduces a transparent definition. A derivation using user rules is relative to those rules. Interpreting a new judgment as a fact about Risp also requires a sound interpretation of each of its rules. This use of types to represent judgments follows LF. [Harper, Honsell and Plotkin, *A Framework for Defining Logics*](https://www.lfcs.inf.ed.ac.uk/reports/87/ECS-LFCS-87-23/)
@@ -1261,7 +1321,9 @@ Variables and constants synthesize their declared types. To check a term that sy
 
 #### Evidence about the emitted core
 
-The initial built-in signature contains `Word : type`, `WordFn : type` and `Returns : Πf:WordFn. Πx:Word. Πy:Word. type`. An LF numeral synthesizes `Word`. The term `(core f)` synthesizes `WordFn` for a public monomorphic function with one owned `U32` argument and a `U32` result. It denotes that definition's resolved identity **in the current checked module**. For staged code this is the definition reached through the export in `Q`. A proof editor can follow its provenance back to the template by [Editor §22](risp-editor-spec.md#s22).
+The protected family `LogsThenWritesCaptured : Πf:WriterFactory. type` relates the callback returned by `f` to the path passed to that particular call. The term `(writer-factory f)` identifies the checked public function. `(by-writer-factory f)` establishes the claim by inspecting both the factory and the body of its returned closure.
+
+The initial built-in signature contains `Word : type` and `WordFn : type`. It also contains `FileWriter : type` and `WritesText : Πf:FileWriter. type`. The families `Returns` and `WordAffine` each have kind `Πf:WordFn. Πx:Word. Πy:Word. type`. An LF numeral synthesizes `Word`. The term `(core f)` synthesizes `WordFn` for a public monomorphic function with one owned `U32` argument and a `U32` result. It denotes that definition's resolved identity **in the current checked module**. For staged code this is the definition reached through the export in `Q`. A proof editor can follow its provenance back to the template by [Editor §22](risp-editor-spec.md#s22).
 
 To type `(by-run f n k)`, check the premises for `(core f)`. Use [Interpreter §19](risp-interpreter-spec.md#s19)'s driver for the word `n` and evaluate the closed call with §7.2's canonical derivation-height bound `k`. A return of the word `m` produces a checked evidence constant of type `Returns (core f) n m`. Its identity records the module, function, input, output and bound. Check this premise when elaborating the evidence. Subsequent LF conversion treats it as an opaque constant. A specified bound that times out fails the premise and gives `StaticError`. Exhausting an implementation resource before deciding the premise gives `Limit(proof)`. A §7 fault on this checked input is an implementation defect under §11. Every check uses the complete current module, including callees.
 
@@ -1282,6 +1344,8 @@ The ordered Lean checker validates each family kind, enforces the user-family he
 
 Parallel β reduction is confluent for all resolved terms. Normal forms are unique, including under binders. For every term with a simple arity derivation, iterated complete development reaches its normal form. For two such terms, the conversion checker used by ordered declarations decides β equality at all sufficiently large budgets. The proof uses de Bruijn renaming and simultaneous capture-avoiding substitution. [Conversion](../lf/LFConversion.lean) · [Normalization and certificate checking](../lf/LFNormalization.lean)
 
-The semantic theorem assumes a model interpreting dependent products, the three builtins and all preceding user rules. It also assumes that successful replay implies the chosen execution observation. The full ordinary Lean evaluator discharges this replay premise. `Risp.LF.FullCore.checked_return` derives a finite returning invocation of the same module and host driver from an accepted LF return proposition. Relating Rust source elaboration and runtime transitions to these Lean judgments for every input remains open. Completeness of the arity elaborator for every extrinsic dependent typing derivation also remains open. [Interpretation and replay](../lf/LFSoundness.lean) · [Replay machine](../fuel-proof/Replay.lean)
+The return theorem assumes a model interpreting dependent products, the three replay builtins and all preceding user rules. It also assumes that successful replay implies the chosen execution observation. The full ordinary Lean evaluator discharges this replay premise. `Risp.LF.FullCore.checked_return` derives a finite returning invocation of the same module and host driver from an accepted LF return proposition. Relating Rust source elaboration and runtime transitions to these Lean judgments for every input remains open. Completeness of the arity elaborator for every extrinsic dependent typing derivation also remains open. [Interpretation and replay](../lf/LFSoundness.lean) · [Replay machine](../fuel-proof/Replay.lean)
 
-Run `lake build LFDeclarations`, `cargo build --locked --offline` and `python3 -B conformance/check_lf.py` from the repository root. The conformance runner reads actual LF blocks, obtains the ordinary or staged residual and public map from the Rust implementation, and checks the same declarations against the corresponding scalar machine in Lean. Its fixtures cover quantified theorems, dependent family indices, transparent expansion, β conversion, protected rules and failed replay. [Conformance runner](../conformance/check_lf.py)
+For affine reflection, Lean reconstructs a typed expression from the ordinary definition. Whenever the reflected rule supplies `WordAffine (core f) a b`, its certificate proves termination of the public machine call and its result `a*n+b` for every word `n`. The executable LF checker implements the same reflection on its own prepared expression. Differential tests compare their verdicts on real source files. [Reflection and soundness](../lf/LFAffine.lean)
+
+Run `lake build LFAffine LFWriteContract LFWriterFactory CoreEvidence`, `cargo build --locked --offline` and `python3 -B conformance/check_lf.py` from the repository root to repeat the independent Lean comparison. The conformance runner reads actual LF blocks, obtains the ordinary or staged residual and public map from the Rust implementation, and checks the same declarations against the corresponding scalar or I/O semantics in Lean. Its fixtures cover quantified theorems, dependent family indices, transparent expansion, β conversion, protected rules, affine reflection, exact file-write requests, returned writer callbacks and failed replay. [Conformance runner](../conformance/check_lf.py)

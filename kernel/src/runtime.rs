@@ -515,6 +515,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                 pair(Value::String(stdout), Value::String(stderr)),
             )
         }
+        self.host.set_request_site(offset);
         match (op.strip_prefix("try-").unwrap_or(op), args) {
             ("print", [Arg::Val(Value::String(s))]) => {
                 finish(op, offset, self.host.print(s), |()| Value::Unit)
@@ -646,7 +647,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                 let result = if kind == "http-transport" {
                     self.host.http_transport(&args)
                 } else {
-                    self.host.sqlite_transport(&args, crate::SQLITE_DRIVER)
+                    self.host.sqlite_transport(&args, crate::SQLITE_REQUEST)
                 };
                 finish(op, offset, result, process_result)
             }
@@ -885,6 +886,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                     let Value::String(path) = self.value()? else {
                         return Err(fault("expected a stream path"));
                     };
+                    self.host.set_request_site(offset);
                     match self.host.open_read(&path) {
                         Ok(reader) => self.tasks.push(Task::ReadStream(Stream {
                             records: record_stream::Records::new(reader),

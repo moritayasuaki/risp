@@ -7,6 +7,8 @@ use std::{env, fs};
 
 /// One invocation may be connected to process I/O or to an embedding host.
 pub trait HostIo {
+    /// Set after evaluating operands, immediately before dispatch to the host.
+    fn set_request_site(&mut self, _offset: usize) {}
     fn replace_copy(&mut self, _source: &str, _destination: &str) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -173,7 +175,7 @@ pub trait HostIo {
     fn sqlite_transport(
         &mut self,
         args: &[String],
-        driver: &str,
+        request_command: &str,
     ) -> io::Result<(u32, (String, String))> {
         if args.len() != 4 {
             return Err(io::Error::new(
@@ -181,9 +183,9 @@ pub trait HostIo {
                 "invalid SQLite request",
             ));
         }
-        let mut argv = vec!["-I".into(), "-c".into(), driver.to_owned()];
+        let mut argv = vec![request_command.to_owned()];
         argv.extend_from_slice(args);
-        self.run_process("python3", &argv)
+        self.run_process("risp", &argv)
     }
     /// Run an executable with literal argv and closed stdin. Return exit status and UTF-8 streams.
     fn run_process(
@@ -467,7 +469,7 @@ impl HostIo for ProcessHost {
     fn sqlite_transport(
         &mut self,
         args: &[String],
-        _driver: &str,
+        _request_command: &str,
     ) -> io::Result<(u32, (String, String))> {
         let [path, mode, sql, params] = args else {
             return Err(io::Error::new(

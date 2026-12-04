@@ -1,0 +1,330 @@
+;; Emit one Rust translation unit from the bootstrap reader's syntax trees.
+;; Only the standard Rust compiler and the small runtime ABI are needed after
+;; the seed stage. User function names and variable names occupy distinct spaces.
+(def boot-fn-name () ((name String)) String
+  (string-concat "rf_" (bytes-to-hex (bytes-from-utf8 name))))
+(def boot-var-name () ((name String)) String
+  (string-concat "rv_" (bytes-to-hex (bytes-from-utf8 name))))
+
+(def em-atom () ((node Json)) String
+  (begin (let text (json-as-string node)) (field text 1)))
+(def em-eq () ((a U32) (b U32)) Bool
+  (i64-equal (u32-to-i64 a) (u32-to-i64 b)))
+(def em-ident () ((node Json)) (Result String)
+  (begin (let name (em-atom node))
+         (if (lex-identifier (string-concat name "")) (ok name)
+             (err String "expected identifier"))))
+(def em-binder () ((node Json)) (Result String)
+  (begin
+    (let-ok name (em-ident node))
+    (let special (string-contains
+      " Unit Bool U32 I64 String Bytes Json List Map Pair Result def if begin let let-mut let-ok assign-root for-each unit pair field drop match-result ok err result-ok result-err map-empty list "
+      (string-concat " " (string-concat name " "))))
+    (if (if special #t (if (string-equal (boot-signature (string-concat name "")) "?") #f #t))
+      (err String (string-concat "reserved bootstrap binding name: " name))
+      (ok name))))
+(def em-var () ((node Json)) (Result String)
+  (begin (let-ok name (em-binder node)) (ok (boot-var-name name))))
+(def em-type () ((node Json)) (Result String)
+  (if (string-equal (json-kind node) "string")
+    (begin (let name (em-atom node))
+      (if (string-equal name "Unit") (ok "()")
+      (if (string-equal name "Bool") (ok "bool")
+      (if (string-equal name "U32") (ok "u32")
+      (if (string-equal name "I64") (ok "i64")
+      (if (string-equal name "String") (ok "String")
+      (if (string-equal name "Bytes") (ok "rt::Bytes")
+      (if (string-equal name "Json") (ok "rt::Json")
+        (err String (string-concat "unsupported bootstrap type: " name))))))))))
+    (begin
+      (let array (json-as-array node)) (let fields (field array 1))
+      (let head (em-atom (list-get-or fields 0 (json-null))))
+      (let-ok a (em-type (list-get-or fields 1 (json-string ""))))
+      (if (em-eq (list-len fields) 2)
+        (if (string-equal head "List") (ok (string-join (list String "Vec<" a ">") ""))
+        (if (string-equal head "Map") (ok (string-join (list String "std::collections::BTreeMap<String," a ">") ""))
+        (if (string-equal head "Result") (ok (string-join (list String "Result<" a ",String>") ""))
+          (err String "unsupported bootstrap type constructor"))))
+        (if (if (em-eq (list-len fields) 3) (string-equal head "Pair") #f)
+          (begin (let-ok b (em-type (list-get-or fields 2 (json-null))))
+                 (ok (string-join (list String "(" a "," b ")") "")))
+          (err String "malformed bootstrap type"))))))
+
+(def em-leaf () ((s String)) (Result String)
+  (if (string-equal s "#t") (ok "true")
+  (if (string-equal s "#f") (ok "false")
+  (if (lex-identifier (string-concat s "")) (ok (boot-var-name s))
+    (begin
+      (let first (list-get-or (bytes-to-list (bytes-from-utf8 s)) 0 0))
+      (if (em-eq first 34)
+        ;; boot-read validated the complete token and its escapes. Risp string
+        ;; escapes in this profile are also Rust string escapes.
+        (ok (string-concat s ".to_owned()"))
+        (if (if (em-eq first 43) #t (em-eq first 45))
+          (begin (let signed (parse-i64 s))
+                 (if (field signed 0) (ok (string-concat (format-i64 (field signed 1)) "i64"))
+                     (err String "invalid I64 literal")))
+          (begin (let word (parse-u32 s))
+                 (if (field word 0) (ok (string-concat (format-u32 (field word 1)) "u32"))
+                     (err String (string-concat "unsupported atom: " s)))))))))))
+
+;; Each sequence is compiled in order. Keep the first diagnostic.
+(def em-arguments () ((fields (List Json)) (start U32)) (Result (List String))
+  (begin (let-mut index 0) (let-mut out (list String)) (let-mut problem "")
+    (for-each item fields
+      (begin
+        (drop (if (if (i64-le (u32-to-i64 start) (u32-to-i64 index)) (string-equal problem "") #f)
+          (match-result (em-expr item)
+            (ok code (begin (assign-root out (list-push out code)) (unit)))
+            (err why (begin (assign-root problem why) (unit)))) (unit)))
+        (assign-root index (add index 1)) (unit)))
+    (if (string-equal problem "") (ok out) (err (List String) problem))))
+
+(def em-binding () ((head String) (fields (List Json))) (Result String)
+  (begin
+    (let size (list-len fields))
+    (let-ok name (em-var (list-get-or fields 1 (json-null))))
+    (let annotation (if (em-eq size 4)
+      (begin (let-ok ty (em-type (list-get-or fields 2 (json-null)))) (ok (string-concat ":" ty)))
+      (if (em-eq size 3) (ok "") (err String "malformed let binding"))))
+    (let-ok suffix annotation)
+    (let-ok value (em-expr (list-get-or fields (if (em-eq size 4) 3 2) (json-null))))
+    (if (string-equal head "let-ok")
+      (if (em-eq size 3)
+        (ok (string-join (list String "match rt::into_result(" value "){Ok(" name ")=>{") ""))
+        (err String "let-ok requires a name and a value"))
+      (ok (string-join (list String (if (string-equal head "let-mut") "let mut " "let ")
+                                   name suffix "=" value ";") "")))))
+
+(def em-statement () ((head String) (item Json)) (Result String)
+  (begin
+    (let array (json-as-array item)) (let fields (field array 1))
+    (if (string-equal head "assign-root")
+      (if (em-eq (list-len fields) 3)
+        (begin (let-ok name (em-var (list-get-or fields 1 (json-null))))
+               (let-ok value (em-expr (list-get-or fields 2 (json-null))))
+               (ok (string-join (list String name "=" value ";") "")))
+        (err String "assign-root requires a binder and a value"))
+    (if (string-equal head "drop")
+      (if (em-eq (list-len fields) 2)
+        (begin (let-ok value (em-expr (list-get-or fields 1 (json-null))))
+               (ok (string-join (list String "std::mem::drop(" value ");") "")))
+        (err String "drop takes one argument"))
+    (if (string-contains " for-each print eprint write-file " (string-concat " " (string-concat head " ")))
+      (begin (let-ok value (em-expr item)) (ok (string-join (list String "let _:()=" value ";") "")))
+      (err String "expected a block statement before the final expression"))))))
+
+(def em-block () ((fields (List Json))) (Result String)
+  (begin (let size (list-len fields)) (let-mut index 0) (let-mut parts (list String))
+    (let-mut closers (list String)) (let-mut problem "")
+    (for-each item fields
+      (begin
+        (drop (if (if (is-zero index) #f (string-equal problem ""))
+          (begin
+            (let array (json-as-array item))
+            (let raw (em-atom (list-get-or (field array 1) 0 (json-null))))
+            (let head (list-get-or (string-split raw "@") 0 ""))
+            (let last (em-eq (add index 1) size))
+            (let binding (if (string-equal head "let") #t
+                          (if (string-equal head "let-mut") #t (string-equal head "let-ok"))))
+            (let piece (if binding
+              (if last (err String "a block must end with an expression")
+                (begin
+                       (drop (if (string-equal head "let-ok")
+                         (begin (assign-root closers (list-push closers "},Err(e)=>Err(e)}")) (unit))
+                         (unit)))
+                       (em-binding head (field array 1))))
+              (if last (em-expr item) (em-statement head item))))
+            (match-result piece
+              (ok code (begin (assign-root parts (list-push parts code)) (unit)))
+              (err why (begin (assign-root problem why) (unit)))))
+          (unit)))
+        (assign-root index (add index 1)) (unit)))
+    (if (string-equal problem "")
+      (if (em-eq size 1) (err String "empty begin")
+        (ok (string-join (list String "{" (string-join parts "\n") (string-join closers "\n") "}") "\n")))
+      (err String problem))))
+
+(def em-branch () ((fields (List Json))) (Result String)
+  (if (em-eq (list-len fields) 4)
+    (begin (let-ok test (em-expr (list-get-or fields 1 (json-null))))
+           (let-ok yes (em-expr (list-get-or fields 2 (json-null))))
+           (let-ok no (em-expr (list-get-or fields 3 (json-null))))
+           (ok (string-join (list String "if " test " {" yes "} else {" no "}") "")))
+    (err String "if requires three expressions")))
+
+(def em-arm () ((node Json) (tag String)) (Result String)
+  (begin (let array (json-as-array node)) (let fields (field array 1))
+    (if (if (em-eq (list-len fields) 3)
+            (string-equal (em-atom (list-get-or fields 0 (json-null))) tag) #f)
+      (begin (let-ok name (em-var (list-get-or fields 1 (json-null))))
+             (let-ok value (em-expr (list-get-or fields 2 (json-null))))
+             (ok (string-join (list String (if (string-equal tag "ok") "Ok(" "Err(")
+                                            name ")=>{" value "}") "")))
+      (err String "invalid match-result arm"))))
+
+(def em-match () ((fields (List Json))) (Result String)
+  (if (em-eq (list-len fields) 4)
+    (begin (let-ok value (em-expr (list-get-or fields 1 (json-null))))
+           (let-ok yes (em-arm (list-get-or fields 2 (json-null)) "ok"))
+           (let-ok no (em-arm (list-get-or fields 3 (json-null)) "err"))
+           (ok (string-join (list String "match rt::into_result(" value "){" yes "," no "}") "")))
+    (err String "match-result requires two arms")))
+
+(def em-list () ((fields (List Json))) (Result String)
+  (begin (let-ok ty (em-type (list-get-or fields 1 (json-string ""))))
+         (let-ok args (em-arguments fields 2))
+         (ok (string-join (list String "Vec::<" ty ">::from([" (string-join args ",") "])") ""))))
+
+(def em-field () ((fields (List Json))) (Result String)
+  (if (em-eq (list-len fields) 3)
+    (begin
+      (let slot (em-atom (list-get-or fields 2 (json-null))))
+      (let base (list-get-or fields 1 (json-null)))
+      (let-ok place
+        (if (string-equal (json-kind base) "string") (em-var base)
+          (begin (let array (json-as-array base)) (let nested (field array 1))
+            (if (string-equal (em-atom (list-get-or nested 0 (json-null))) "field")
+              (em-field nested) (err String "field must select from a local or a field")))))
+      (if (if (string-equal slot "0") #t (string-equal slot "1"))
+        (ok (string-join (list String "(" place ")." slot) ""))
+        (err String "field index must be 0 or 1")))
+    (err String "field requires a pair and index")))
+
+(def em-call () ((head String) (args (List String))) (Result String)
+  (begin
+    (let count (list-len args))
+    (if (string-equal head "unit")
+      (if (is-zero count) (ok "()") (err String "unit takes no arguments"))
+    (if (string-equal head "pair")
+      (if (em-eq count 2) (ok (string-join (list String "(" (string-join args ",") ")") ""))
+          (err String "pair takes two arguments"))
+    (if (string-equal head "ok")
+      (if (em-eq count 1) (ok (string-join (list String "Ok::<_,String>(" (list-get-or args 0 "") ")") ""))
+          (err String "ok takes one argument"))
+      (boot-call head args))))))
+
+(def em-special () ((head String) (fields (List Json))) (Result String)
+  (begin (let size (list-len fields))
+    (if (string-equal head "if") (em-branch fields)
+    (if (string-equal head "begin") (em-block fields)
+    (if (string-equal head "match-result") (em-match fields)
+    (if (string-equal head "list") (em-list fields)
+    (if (string-equal head "map-empty")
+      (if (em-eq size 2)
+        (begin (let-ok ty (em-type (list-get-or fields 1 (json-null))))
+               (ok (string-join (list String "std::collections::BTreeMap::<String," ty ">::new()") "")))
+        (err String "map-empty requires one type"))
+    (if (string-equal head "field") (em-field fields)
+    (if (string-equal head "err")
+      (if (em-eq size 3)
+        (begin (let-ok ty (em-type (list-get-or fields 1 (json-null))))
+               (let-ok message (em-expr (list-get-or fields 2 (json-null))))
+               (ok (string-join (list String "Err::<" ty ",String>(" message ")") "")))
+        (err String "err requires a type and a message"))
+    (if (string-equal head "for-each")
+      (if (em-eq size 4)
+        (begin (let-ok name (em-var (list-get-or fields 1 (json-null))))
+               (let-ok items (em-expr (list-get-or fields 2 (json-null))))
+               (let-ok body (em-expr (list-get-or fields 3 (json-null))))
+               (ok (string-join (list String "{let items:Vec<_>=" items ";for " name " in items {let _:()=" body ";}}") "")))
+        (err String "for-each requires a binder, list and body"))
+    (if (string-contains " let let-mut let-ok assign-root drop " (string-concat " " (string-concat head " ")))
+      (err String "block statement outside its statement position")
+      (begin (let-ok args (em-arguments fields 1)) (em-call head args)))))))))))))
+
+(def em-expr () ((node Json)) (Result String)
+  (if (string-equal (json-kind node) "string") (em-leaf (em-atom node))
+    (begin
+      (let array (json-as-array node)) (let fields (field array 1))
+      (let site (string-split (em-atom (list-get-or fields 0 (json-null))) "@"))
+      (let-ok head (em-ident (json-string (list-get-or site 0 ""))))
+      (let-ok code (em-special head fields))
+      (if (em-eq (list-len site) 5)
+        (ok (string-join (list String "rt::with_site(\"" (list-get-or site 1 "") "\","
+              (list-get-or site 2 "") "," (list-get-or site 3 "") "," (list-get-or site 4 "")
+              ",||{" code "})") ""))
+        (ok code)))))
+
+
+(def em-parameter () ((node Json)) (Result (Pair String String))
+  (begin (let array (json-as-array node)) (let fields (field array 1))
+    (if (em-eq (list-len fields) 2)
+      (begin (let-ok name (em-var (list-get-or fields 0 (json-null))))
+             (let-ok ty (em-type (list-get-or fields 1 (json-null))))
+             (ok (pair (string-concat name (string-concat ":" ty)) ty)))
+      (err (Pair String String) "expected an owned (name Type) parameter"))))
+
+(def em-entry () ((types (List String)) (result String)) (Result String)
+  (begin
+    (let count (list-len types))
+    (let many (if (em-eq count 1) (string-equal (list-get-or types 0 "") "Vec<String>") #f))
+    (let-mut arguments (list String)) (let-mut valid #t)
+    (for-each ty types
+      (begin
+        (drop (if (string-equal ty "String")
+          (begin (assign-root arguments (list-push arguments "argv.next().unwrap()")) (unit))
+          (begin (assign-root valid #f) (unit))))
+        (unit)))
+    (let result-ok-type (if (string-equal result "()") #t
+                        (if (string-equal result "u32") #t
+                        (if (string-equal result "Result<(),String>") #t
+                            (string-equal result "Result<u32,String>")))))
+    (if result-ok-type
+      (if many (ok (string-join (list String "fn main(){rt::finish(" (boot-fn-name "main") "(rt::arguments()));}") ""))
+        (if valid
+          (ok (string-join (list String "fn main(){let args=rt::arguments();if args.len()!="
+            (format-u32 count) "{rt::fail(\"incorrect number of script arguments\");} "
+            "let mut argv=args.into_iter();rt::finish(" (boot-fn-name "main") "("
+            (string-join arguments ",") "));}") ""))
+          (err String "main parameters must be strings or a single (List String)")))
+      (err String "main requires a script result type"))))
+
+(def em-definition () ((form Json)) (Result (Pair Bool String))
+  (begin (let array (json-as-array form)) (let fields (field array 1))
+    (if (if (em-eq (list-len fields) 6)
+            (string-equal (em-atom (list-get-or fields 0 (json-null))) "def") #f)
+      (begin
+        (let-ok name (em-binder (list-get-or fields 1 (json-null))))
+        (let generics (json-as-array (list-get-or fields 2 (json-null))))
+        (let params (json-as-array (list-get-or fields 3 (json-null))))
+        (let-ok ty (em-type (list-get-or fields 4 (json-null))))
+        (if (if (field generics 0) (if (is-zero (list-len (field generics 1))) (field params 0) #f) #f)
+          (begin
+            (let-mut declarations (list String)) (let-mut types (list String)) (let-mut problem "")
+            (for-each param (field params 1)
+              (if (string-equal problem "")
+                (match-result (em-parameter param)
+                  (ok p (begin
+                           (assign-root declarations (list-push declarations (field p 0)))
+                           (assign-root types (list-push types (field p 1))) (unit)))
+                  (err why (begin (assign-root problem why) (unit)))) (unit)))
+            (if (string-equal problem "")
+              (begin
+                (let-ok body (em-expr (list-get-or fields 5 (json-null))))
+                (let main-entry (string-equal name "main"))
+                (let-ok wrapper (if main-entry (em-entry types (string-concat ty "")) (ok "")))
+                (ok (pair main-entry (string-join (list String "fn " (boot-fn-name name) "("
+                     (string-join declarations ",") ")->" ty "{\n" body "\n}\n" wrapper) ""))))
+              (err (Pair Bool String) problem)))
+          (err (Pair Bool String) "expected monomorphic def and parameter list")))
+      (err (Pair Bool String) "expected (def name () (parameters) Type body)"))))
+
+(def boot-module () ((forms (List Json)) (restricted Bool)) (Result String)
+  (begin
+    (let runtime (if restricted "risp_boot_restricted_rt" "risp_boot_rt"))
+    (let-mut parts (list String "#![forbid(unsafe_code)]\n#![allow(unused_parens,unused_braces,unused_mut,unused_variables,dead_code,dropping_copy_types,text_direction_codepoint_in_literal)]"
+      (string-concat "extern crate " (string-concat runtime " as rt;"))))
+    (let-mut found #f) (let-mut problem "")
+    (for-each form forms
+      (if (string-equal problem "")
+        (match-result (em-definition form)
+          (ok defn (begin (drop (if (field defn 0)
+                            (if found (begin (assign-root problem "duplicate main") (unit))
+                                      (begin (assign-root found #t) (unit))) (unit)))
+                          (assign-root parts (list-push parts (field defn 1))) (unit)))
+          (err why (begin (assign-root problem why) (unit))))
+        (unit)))
+    (if (string-equal problem "")
+      (if found (ok (string-join parts "\n")) (err String "missing main definition"))
+      (err String problem))))

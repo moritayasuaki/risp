@@ -39,6 +39,7 @@ def main():
     if have_rust:
         run("cargo", "build", "--locked", "--offline", "--workspace")
         run("cargo", "test", "--locked", "--offline", "--workspace")
+        run(ROOT / "target/debug/risp", "test", "examples/tests", "interpreter/editor/tests", "stdlib/tests")
         script("draft/test_editor.py")
         script("conformance/compare_rust.py")
         script("conformance/library_clients.py")

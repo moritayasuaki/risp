@@ -1,6 +1,6 @@
 name = "risp"
 version = "0.1.0"
-defaultTargets = ["BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+defaultTargets = ["RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
 
 [[lean_lib]]
 name = "Lookup"
@@ -113,6 +113,24 @@ srcDir = "ownership"
 [[lean_lib]]
 name = "LFDeclarations"
 srcDir = "lf"
+
+[[lean_lib]]
+name = "LFAffine"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "LFWriteContract"
+srcDir = "lf"
+needs = ["writeContractSource"]
+
+[[lean_lib]]
+name = "LFWriterFactory"
+srcDir = "lf"
+needs = ["factorySource"]
+
+[[input_file]]
+name = "writeContractSource"
+path = "lf/write-text.risp"
 
 [[lean_lib]]
 name = "LFConversion"
@@ -407,6 +425,10 @@ path = "examples/text-io.risp"
 
 [[lean_lib]]
 name = "IORefinement"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "RestrictedIO"
 srcDir = "compiler/lean"
 
 [[lean_lib]]

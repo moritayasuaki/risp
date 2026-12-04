@@ -1,5 +1,6 @@
 //! Preparation and invocation of ordinary Risp core modules (Kernel §§2–7).
 pub mod binary;
+pub mod diagnostic_wire;
 mod byte_ops;
 mod certificate;
 mod everyday_io;
@@ -7,8 +8,8 @@ mod library_ops;
 mod process_pipeline;
 mod service_codec;
 mod text_regex;
-const SQLITE_DRIVER: &str = include_str!("../../stdlib/sqlite_driver.py");
 pub use library_ops::{script_library, ScriptLibrary};
+pub use service_codec::SQLITE_REQUEST;
 pub mod numbers;
 mod numeric_ops;
 pub use numeric_ops::{is_numeric_op, literal as numeric_literal};
@@ -34,12 +35,14 @@ mod flow;
 mod host_io;
 mod path_glob;
 mod read;
+mod restricted_host;
 mod runtime;
 pub use check::{binding_name, prepare, prepare_trees};
 pub use effect_scheme::EffectScheme;
 pub use effects::HostEffect;
 pub use host_io::{HostIo, ProcessHost};
 pub use read::{identifier, read, read_portable, string_literal, word_literal, Node, Tree};
+pub use restricted_host::RestrictedHost;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,10 +58,28 @@ pub enum Kind {
     RuntimeFault,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub excerpt: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub kind: Kind,
     pub offset: usize,
     pub message: String,
+    pub location: Option<Box<SourceLocation>>,
+}
+impl Error {
+    pub fn new(kind: Kind, offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            offset,
+            message: message.into(),
+            location: None,
+        }
+    }
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,23 +89,27 @@ impl fmt::Display for Error {
             if !note.is_empty() {
                 write!(f, "\n{note}")?;
             }
-            return Ok(());
+        } else {
+            write!(
+                f,
+                "{:?} at byte {}: {}",
+                self.kind, self.offset, self.message
+            )?;
         }
-        write!(
-            f,
-            "{:?} at byte {}: {}",
-            self.kind, self.offset, self.message
-        )
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                "\n  --> {}:{}:{}\n{}",
+                location.file, location.line, location.column, location.excerpt
+            )?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 fn err(kind: Kind, offset: usize, message: impl Into<String>) -> Error {
-    Error {
-        kind,
-        offset,
-        message: message.into(),
-    }
+    Error::new(kind, offset, message)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {

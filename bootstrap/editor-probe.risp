@@ -1,0 +1,13 @@
+;; Compile together with interpreter/editor/editor.risp. Exercise the same
+;; controller that answers Run in the installed desktop editor.
+(def main () ((dest String) (mode String) (name String)) (Result U32)
+  (begin
+    (let actions (editor-action "run" #f #t #t))
+    (let-ok saved (editor-write (string-concat dest "") (string-join actions "|")))
+    (let-ok text (editor-read dest))
+    (print text)
+    (eprint (editor-title name #t))
+    (let inner (begin (let-ok skipped (err String "inner")) (ok skipped)))
+    (drop (match-result inner (ok unexpected (print unexpected)) (err why (print why))))
+    (if (string-equal mode "fail") (err U32 "requested failure")
+        (ok (add 4294967295 8)))))

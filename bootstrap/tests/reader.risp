@@ -1,0 +1,55 @@
+(import "../reader.risp" boot-read)
+
+(def accepts () ((text String)) Bool
+  (match-result (boot-read text) (ok forms #t) (err message #f)))
+
+(def rejects () ((text String)) Bool
+  (match-result (boot-read text) (ok forms #f) (err message #t)))
+
+(def test-cst-preserves-spellings () () Bool
+  (begin
+    (let literal "\"雪 ;() \\\" \\\\ \\n \\t \\r \\u{10fFfF}\"")
+    (let source (string-join (list String "; ASCII comment\r\n(a_b 007 (#t) "
+                                   (string-concat literal "") ")tail-2") ""))
+    (let sub (json-array (list Json (json-string "#t"))))
+    (let first (json-array (list Json (json-string "a_b") (json-string "007")
+                                     sub (json-string literal))))
+    (let expected (json-array (list Json first (json-string "tail-2"))))
+    (match-result (boot-read source)
+      (ok forms (string-equal (json-stringify expected) (json-stringify (json-array forms))))
+      (err message #f))))
+
+(def test-invalid-escapes-and-controls () () Bool
+  (begin
+    (let-mut valid #t)
+    (for-each source (list String "\"\\x41\"" "\"\\u{}\"" "\"\\u{0000041}\""
+                                 "\"\\u{d800}\"" "\"\\u{dfff}\"" "\"\\u{110000}\""
+                                 "\"\\u{A_0}\"" "\"\\u{10\"" "\"\\" "\"unfinished"
+                                 "\"a\u{00}b\"" "\"\r\"" "\"\u{7f}\""
+                                 "\"\u{80}\"" "\"\u{9f}\"")
+      (begin (assign-root valid (if valid (rejects source) #f)) (unit)))
+    valid))
+
+(def test-bootstrap-atoms () () Bool
+  (begin
+    (let-mut valid (accepts "007 +42 -9223372036854775808 +9223372036854775807 4294967295 _ _2 id-3 #f"))
+    (for-each source (list String "+" "-" "+9223372036854775808" "-9223372036854775809"
+                                 "4294967296" "1.25" "0xFF" "#true" "hi!" "a/b"
+                                 "a$" "foo\u{00}bar" "雪" "; non-ASCII 雪")
+      (begin (assign-root valid (if valid (rejects source) #f)) (unit)))
+    valid))
+
+(def test-parentheses-and-depth () () Bool
+  (begin
+    (let-mut opens "(")
+    (let-mut closes ")")
+    (for-each step (list U32 1 2 3 4 5 6 7 8)
+      (begin
+        (assign-root opens (string-concat opens opens))
+        (assign-root closes (string-concat closes closes))
+        (unit)))
+    (let balanced (string-concat opens closes))
+    (if (accepts (string-concat balanced ""))
+      (if (rejects (string-concat "(" (string-concat balanced ")")))
+        (if (rejects "(a ()") (rejects "())") #f) #f)
+      #f)))

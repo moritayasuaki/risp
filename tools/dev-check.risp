@@ -1,0 +1,20 @@
+;; Run from the checkout root after bootstrapping target/debug/risp.
+(def check () ((program String) (args (List String))) (Result Unit)
+  (begin
+    (print (string-concat program (string-concat " " (string-join args " "))))
+    (let-ok child (try-run-process-with (string-concat program "") args "" (map-empty String) 0))
+    (let code (field child 0))
+    (let streams (field child 1))
+    (write-stdout-bytes (bytes-from-utf8 (field streams 0)))
+    (write-stderr-bytes (bytes-from-utf8 (field streams 1)))
+    (if (is-zero code) (ok (unit))
+      (err Unit (string-concat program (string-concat " exited with status " (format-u32 code)))))))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok rust (check "cargo" (list String "test" "--locked" "--offline" "--workspace")))
+    (let-ok scripts (check "target/debug/risp"
+                     (list String "test" "examples/tests" "interpreter/editor/tests" "stdlib/tests")))
+    (let-ok proofs (check "lake" (list String "build")))
+    (let-ok strings (check "lake" (list String "env" "lean" "--run" "conformance/StringCases.lean")))
+    (ok (print "Development checks passed."))))

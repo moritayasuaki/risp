@@ -23,8 +23,8 @@ def display(v, env):
         return [v[1], *(display(a, env) for a in v[2])] if v[2] else v[1]
     if v[0] in ("rule", "word"):
         return str(v[1])
-    if v[0] == "core":
-        return ["core", v[1]]
+    if v[0] in ("core", "file-writer", "writer-factory"):
+        return [v[0], v[1]]
     if v[0] == "app":
         return ["app", display(v[1], env), display(v[2], env)]
     if v[0] == "draft":
@@ -92,7 +92,8 @@ class Inspector(lf.LF):
         elif node[0]=="the":
             self.link_type(node[1],path+(1,),scope)
             self.link_term(node[2],path+(2,),scope)
-        elif node[0] in ("core","by-run"):
+        elif node[0] in ("core","by-run","by-affine","file-writer","by-write-file",
+                        "writer-factory","by-writer-factory"):
             self.editor.references[path+(1,)]=self.editor.global_sites[node[1]]
 
     def goal(self, hole, sort, ctx, env, expected):
@@ -144,7 +145,7 @@ class Inspector(lf.LF):
             head=ty
             while head[0]=="Pi":
                 head=head[2](lf.fresh())
-            if head[0]!="draft" and (head[0]!="family" or head[1] in ("Word","WordFn","Returns")):
+            if head[0]!="draft" and (head[0]!="family" or head[1] in lf.BUILTIN_FAMILIES):
                 raise lf.StaticError("rules must conclude in user-declared families")
             self.types[name]=ty
             self.vals[name]=("rule",name)
@@ -154,7 +155,33 @@ class Inspector(lf.LF):
     def infer(self,t,ctx,env):
         if isinstance(t,dict):
             return self.goal(t,"expr",ctx,env,("draft","synthesized LF type"))
-        if lf.form(t,"core",1) or lf.form(t,"by-run",3):
+        if lf.form(t,"writer-factory",1) or lf.form(t,"by-writer-factory",1):
+            name=t[1]
+            if not isinstance(name,str) or name not in self.editor.signatures:
+                raise lf.FrontError("unresolved writer factory")
+            gs,params,result=self.editor.signatures[name]
+            if gs or len(params)!=1 or params[0][0]!="own":
+                raise lf.StaticError("ineligible writer factory")
+            self.editor.equal(params[0][1],"String")
+            callback=self.editor.ty(["Fn",["String"],"Unit"],self.sites[id(t)],self.editor.last,{},())
+            self.editor.equal(result,callback)
+            if t[0]=="writer-factory":
+                return ("family","WriterFactory",())
+            return ("family","LogsThenWritesCaptured",(("writer-factory",name),))
+        if lf.form(t,"file-writer",1) or lf.form(t,"by-write-file",1):
+            name=t[1]
+            if not isinstance(name,str) or name not in self.editor.signatures:
+                raise lf.FrontError("unresolved writer function")
+            gs,params,result=self.editor.signatures[name]
+            if gs or len(params)!=2 or any(mode!="own" for mode,_ in params):
+                raise lf.StaticError("ineligible writer function")
+            for _,ty in params:
+                self.editor.equal(ty,"String")
+            self.editor.equal(result,"Unit")
+            if t[0]=="file-writer":
+                return ("family","FileWriter",())
+            return ("family","WritesText",(("file-writer",name),))
+        if lf.form(t,"core",1) or lf.form(t,"by-run",3) or lf.form(t,"by-affine",1):
             name=t[1]
             if not isinstance(name,str) or name not in self.editor.signatures:
                 raise lf.FrontError("unresolved executable identity")
@@ -165,6 +192,8 @@ class Inspector(lf.LF):
             self.editor.equal(result,"U32")
             if t[0]=="core":
                 return lf.FN
+            if t[0]=="by-affine":
+                return ("family","WordAffine",(("core",name),("draft","coefficient"),("draft","offset")))
             n=lf.number(t[2])
             lf.number(t[3])
             return ("family","Returns",(("core",name),("word",n),("draft","replay result")))

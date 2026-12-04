@@ -1,11 +1,7 @@
 use risp_kernel::{Error, Kind, Node, Tree};
 
 pub(crate) fn error(t: &Tree, kind: Kind, message: impl Into<String>) -> Error {
-    Error {
-        kind,
-        offset: t.start,
-        message: message.into(),
-    }
+    Error::new(kind, t.start, message)
 }
 
 pub(crate) fn atom(text: impl Into<String>) -> Tree {

@@ -112,6 +112,8 @@ Creating the lambda stores the current value of each free immutable binding in i
 
 The factory’s creation row is `(eprint)`. Its invocation row is `(write-file)`. The example proof gives the exact file path and payload for every pair of strings. If a captured value is itself a callback, its own row variable enters the invocation row when the body calls it. For example, `(lambda () Unit (invoke cb text))` inside a factory with parameters `cb` and `text` has an empty creation row and invocation row `((row 0))`. The proof carries the actual returned closure and its environment into the next call from the preceding host state. [Example theorems](../examples/FactoryIO.lean) · [Staged proof](../compiler/lean/IOFactorySound.lean)
 
+To prove which argument supplies the filename and which supplies the contents, run `risp prove examples/factory-io.risp lf/writer-factory.lf`. Swapping `path` and `text` in the callback preserves both effect rows but makes this proof fail. [LF contract](../lf/writer-factory.lf) · [Lean proof](../lf/LFWriterFactory.lean)
+
 ### Specializing a single callback
 
 In the signal example, `destination` returns either a file writer or a lambda that prints. Its own row is empty. In the specialization example, two callers pass known destinations to the same `send-line` definition. [Signal example](../examples/callback-io.risp) · [Specialization example](../examples/callback-rows.risp)

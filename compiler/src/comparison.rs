@@ -8,11 +8,7 @@ use std::fmt::Write;
 type Names = BTreeMap<String, String>;
 
 fn bad(t: &Tree, why: &str) -> Error {
-    Error {
-        kind: Kind::FrontError,
-        offset: t.start,
-        message: why.into(),
-    }
+    Error::new(Kind::FrontError, t.start, why)
 }
 fn atom(s: impl Into<String>) -> Tree {
     Tree {
@@ -933,11 +929,11 @@ impl Image {
             return Err(bad(n, "phase depth must be positive"));
         }
         if depth > 128 {
-            return Err(Error {
-                kind: Kind::Limit,
-                offset: n.start,
-                message: "Limit(build): phase depth exceeds comparison budget".into(),
-            });
+            return Err(Error::new(
+                Kind::Limit,
+                n.start,
+                "Limit(build): phase depth exceeds comparison budget",
+            ));
         }
         self.out.push_str("\nfn opaque<A,R>(_: A) -> R { loop {} }\nfn marker<A,R>() -> fn(A)->R { opaque::<A,R> }\n");
         for item in items.iter().chain(exports) {

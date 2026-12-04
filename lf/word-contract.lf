@@ -1,0 +1,4 @@
+(lf
+  (theorem output-is-twice-input-plus-one
+    (WordAffine (core twice-plus-one) 2 1)
+    (by-affine twice-plus-one)))

@@ -1,0 +1,132 @@
+;; Run from the checkout root with paths to stage 3, its runtime rlib,
+;; the seed interpreter, and rustc. The process host cleans up scratch files.
+(import "std/test" expect)
+
+(def child () ((program String) (args (List String)) (vars (Map String)))
+  (Result (Pair U32 (Pair String String)))
+  (from-tagged (try-run-process-with program args "" vars 0)))
+
+(def passed () ((label String) (run (Pair U32 (Pair String String)))) (Result String)
+  (if (is-zero (field run 0)) (ok (field (field run 1) 0))
+    (err String (string-concat label (string-concat " failed: " (field (field run 1) 1))))))
+
+(def link () ((runtime String) (rustc String) (rust String) (bin String))
+  (Result (Pair U32 (Pair String String)))
+  (begin
+    (let-ok file (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat file "") rust))
+    (child rustc (list String "--edition=2021" "--crate-name" "bootstrap_probe"
+                    "-C" "opt-level=1" "--extern" (string-concat "risp_boot_rt=" runtime)
+                    file "-o" bin) (map-empty String))))
+
+(def compile-probe () ((compiler String) (runtime String) (rustc String) (sources (List String)))
+  (Result String)
+  (begin
+    (let-ok emitted (child compiler sources (map-put (map-empty String) "PATH" "")))
+    (let-ok rust (passed "stage 3" emitted))
+    (let-ok bin (try-temp-file))
+    (let-ok built (link runtime rustc rust (string-concat bin "")))
+    (let-ok output (passed "rustc" built))
+    (ok bin)))
+
+(def observe () ((program String) (args (List String)) (dest String) (mode String)
+                 (status U32) (stdout String) (stderr String) (stored String))
+  (Result Unit)
+  (begin
+    (let-ok reset (try-write-file (string-concat dest "") "unwritten"))
+    (let argv (list-push (list-push (list-push args (string-concat dest "")) mode) "雪.risp"))
+    (let-ok run (child (string-concat program "") argv (map-put (map-empty String) "PATH" "")))
+    (let-ok text (try-read-file dest))
+    (let-ok exit-ok (expect (i64-equal (u32-to-i64 status) (u32-to-i64 (field run 0)))
+                      (string-concat program " returned the wrong exit status")))
+    (let-ok out-ok (expect (string-equal (field (field run 1) 0) stdout)
+                      (string-concat program " returned the wrong stdout")))
+    (let-ok err-ok (expect (string-equal (field (field run 1) 1) stderr)
+                      (string-concat program " returned the wrong stderr")))
+    (expect (string-equal text stored) (string-concat program " wrote the wrong file contents"))))
+
+(def editor-check () ((compiler String) (runtime String) (rustc String) (seed String)) (Result Unit)
+  (begin
+    (let policy "interpreter/editor/editor.risp")
+    (let entry "bootstrap/editor-probe.risp")
+    (let-ok bin (compile-probe compiler runtime rustc (list String
+                  (string-concat policy "") (string-concat entry ""))))
+    (let-ok first (try-read-file policy))
+    (let-ok second (try-read-file entry))
+    (let-ok joined (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat joined "") (string-concat first (string-concat "\n" second))))
+    (let-ok dest (try-temp-file))
+    (let stored "stop-session|clear-interactions|start-session")
+    (let out (string-concat stored "\ninner\n"))
+    (let warning "雪.risp * — Risp\n")
+    (let failure (string-concat warning "requested failure\n"))
+    (let-ok seed-ok (observe (string-concat seed "") (list String (string-concat joined ""))
+      (string-concat dest "") "ok" 7 (string-concat out "") (string-concat warning "") (string-concat stored "")))
+    (let-ok boot-ok (observe (string-concat bin "") (list String) (string-concat dest "")
+      "ok" 7 (string-concat out "") warning (string-concat stored "")))
+    (let-ok seed-err (observe seed (list String joined) (string-concat dest "")
+      "fail" 1 (string-concat out "") (string-concat failure "") (string-concat stored "")))
+    (observe bin (list String) dest "fail" 1 out failure stored)))
+
+(def changed-source () ((compiler String) (runtime String) (rustc String) (seed String)
+                        (source String) (delta String) (expected String)) (Result Unit)
+  (begin
+    (let body (string-concat "(def bump () ((x U32)) U32 (add x " (string-concat delta
+      "))\n(def main () ((args (List String))) Unit (print (string-concat (list-get-or args 0 \"\") (format-u32 (bump 4294967295)))))")))
+    (let-ok wrote (try-write-file (string-concat source "") body))
+    (let-ok binary (compile-probe compiler runtime rustc (list String (string-concat source ""))))
+    (let input "changed source: ")
+    (let-ok actual (child binary (list String (string-concat input "")) (map-put (map-empty String) "PATH" "")))
+    (let-ok observed (child seed (list String source input) (map-put (map-empty String) "PATH" "")))
+    (let-ok clean (expect (string-equal (field (field actual 1) 1) (field (field observed 1) 1))
+                    "source edit changed stderr"))
+    (let-ok got (passed "bootstrapped executable" actual))
+    (let-ok want (passed "seed interpreter" observed))
+    (let-ok changed (expect (string-equal got expected) "executable did not reflect the source edit"))
+    (expect (string-equal got want) "source edit disagrees with seed interpreter")))
+
+(def rejected () ((compiler String) (runtime String) (rustc String) (seed String)
+                  (label String) (invalid String)) (Result Unit)
+  (begin
+    (let-ok src (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat src "") invalid))
+    (let-ok check (child seed (list String "check" (string-concat src "")) (map-empty String)))
+    (let-ok seed-rejects (expect (if (is-zero (field check 0)) #f #t)
+                          (string-concat "seed accepted invalid fixture: " label)))
+    (let-ok emitted (child compiler (list String src) (map-put (map-empty String) "PATH" "")))
+    (if (is-zero (field emitted 0))
+      (begin
+        (let-ok bin (try-temp-file))
+        (let-ok linked (link runtime rustc (field (field emitted 1) 0) bin))
+        (expect (if (is-zero (field linked 0)) #f
+                   (if (string-equal (field (field linked 1) 1) "") #f #t))
+                (string-concat "expected a compile-time diagnostic for " label)))
+      (expect (if (string-equal (field (field emitted 1) 1) "") #f #t)
+              (string-concat "expected a stage 3 diagnostic for " label)))))
+
+(def main () ((compiler String) (runtime String) (seed String) (rustc String)) (Result Unit)
+  (begin
+    (let-ok editor (editor-check (string-concat compiler "") (string-concat runtime "")
+                    (string-concat rustc "") (string-concat seed "")))
+    (let-ok src (try-temp-file))
+    (let-ok first (changed-source (string-concat compiler "") (string-concat runtime "")
+                   (string-concat rustc "") (string-concat seed "") (string-concat src "") "1" "changed source: 0\n"))
+    (let-ok second (changed-source (string-concat compiler "") (string-concat runtime "")
+                    (string-concat rustc "") (string-concat seed "") src "2" "changed source: 1\n"))
+    (let-ok lexer (rejected (string-concat compiler "") (string-concat runtime "")
+                   (string-concat rustc "") (string-concat seed "") "unterminated string"
+                   "(def main () () Unit (print \"unclosed))"))
+    (let-ok scope (rejected (string-concat compiler "") (string-concat runtime "")
+                   (string-concat rustc "") (string-concat seed "") "unbound name"
+                   "(def main () () Unit (print missing))"))
+    (let-ok bytes (rejected (string-concat compiler "") (string-concat runtime "")
+                   (string-concat rustc "") (string-concat seed "") "bytes used as a list"
+                   "(def main () () U32 (list-len (bytes-from-utf8 \"abc\")))"))
+    (let-ok example (try-read-file "examples/reviewed-write.risp"))
+    (let repeated (string-join (string-split example "(commit-write plan)")
+                    "(begin (let-ok first (commit-write plan)) (commit-write plan))"))
+    (let-ok once (rejected (string-concat compiler "") (string-concat runtime "")
+                  (string-concat rustc "") (string-concat seed "") "committing an owned plan twice" repeated))
+    (let-ok types (rejected compiler runtime rustc seed "function result type"
+                   "(def main () () U32 (print \"wrong return type\"))"))
+    (ok (print "Bootstrap behavior passed: editor actions, stdout, stderr, files, exit status, source edits and five invalid programs."))))

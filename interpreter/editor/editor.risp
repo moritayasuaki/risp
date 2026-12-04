@@ -1,0 +1,70 @@
+;; Editor actions produce an ordered list of requests for the native host.
+;; A canceled dialog or failed operation ends the current list immediately.
+(def editor-startup () () String
+  "(def hello () () Unit\n  (print \"Hello, world!\"))\n\n(hello)\n")
+
+;; Each vocabulary is an ASCII space-delimited set of complete source tokens.
+(def editor-keywords () () String
+  "def view import export let let-ok if begin lambda invoke fn-val drop match staged lf")
+
+(def editor-types () () String
+  "Unit Bool U32 I64 F64 String Bytes Datum Pair List Result Fn Json")
+
+(def editor-title () ((name String) (dirty Bool)) String
+  (string-concat name (if dirty " * — Risp" " — Risp")))
+
+(def editor-send () ((text String)) String
+  (string-concat text "\n"))
+
+(def editor-read () ((path String)) (Result String)
+  (from-tagged (try-read-file path)))
+
+;; The host supplies a fresh staging file beside the destination. After
+;; this operation succeeds, the host can commit the save with one rename.
+(def editor-write () ((path String) (text String)) (Result Unit)
+  (from-tagged (try-write-file path text)))
+
+(def append-if () ((requests (List String)) (enabled Bool) (command String)) (List String)
+  (if enabled (list-push requests command) requests))
+
+(def after-document () ((requests (List String))) (List String)
+  (list-push (list-push (list-push requests "clear-interactions") "refresh-title") "status-ready"))
+
+(def session-event () ((action String) (running Bool) (input-open Bool)) (List String)
+  (begin
+    (let accepting (if running input-open #f))
+    (if (string-equal action "send")
+        (append-if (list String) accepting "send-input")
+    (if (string-equal action "eof")
+        (if accepting (list String "close-input" "status-input-closed") (list String))
+    (if (string-equal action "run")
+        (begin (let previous (append-if (list String) running "stop-session"))
+               (list-push (list-push previous "clear-interactions") "start-session"))
+    (if (string-equal action "stop")
+        (if running (list String "stop-session" "status-stopped") (list String))
+    (if (string-equal action "started") (list String "status-running" "focus-input")
+    (if (string-equal action "stopped") (list String "status-stopped")
+    (if (string-equal action "exited") (list String "status-ended")
+    (if (string-equal action "failed") (list String "status-failed")
+        (list String)))))))))))
+
+(def editor-action () ((action String) (dirty Bool) (running Bool) (input-open Bool)) (List String)
+  (if (string-equal action "new")
+      (begin
+        (let confirmed (append-if (list String) dirty "confirm-save"))
+        (let stopped (append-if confirmed running "stop-session"))
+        (after-document (list-push stopped "new-document")))
+  (if (string-equal action "open")
+      (begin (let confirmed (append-if (list String "choose-open") dirty "confirm-save"))
+             (list-push confirmed "load-document"))
+  (if (string-equal action "opened")
+      (after-document (append-if (list String) running "stop-session"))
+  (if (string-equal action "close")
+      (begin
+        (let confirmed (append-if (list String) dirty "confirm-save"))
+        (list-push (append-if confirmed running "stop-session") "close-window"))
+  (if (string-equal action "save") (list String "save-document")
+  (if (string-equal action "save-as") (list String "save-document-as")
+  (if (string-equal action "saved") (list String "refresh-title")
+  (if (string-equal action "changed") (list String "refresh-title")
+      (session-event action running input-open))))))))))

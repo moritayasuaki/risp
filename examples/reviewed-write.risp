@@ -1,0 +1,16 @@
+;; The plan owns both its destination and the text seen at preparation time.
+(def prepare-write () ((source String) (destination String)) (Result (Pair String String))
+  (begin (let-ok text (try-read-file source)) (ok (pair destination text))))
+
+(def preview-write () ((plan (Pair String String))) (Pair String String)
+  (begin (eprint (string-concat "Would replace " (field plan 0))) plan))
+
+(def commit-write () ((plan (Pair String String))) (Result Unit)
+  (from-tagged (try-write-file (field plan 0) (field plan 1))))
+
+(def main () ((mode String) (source String) (destination String)) (Result Unit)
+  (begin
+    (let-ok plan (prepare-write source destination))
+    (if (string-equal mode "preview") (begin (drop (preview-write plan)) (ok (unit)))
+      (if (string-equal mode "apply") (commit-write plan)
+        (err Unit "expected preview or apply")))))

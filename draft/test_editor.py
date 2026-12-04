@@ -224,6 +224,20 @@ class EditorTests(unittest.TestCase):
         with self.assertRaisesRegex(DraftError,"StaticError"):
             prepareDraft(bad)
 
+    def test_writer_factory_goal_and_definition_link(self):
+        factory = ["def","writer",[],[["path","String"]],["Fn",["String"],"Unit"],
+                   ["begin",["eprint",{"string":"opening"}],
+                    ["lambda",[["text","String"]],"Unit",["write-file","path","text"]]]]
+        claim = ["LogsThenWritesCaptured",["writer-factory","writer"]]
+        draft = doc([factory,["lf",["theorem","writer-law",claim,hole(0)]]])
+        with patch("draft.kernel", side_effect=AssertionError("open proof ran the kernel")):
+            self.assertEqual(inspect(draft)["goals"][0]["type_constraint"],claim)
+        proved = give(draft,0,["by-writer-factory","writer"])
+        links = {r["expanded"]:r["binder"] for r in expand(proved)["references"]}
+        self.assertEqual(links["/forms/1/1/2/1/1"],"/forms/0/1")
+        self.assertEqual(links["/forms/1/1/3/1"],"/forms/0/1")
+        self.assertEqual(prepareDraft(proved)["status"],"Ready")
+
     def test_loan_goal_and_pending_obligations(self):
         d=doc([testfun("U32",["begin",["let-mut","x","U32","1"],["borrow","r","shared","x"],
              ["let","n","Unit",hole(0)],["load","r"]])])

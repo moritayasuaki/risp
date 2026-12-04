@@ -14,7 +14,7 @@ from staged_generator import Generator, module_observation
 def forms(text):
     """Recover proper S-expressions independently; the Rust reader validated these bytes."""
     stack = [[]]
-    for t in re.findall(r";[^\n]*|[()]|[^();\s]+", text):
+    for t in re.findall(r';[^\n]*|"(?:\\[\s\S]|[^"\\])*"|[()]|[^();"\s]+', text):
         if t.startswith(";"):
             continue
         if t == "(":

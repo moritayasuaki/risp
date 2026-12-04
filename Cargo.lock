@@ -10,10 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "risp-grants"
+version = "0.1.0"
+
+[[package]]
 name = "risp-interpreter"
 version = "0.1.0"
 dependencies = [
  "risp-compiler",
+ "risp-grants",
  "risp-kernel",
  "risp-services",
  "risp-signals",
@@ -23,6 +28,7 @@ dependencies = [
 name = "risp-kernel"
 version = "0.1.0"
 dependencies = [
+ "risp-grants",
  "risp-services",
 ]
 

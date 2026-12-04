@@ -1,5 +1,6 @@
 """Check the same LF declarations in Rust and with Lean derivation certificates over their residuals."""
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -18,8 +19,12 @@ def app(fn, arg):
 
 class Elaborator:
     def __init__(self):
-        self.kinds = {"Word":"type","WordFn":"type",
-                      "Returns":["Pi",["f","WordFn"],["Pi",["n","Word"],["Pi",["m","Word"],"type"]]]}
+        indexed = ["Pi",["f","WordFn"],["Pi",["a","Word"],["Pi",["b","Word"],"type"]]]
+        self.kinds = {"Word":"type", "WordFn":"type", "Returns":indexed, "WordAffine":indexed}
+        self.kinds["FileWriter"] = "type"
+        self.kinds["WritesText"] = ["Pi", ["f","FileWriter"], "type"]
+        self.kinds["WriterFactory"] = "type"
+        self.kinds["LogsThenWritesCaptured"] = ["Pi", ["f","WriterFactory"], "type"]
         self.rules = {}
 
     def expression(self,t,ctx,expected=None,expected_ctx=None):
@@ -38,6 +43,13 @@ class Elaborator:
         if op=="by-run":
             f,n,k=args
             return f"(.byRun {json.dumps(f)} {n} {k})"
+        if op=="by-affine":
+            return f"(.rule (Affine.key {json.dumps(args[0])}))"
+        if op in ("file-writer", "by-write-file"):
+            prefix = "#writer/" if op=="file-writer" else "#write-file/"
+            return f"(.rule {json.dumps(prefix + args[0])})"
+        if op in ("writer-factory", "by-writer-factory"):
+            return f"(.rule {json.dumps('#' + op + '/' + args[0])})"
         if op=="the":
             ty,value=args
             body=self.expression(value,ctx,ty,ctx)
@@ -76,7 +88,7 @@ class Elaborator:
         return f"(.pi {self.typ(domain,ctx)} {self.kind(range_,[name,*ctx])})"
 
 
-def check_case(runner,text,expected):
+def check_case(runner,text,expected,writer=False):
     program=forms(text)
     erased="\n".join(source(x) for x in program if x[0]!="lf")
     def call(cmd,s):
@@ -96,15 +108,25 @@ def check_case(runner,text,expected):
         if with_proofs.returncode or forms(with_proofs.stdout)!=forms(residual.stdout) or verdict.stdout!=public_result.stdout:
             raise ValueError("accepted proof declarations changed the residual or public map")
     public=public_result.stdout.strip().removeprefix("Ready (").removesuffix(")").split()
-    code = [
-        "def prepared := Risp.Core.Graph.prepare (" + json.dumps(residual.stdout) + " : String).toUTF8",
-        '#eval show IO Unit from do\n  unless prepared.toOption.isSome do throw (IO.userError "invalid core residual")',
-        "def residual : Risp.Core.Module := (prepared.toOption.map (fun c => c.source.image)).getD ⟨[],[]⟩",
-        f"def visible : List String := [{', '.join(map(json.dumps,public))}]",
-        "def sig0 : Signature := ⟨builtinKind, fun _ => none, " +
-        "fun n => visible.contains n && Risp.Machine.Canonical.eligible residual n, " +
-        "Risp.LF.FullCore.signatureReplay residual 100000⟩",
-    ]
+    code = [f"def visible : List String := [{', '.join(map(json.dumps,public))}]"]
+    text_input = "(" + json.dumps(residual.stdout, ensure_ascii=False) + " : String).toUTF8"
+    if writer:
+        code.extend([
+            "def prepared := Risp.IOFront.prepare " + text_input,
+            '#eval show IO Unit from do\n  unless prepared.toOption.isSome do throw (IO.userError "invalid writer residual")',
+            "def sig0 : Signature := ⟨builtinKind, fun key => prepared.toOption.bind " +
+            "(fun m => Risp.WriteContract.ruleType m visible key <|> Risp.WriterFactoryContract.ruleType m visible key), " +
+            "fun _ => false, fun _ _ _ => none⟩",
+        ])
+    else:
+        code.extend([
+            "def prepared := Risp.Core.Graph.prepare " + text_input,
+            '#eval show IO Unit from do\n  unless prepared.toOption.isSome do throw (IO.userError "invalid core residual")',
+            "def residual : Risp.Core.Module := (prepared.toOption.map (fun c => c.source.image)).getD ⟨[],[]⟩",
+            "def sig0 : Signature := ⟨builtinKind, Affine.ruleType residual visible, " +
+            "fun n => visible.contains n && Risp.Machine.Canonical.eligible residual n, " +
+            "Risp.LF.FullCore.signatureReplay residual 100000⟩",
+        ])
     elab=Elaborator()
     ds=[d for block in program if block[0]=="lf" for d in block[1:]]
     code.append("def ordered0 : OrderedSignature := ⟨sig0, []⟩")
@@ -156,6 +178,11 @@ def main():
 (lf (theorem at-three (Returns (core up) 3 3) (by-run up 3 128)))
 """
     tests=[
+        ("word-affine", (ROOT/"lf/word-property.risp").read_text(), True),
+        ("wrong-coefficient", "(def twice () ((x U32)) U32 (add x x)) " +
+         "(lf (theorem law (WordAffine (core twice) 1 0) (by-affine twice)))", False),
+        ("affine-rule-forged", "(def idword () ((x U32)) U32 x) " +
+         "(lf (rule fake (WordAffine (core idword) 0 7)))", False),
         ("shipped-generator", (ROOT / "examples/generated-inc.risp").read_text(encoding="ascii"), True),
         ("recursive",recursive,True),
         ("different-function","(def twin () ((x U32)) U32 (add x 1))\n"+
@@ -171,14 +198,62 @@ def main():
         ("evidence-index",direct+extra.replace("(Seen inc-at-41) (app use inc-at-41)",
           "(Seen (by-run inc 41 64)) (app use inc-at-41)"),False),
     ]
-    code=["import LFDeclarations\nimport CoreEvidence\nopen Risp.LF\nset_option maxRecDepth 8192"]
+    code=["import LFAffine\nimport LFWriteContract\nimport LFWriterFactory\nimport CoreEvidence\nopen Risp.LF\nset_option maxRecDepth 8192"]
     for i,(label,src,expected) in enumerate(tests):
         code.append(f"namespace Case{i}\n"+check_case(args.runner,src,expected)+f"\nend Case{i}")
+    writer = (ROOT/"lf/write-text.risp").read_text()
+    contract = (ROOT/"lf/write-text.lf").read_text()
+    writer_cases = [
+        (writer + contract, True),
+        (writer.replace("(write-file path text)", "(write-file text path)") + contract, False),
+        (writer.replace("(write-file path text)", '(begin (eprint "log") (write-file path text))') + contract, False),
+        (writer + "(lf (rule forge (WritesText (file-writer save))))", False),
+    ]
+    for i,(src,expected) in enumerate(writer_cases):
+        code.append(f"namespace Writer{i}\n"+check_case(args.runner,src,expected,writer=True)+f"\nend Writer{i}")
+    factory_module = (ROOT/"examples/factory-io.risp").read_text()
+    law = (ROOT/"lf/writer-factory.lf").read_text()
+    factory = source(next(t for t in forms(factory_module) if t[:2] == ["def", "writer"]))
+    different = factory.replace("writer", "another")
+    renamed = factory.replace("path", "folder").replace("text", "payload")
+    factory_cases = [
+        (factory, law, True),
+        (renamed.replace('"opening"', '"雪; (new file)"'), law, True),
+        (factory.replace('(eprint "opening")', '(drop (eprint "opening"))'), law, True),
+        (factory.replace('eprint', 'print'), law, False),
+        (factory.replace('(eprint "opening")', ''), law, False),
+        (factory.replace('(eprint "opening")', '(eprint "opening") (eprint "again")'), law, False),
+        (factory.replace('write-file path text', 'write-file text path'), law, False),
+        (factory.replace('write-file path text', 'write-file "path" text'), law, False),
+        (factory.replace('write-file path text', 'write-file path "text"'), law, False),
+        (factory.replace('((text String))', '((path String))').replace('write-file path text', 'write-file "fixed" path'), law, False),
+        (factory.replace('(write-file path text)', '(begin (eprint "extra") (write-file path text))'), law, False),
+        (factory.replace('(write-file path text)', '(if #f (write-file path text) (unit))'), law, False),
+        (factory + different, law.replace('(by-writer-factory writer)', '(by-writer-factory another)'), False),
+        (factory, '(lf (rule forge (LogsThenWritesCaptured (writer-factory writer))))', False),
+    ]
+    # The small standalone LF trial checks the factory itself. The complete
+    # module also has general higher-order clients, checked by Rust and Lean.
+    spec = importlib.util.spec_from_file_location("lf_reference", ROOT/"lf/risp-lf-check.py")
+    trial = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trial)
+    for i, (definition, contract, expected) in enumerate(factory_cases):
+        src = definition + "\n" + contract
+        try:
+            trial.prepare(src)
+            trial_ok = True
+        except trial.StaticError:
+            trial_ok = False
+        if trial_ok != expected:
+            raise ValueError(f"unexpected LF trial verdict for factory case {i}")
+        code.append(f"namespace Factory{i}\n"+check_case(args.runner,src,expected,writer=True)+f"\nend Factory{i}")
+    code.append("namespace ShippedFactory\n"+check_case(args.runner,factory_module+"\n"+law,True,writer=True)+"\nend ShippedFactory")
     with tempfile.TemporaryDirectory(prefix="risp-lf-certificate-") as tmp:
         path=Path(tmp)/"Proofs.lean"
         path.write_text("\n\n".join(code))
         subprocess.run(["lake","env","lean",path],cwd=ROOT,check=True)
-    print(f"Lean checked Rust's LF verdicts for {len(tests)} modules with direct and staged residual replay.")
+    count = len(tests) + len(writer_cases) + len(factory_cases) + 1
+    print(f"Lean checked Rust's LF verdicts for {count} modules with replay, arithmetic, direct writes and captured writer factories.")
 
 
 if __name__=="__main__":

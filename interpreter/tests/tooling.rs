@@ -53,6 +53,60 @@ fn rejects(output: Output, part: &str) {
     let msg = String::from_utf8_lossy(&output.stderr);
     assert!(msg.contains(part), "expected {part:?} in {msg}");
 }
+#[test]
+fn prove_reports_independent_goals_and_the_contract_location() {
+    let ws = Workspace::new();
+    let program = "(def twice-plus-one () ((x U32)) U32 (add (add x x) 1))";
+    let contract = include_str!("../../lf/word-contract.lf");
+    fs::write(ws.0.join("program.risp"), program).unwrap();
+    fs::write(ws.0.join("contract.lf"), contract).unwrap();
+    let args = ["prove", "--json", "program.risp", "contract.lf"];
+    assert_eq!(success(cli(&ws.0, &args)).trim(),
+               r#"{"version":1,"ok":true,"theorems":["output-is-twice-input-plus-one"]}"#);
+    fs::write(ws.0.join("program.risp"), program.replace("x x", "x 0")).unwrap();
+    let denied = cli(&ws.0, &args);
+    assert!(!denied.status.success());
+    let report = String::from_utf8(denied.stdout).unwrap();
+    assert!(report.contains("contract.lf") && report.contains("WordAffine"));
+    assert!(denied.stderr.is_empty());
+}
+
+#[test]
+fn writer_factory_contract_checks_the_destination_even_with_identical_effect_rows() {
+    let ws = Workspace::new();
+    let source = include_str!("../../examples/factory-io.risp");
+    let contract = include_str!("../../lf/writer-factory.lf");
+    let program = ws.0.join("factory.risp");
+    fs::write(&program, source).unwrap();
+    fs::write(ws.0.join("contract.lf"), contract).unwrap();
+
+    let prove = ["prove", "--json", "factory.risp", "contract.lf"];
+    let accepted = cli(&ws.0, &prove);
+    assert!(
+        accepted.stderr.is_empty(),
+        "checking the contract logged to stderr"
+    );
+    assert_eq!(
+        success(accepted).trim(),
+        r#"{"version":1,"ok":true,"theorems":["writer-logs-then-writes"]}"#
+    );
+
+    let swapped = source.replace("(write-file path text)", "(write-file text path)");
+    assert_ne!(swapped, source);
+    fs::write(&program, swapped).unwrap();
+    for (stage, expected) in [("0", "(eprint)"), ("1", "(write-file)")] {
+        let row = cli(&ws.0, &["effects", "factory.risp", "writer", "--stage", stage]);
+        assert_eq!(success(row).trim(), expected);
+    }
+    let rejected = cli(&ws.0, &prove);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stderr.is_empty());
+    let report = String::from_utf8(rejected.stdout).unwrap();
+    assert!(report.contains(r#""code":"risp.static""#), "{report}");
+    assert!(report.contains("returned lambda"), "{report}");
+    assert!(report.contains("contract.lf"), "{report}");
+}
+
 fn repl(dir: &Path, input: &str) -> Output {
     let mut proc = Command::new(env!("CARGO_BIN_EXE_risp"))
         .arg("repl")

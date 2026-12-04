@@ -4,7 +4,8 @@
 Implements the proof forms of §23. The executable host for the trial accepts
 unary U32 definitions with scalar expressions, local scalar bindings, assignment,
 drop and direct calls. Replay of a block charges each statement at the same depth.
-It also accepts one-stage exports consisting of a single such code template.
+It also accepts one-stage exports consisting of a single such code template
+and direct immutable two-string writers and captured writer factories.
 Use --demo beside return-proof.risp to see accepted and rejected edits.
 """
 
@@ -37,14 +38,23 @@ class OutsideTrial(TrialError):
 WORD_MAX = 2**32 - 1
 ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 EXTRA_IDS = {"bool->datum", "u32->datum", "symbol->datum"}
-CORE_WORDS = set("""def view Unit Bool U32 Symbol Datum Copy Pair Fn
+CORE_WORDS = set("""def view Unit Bool U32 String Symbol Datum Copy Pair Fn write-file print eprint
     mut ref ref-mut project field if begin let let-mut borrow assign-root replace-place write-ref
     touch drop shared unique via share reborrow unit symbol quote pair cons add
     is-zero symbol-equal bool->datum u32->datum symbol->datum lambda invoke load fn-val inst
     match-datum match-ref nil bool num sym""".split())
 STAGE_WORDS = set("staged base emit Code code splice lift glet fold-u32".split())
 LF_WORDS = set("""lf family rule theorem type Pi lam app the
-    core by-run Word WordFn Returns""".split())
+    core by-run by-affine Word WordFn Returns WordAffine
+    file-writer by-write-file FileWriter WritesText
+    WriterFactory LogsThenWritesCaptured writer-factory by-writer-factory""".split())
+BUILTIN_FAMILIES = {"Word", "WordFn", "Returns", "WordAffine", "FileWriter",
+                    "WritesText", "WriterFactory", "LogsThenWritesCaptured"}
+
+# Keep literal spellings distinct from identifiers: "path" is never a reference
+# to a parameter named path. The factory judgment accepts any literal log line.
+TOKEN = re.compile(r';[^\n]*|"(?:\\[\s\S]|[^"\\])*"|[()]|[^();" \t\r\n]+|[^ \t\r\n]')
+STRING = re.compile(r'"(?:[^\x00-\x1f\x7f-\x9f\ud800-\udfff"\\]|\\["\\nrt]|\\u\{[0-9a-fA-F]{1,6}\})*"')
 
 
 def identifier(x):
@@ -61,10 +71,20 @@ def number(x):
 
 
 def read(source):
-    if not source.isascii():
-        raise ReadError("Risp source must be ASCII")
     stack = [[]]
-    for token in re.findall(r";[^\n]*|[()]|[^(); \t\r\n]+", source):
+    for token in TOKEN.findall(source):
+        if token.startswith('"'):
+            if not STRING.fullmatch(token):
+                raise ReadError("invalid string literal")
+            for escape in re.finditer(r'\\(?:u\{([0-9a-fA-F]+)\}|.)', token):
+                if escape[1]:
+                    scalar = int(escape[1], 16)
+                    if scalar > 0x10ffff or 0xd800 <= scalar <= 0xdfff:
+                        raise ReadError("invalid Unicode scalar")
+            stack[-1].append(token)
+            continue
+        if not token.isascii():
+            raise ReadError("non-ASCII source outside a string")
         if token.startswith(";"):
             continue
         if token == "(":
@@ -97,6 +117,8 @@ def binder(x):
 class WordModule:
     def __init__(self, items):
         self.defs = {}
+        self.writers = {}
+        self.factories = {}
         self.public = set()
         self.staged = len(items) == 1 and isinstance(items[0], list) and items[0][:1] == ["staged"]
         if self.staged:
@@ -122,6 +144,34 @@ class WordModule:
             self.validate_expr(body, param)
 
     def definition(self, item, private=False):
+        if form(item, "def", 5) and item[2] == [] and item[4] == ["Fn", ["String"], "Unit"]:
+            name, params, body = item[1], item[3], item[5]
+            if not (isinstance(params, list) and len(params) == 1 and
+                    isinstance(params[0], list) and len(params[0]) == 2 and params[0][1] == "String"):
+                raise OutsideTrial("the factory trial takes one owned String")
+            path = params[0][0]
+            if (any(not identifier(n) or n in CORE_WORDS for n in (path, name)) or
+                    name in self.defs or name in self.writers or name in self.factories):
+                raise FrontError("invalid or duplicate factory binding")
+            self.factories[name] = self.factory_body(path, body)
+            if not private:
+                self.public.add(name)
+            return
+        if form(item, "def", 5) and item[2] == [] and item[4] == "Unit":
+            name, params, body = item[1], item[3], item[5]
+            if (isinstance(params, list) and len(params) == 2 and
+                    all(isinstance(p, list) and len(p) == 2 and p[1] == "String" for p in params)):
+                names = [p[0] for p in params]
+                reserved = CORE_WORDS | STAGE_WORDS | {"String", "write-file"}
+                if (any(not identifier(n) or n in reserved for n in [name, *names])
+                        or names[0] == names[1] or name in self.defs or name in self.writers or name in self.factories):
+                    raise FrontError("invalid or duplicate writer binding")
+                if body not in (["write-file", *names], ["write-file", *reversed(names)], ["unit"]):
+                    raise OutsideTrial("the writer trial accepts a direct two-argument write or unit")
+                self.writers[name] = (names, body)
+                if not private:
+                    self.public.add(name)
+                return
         if not form(item, "def", 5) or item[2] != [] or item[4] != "U32":
             raise OutsideTrial("the executable host accepts monomorphic unary U32 functions")
         params = item[3]
@@ -131,7 +181,8 @@ class WordModule:
         self.add(item[1], params[0][0], item[5], private)
 
     def add(self, name, param, body, private):
-        if (not private and not identifier(name)) or not identifier(param) or name in self.defs:
+        if ((not private and not identifier(name)) or not identifier(param) or
+                name in self.defs or name in self.writers or name in self.factories):
             raise FrontError("malformed or duplicate executable definition")
         reserved = CORE_WORDS | STAGE_WORDS if self.staged else CORE_WORDS
         if name in reserved or param in reserved:
@@ -140,10 +191,69 @@ class WordModule:
         if not private:
             self.public.add(name)
 
+    @staticmethod
+    def factory_body(path, body):
+        """Type-check the trial's literal logging and closure subset, then
+        recognize the exact two-stage law using the binders in this definition."""
+        def literal(x):
+            return isinstance(x, str) and x.startswith('"')
+
+        def block(expr):
+            if not (isinstance(expr, list) and expr[:1] == ["begin"]):
+                return [], expr
+            if len(expr) == 1:
+                raise FrontError("empty begin")
+            statements = [s[1] if form(s, "drop", 1) else s for s in expr[1:-1]]
+            for s in statements:
+                if not ((form(s, "print", 1) or form(s, "eprint", 1)) and literal(s[1])):
+                    raise OutsideTrial("the factory trial accepts literal logging statements")
+            return statements, expr[-1]
+
+        creation, closure = block(body)
+        if not (form(closure, "lambda", 3) and closure[2] == "Unit" and
+                isinstance(closure[1], list) and len(closure[1]) == 1 and
+                isinstance(closure[1][0], list) and len(closure[1][0]) == 2 and closure[1][0][1] == "String"):
+            raise OutsideTrial("the factory trial returns a unary String lambda")
+        text = closure[1][0][0]
+        if not identifier(text) or text in CORE_WORDS:
+            raise FrontError("invalid lambda parameter")
+        def check_callback(expr):
+            _, write = block(expr)
+            if form(write, "if", 3) and write[1] in ("#t", "#f"):
+                check_callback(write[2])
+                check_callback(write[3])
+                return
+            if write == ["unit"]:
+                return
+            if not form(write, "write-file", 2):
+                raise OutsideTrial("the trial callback ends with write-file or unit")
+            for arg in write[1:]:
+                if not (literal(arg) or arg in (path, text)):
+                    raise OutsideTrial("expected a literal or local write operand")
+            if write[1] == write[2] and not literal(write[1]):
+                raise StaticError("write-file moves a string operand twice")
+        check_callback(closure[3])
+        return (len(creation) == 1 and creation[0][0] == "eprint" and
+                closure[3] == ["write-file", path, text] and path != text)
+
     def validate_expr(self, e, param):
         scope = {param: ("U32", False)}
         if self.expression_type(e, scope) != "U32":
             raise StaticError("a trial function must return U32")
+
+    def affine(self, name):
+        param, body = self.defs[name]
+        def coefficients(e):
+            if e == param:
+                return 1, 0
+            if isinstance(e, str) and e.isdigit():
+                return 0, number(e)
+            if form(e, "add", 2):
+                a, b = coefficients(e[1])
+                c, d = coefficients(e[2])
+                return (a + c) % (2**32), (b + d) % (2**32)
+            raise StaticError("by-affine supports the U32 parameter, word literals and add")
+        return coefficients(body)
 
     def expression_type(self, e, scope):
         if isinstance(e, str):
@@ -253,7 +363,7 @@ class WordModule:
             param, body = self.defs[op]
             return evaluate(body, {param: [actual]}, child)
 
-        if name not in self.public:
+        if name not in self.defs or name not in self.public:
             raise StaticError(f"ineligible public word function {name!r}")
         return evaluate([name, str(argument)], {}, fuel)
 
@@ -293,8 +403,12 @@ def describe(v):
 class LF:
     def __init__(self, module):
         self.module = module
-        self.kinds = {"Word": TYPE, "WordFn": TYPE,
-                      "Returns": pi(FN, lambda f: pi(WORD, lambda n: pi(WORD, lambda y: TYPE)))}
+        indexed = pi(FN, lambda f: pi(WORD, lambda a: pi(WORD, lambda b: TYPE)))
+        self.kinds = {"Word": TYPE, "WordFn": TYPE, "Returns": indexed, "WordAffine": indexed}
+        self.kinds["FileWriter"] = TYPE
+        self.kinds["WritesText"] = pi(("family", "FileWriter", ()), lambda _: TYPE)
+        self.kinds["WriterFactory"] = TYPE
+        self.kinds["LogsThenWritesCaptured"] = pi(("family", "WriterFactory", ()), lambda _: TYPE)
         self.types = {}
         self.vals = {}
         self.replays = {}
@@ -322,6 +436,10 @@ class LF:
             return ("core", args[0])
         if op == "by-run":
             return ("replay", args[0], number(args[1]), number(args[2]))
+        if op == "by-affine":
+            return ("affine", args[0])
+        if op in ("file-writer", "by-write-file", "writer-factory", "by-writer-factory"):
+            return (op, args[0])
         if op == "the":
             return self.eval_term(args[1], env)
         if op == "lam":
@@ -391,16 +509,46 @@ class LF:
             ty = self.wellformed(t[1], ctx, env)
             self.check(t[2], ty, ctx, env)
             return ty
-        if form(t, "core", 1) or form(t, "by-run", 3):
+        if form(t, "file-writer", 1) or form(t, "by-write-file", 1):
+            name = t[1]
+            if not identifier(name) or not any(name in table for table in
+                                               (self.module.writers, self.module.factories, self.module.defs)):
+                raise FrontError("unresolved writer function")
+            if name not in self.module.writers or name not in self.module.public:
+                raise StaticError("ineligible writer function")
+            if t[0] == "file-writer":
+                return ("family", "FileWriter", ())
+            params, body = self.module.writers[name]
+            if body != ["write-file", *params]:
+                raise StaticError("by-write-file requires writing argument two to argument one")
+            return ("family", "WritesText", (("file-writer", name),))
+        if form(t, "writer-factory", 1) or form(t, "by-writer-factory", 1):
+            name = t[1]
+            if not identifier(name) or not any(name in table for table in
+                                               (self.module.factories, self.module.writers, self.module.defs)):
+                raise FrontError("unresolved writer factory")
+            if name not in self.module.factories or name not in self.module.public:
+                raise StaticError("ineligible writer factory")
+            if t[0] == "writer-factory":
+                return ("family", "WriterFactory", ())
+            if not self.module.factories[name]:
+                raise StaticError("expected one stderr log followed by a writer of the callback argument to the captured path")
+            return ("family", "LogsThenWritesCaptured", (("writer-factory", name),))
+        if form(t, "core", 1) or form(t, "by-run", 3) or form(t, "by-affine", 1):
             name = t[1]
             if not identifier(name):
                 raise FrontError(f"{t[0]} expects a function name, found {name!r}")
+            if name in self.module.writers or name in self.module.factories:
+                raise StaticError("an LF word function must have a unary U32 signature")
             if name not in self.module.defs:
                 raise FrontError(f"unresolved executable function {name!r}")
             if name not in self.module.public:
                 raise StaticError(f"ineligible public word function {name!r}")
             if t[0] == "core":
                 return FN
+            if t[0] == "by-affine":
+                a, b = self.module.affine(name)
+                return ("family", "WordAffine", (("core", name), ("word", a), ("word", b)))
             n, fuel = number(t[2]), number(t[3])
             key = name, n, fuel
             if key not in self.replays:
@@ -430,7 +578,7 @@ class LF:
             head = ty
             while head[0] == "Pi":
                 head = head[2](fresh())
-            if head[0] != "family" or head[1] in ("Word", "WordFn", "Returns"):
+            if head[0] != "family" or head[1] in BUILTIN_FAMILIES:
                 raise StaticError("a rule must conclude in a user-declared family")
             value = ("rule", name)
         else:

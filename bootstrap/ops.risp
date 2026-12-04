@@ -1,0 +1,63 @@
+;; Calling convention of the primitive library. Each letter describes one
+;; operand: i inspects a value, b borrows a collection, m moves a value.
+(def boot-signature () ((op String)) String
+  (begin
+    (let key (string-concat " " (string-concat op " ")))
+    (let groups (list (Pair String String)
+      (pair ""    " json-null read-line next-line ")
+      (pair "i"   " is-zero format-u32 parse-u32 u32-to-i64 i64-to-u32 format-i64 parse-i64 i64-neg string-trim ")
+      (pair "i"   " bytes-from-utf8 bytes-to-utf8 bytes-from-list bytes-to-list bytes-from-hex bytes-to-hex ")
+      (pair "i"   " json-kind json-string json-stringify json-parse json-number json-array json-object json-bool ")
+      (pair "i"   " json-as-string json-as-array json-as-object json-as-number json-as-bool ")
+      (pair "ii"  " string-equal string-contains string-concat string-split string-join add json-get ")
+      (pair "ii"  " i64-equal i64-lt i64-le i64-gt i64-ge i64-add i64-sub i64-mul i64-div i64-rem ")
+      (pair "ii"  " i64-checked-add i64-checked-sub i64-checked-mul ")
+      (pair "b"   " map-len map-keys list-len bytes-len ")
+      (pair "bi"  " map-has bytes-at ")
+      (pair "bii" " bytes-slice ")
+      (pair "bim" " map-get-or list-get-or ")
+      (pair "mmm" " map-put ")
+      (pair "mi"  " bytes-concat ")
+      (pair "mm"  " list-push write-file try-write-file from-checked ")
+      (pair "m"   " print eprint read-file try-read-file from-tagged ")))
+    (let-mut signature "?")
+    (for-each group groups
+      (if (string-contains (field group 1) key)
+        (begin (assign-root signature (field group 0)) (unit))
+        (unit)))
+    signature))
+
+(def boot-call-text () ((function String) (args (List String))) String
+  (string-concat function (string-concat "(" (string-concat (string-join args ", ") ")"))))
+
+(def boot-call () ((head String) (args (List String))) (Result String)
+  (begin
+    (let modes (boot-signature (string-concat head "")))
+    (if (string-equal modes "?")
+      (ok (boot-call-text (boot-fn-name head) args))
+      (begin
+        (let letters (bytes-to-list (bytes-from-utf8 modes)))
+        (if (i64-equal (u32-to-i64 (list-len letters)) (u32-to-i64 (list-len args)))
+          (begin
+            (let-mut index 0)
+            (let-mut rendered (list String))
+            (for-each byte letters
+              (begin
+                (let arg (list-get-or args index ""))
+                (let copied (string-concat "(" (string-concat arg ").clone()")))
+                (let formatted
+                  (if (i64-equal (u32-to-i64 byte) +105) copied
+                  (if (i64-equal (u32-to-i64 byte) +98)
+                    ;; Snapshot before evaluating later operands if they might
+                    ;; move the inspected collection (or if it is a projection).
+                    (begin
+                      (let later (string-concat (list-get-or args 1 "") (list-get-or args 2 "")))
+                      (let snapshot (if (string-contains arg "(") #t (string-contains later arg)))
+                      (string-concat "&(" (string-concat (if snapshot copied arg) ")")))
+                    arg)))
+                (assign-root rendered (list-push rendered formatted))
+                (assign-root index (add index 1))
+                (unit)))
+            (let function (string-concat "rt::" (string-join (string-split head "-") "_")))
+            (ok (boot-call-text function rendered)))
+          (err String (string-concat "wrong primitive arity: " head)))))))

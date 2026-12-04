@@ -1,0 +1,4 @@
+(lf
+  (theorem writer-logs-then-writes
+    (LogsThenWritesCaptured (writer-factory writer))
+    (by-writer-factory writer)))
