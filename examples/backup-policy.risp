@@ -1,0 +1,9 @@
+(def backup-recent () ((kind String) (modified I64) (cutoff I64)) Bool
+  (if (string-equal kind "file") (i64-ge modified cutoff) #f))
+
+(def backup-apply () ((preview Bool) (source String) (target String) (parent String)) Unit
+  (if preview
+    (print source)
+    (begin (make-dir parent)
+           (replace-copy (string-concat source "") target)
+           (print source))))

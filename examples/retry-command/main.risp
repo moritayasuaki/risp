@@ -1,0 +1,32 @@
+(import "std/cli" cli-checked-option cli-argument cli-rest cli-parse cli-help)
+(import "src/lib.risp" retry-command)
+(export main)
+
+(def options () () (List (List String))
+  (list (List String)
+    (cli-checked-option "--attempts" "COUNT" "3" "[0-9]+" "Maximum number of attempts")
+    (cli-checked-option "--delay-ms" "MS" "250" "[0-9]+" "Delay between failed attempts")
+    (cli-checked-option "--timeout-ms" "MS" "30000" "[0-9]+" "Timeout for one child (0 disables)")
+    (cli-argument "PROGRAM" "Executable to run")
+    (cli-rest "ARG" "Literal arguments for the child (put -- before PROGRAM)")))
+
+(def child-args () ((operands (List String))) (List String)
+  (begin (let-mut first #t) (let-mut tail (list String))
+    (for-each item operands
+      (if first (begin (assign-root first #f) (unit))
+        (begin (assign-root tail (list-push tail item)) (unit))))
+    tail))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok parsed (cli-parse (options) args))
+    (let flags (field parsed 0))
+    (if (map-has flags "--help")
+      (ok (print (cli-help "retry-command" "Run a command until it succeeds or its attempts run out." (options))))
+      (begin
+        (let-ok attempts (from-checked (parse-u32 (map-get-or flags "--attempts" "")) "--attempts exceeds U32"))
+        (let-ok delay (from-checked (parse-u32 (map-get-or flags "--delay-ms" "")) "--delay-ms exceeds U32"))
+        (let-ok timeout (from-checked (parse-u32 (map-get-or flags "--timeout-ms" "")) "--timeout-ms exceeds U32"))
+        (let operands (field parsed 1))
+        (let program (list-get-or operands 0 ""))
+        (retry-command attempts delay timeout program (child-args operands))))))

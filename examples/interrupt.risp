@@ -1,0 +1,8 @@
+;; Run with --trap-int. Press Ctrl-C, then Enter to finish reading the line.
+(def interrupt () () Unit
+  (begin
+    (drop (print "Press Ctrl-C, then Enter."))
+    (drop (read-line))
+    (if (signal-pending)
+        (print "Interrupt received.")
+        (print "No interrupt."))))

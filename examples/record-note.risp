@@ -1,0 +1,9 @@
+(import "std/sqlite" sqlite-execute)
+
+(def main () ((db String) (note String)) (Result Unit)
+  (begin
+    (let-ok table
+      (sqlite-execute (string-concat db "") "CREATE TABLE IF NOT EXISTS notes (body TEXT NOT NULL)" (list Json)))
+    (let-ok saved
+      (sqlite-execute db "INSERT INTO notes (body) VALUES (?)" (list Json (json-string note))))
+    (ok (unit))))

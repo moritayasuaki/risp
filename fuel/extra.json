@@ -1,0 +1,16 @@
+[
+  ["balanced",7,13,4],
+  ["empty-block",7,7,3],
+  ["nested-block",7,7,5],
+  ["order",7,8,6],
+  ["drop-nil",7,7,4],
+  ["drop-eight",7,7,4],
+  ["scope-exit",7,7,4],
+  ["swap-before-read",7,7,5],
+  ["field-read",7,4,5],
+  ["reborrowed",7,7,7],
+  ["call-lambda",4294967295,0,4],
+  ["lazy-branch",7,7,3],
+  ["drop-once",7,7,4],
+  ["drop-nested",7,7,5]
+]

@@ -1,0 +1,6 @@
+
+impl Host for formats::Json {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        write_text_value("json", &self.encode(), out)
+    }
+}

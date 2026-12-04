@@ -1,0 +1,13 @@
+[package]
+name = "risp-kernel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[features]
+default = ["native-services"]
+native-services = ["dep:risp-services"]
+
+[dependencies]
+risp-services = { path = "../services", optional = true }

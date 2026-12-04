@@ -1,0 +1,16 @@
+(import "std/csv" csv-read-file)
+(import "std/json" json-write-file)
+
+(def as-array () ((row (List String))) Json
+  (json-array (list-map row (lambda ((cell String)) Json (json-string cell)))))
+
+(def convert () ((source String) (destination String)) (Result Unit)
+  (begin (let-ok rows (csv-read-file source))
+         (let document (json-array (list-map rows (fn-val as-array))))
+         (let-ok saved (json-write-file destination document))
+         (ok saved)))
+
+(def main () ((source String) (destination String)) U32
+  (match-result (convert source destination)
+    (ok saved 0)
+    (err message (begin (eprint message) 1))))

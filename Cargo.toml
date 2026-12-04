@@ -1,0 +1,3 @@
+[workspace]
+members = ["compiler", "kernel", "lookup", "interpreter", "signals", "services"]
+resolver = "2"

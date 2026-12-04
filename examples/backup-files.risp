@@ -1,0 +1,5 @@
+(def main () ((pattern String) (destination String)) Unit
+  (for-each path (glob "." pattern)
+    (begin (let target String (path-join destination path))
+           (make-dir (path-parent target))
+           (copy-file path target))))

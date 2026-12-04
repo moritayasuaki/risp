@@ -1,0 +1,31 @@
+(def balanced () ((x U32)) U32 (add (add x 1) (add 2 3)))
+(def empty-block () ((x U32)) U32 (begin x))
+(def nested-block () ((x U32)) U32 (begin (let a U32 x) (begin (let b U32 a) b)))
+(def order () ((x U32)) U32
+  (begin (let-mut a U32 x) (add (begin (assign-root a 4) a) a)))
+(def drop-nil () ((x U32)) U32 (begin (drop (quote ())) x))
+(def drop-eight () ((x U32)) U32 (begin (drop (quote (a b c d e f g h))) x))
+(def scope-exit () ((x U32)) U32 (begin (let tree Datum (quote (a b c d e f g h))) x))
+(def swap-before-read () ((x U32)) U32
+  (begin (let-mut val Datum (quote (a)))
+         (borrow r unique val)
+         (write-ref r (u32->datum x))
+         (match-datum val (nil 0) (bool (b) 0) (num (n) n)
+           (sym (s) 0) (cons (h t) 0))))
+(def field-read () ((x U32)) U32
+  (begin (let-mut pairval (Pair U32 U32) (pair x 0))
+         (replace-place (field pairval 1) 4)
+         (field pairval 1)))
+(def read-digit () ((shared q Datum)) U32
+  (match-ref q (nil 0) (bool (b) 0) (num (n) n) (sym (s) 0) (cons (h t) 0)))
+(def first-number () ((shared p Datum)) U32
+  (match-ref p (nil 0) (bool (b) 0) (num (n) 0) (sym (s) 0)
+               (cons (h t) (read-digit (reborrow h)))))
+(def reborrowed () ((x U32)) U32
+  (begin (let xs Datum (cons (u32->datum x) (quote ()))) (first-number (share xs))))
+(def call-lambda () ((x U32)) U32
+  (invoke (lambda ((u U32)) U32 (add u 1)) x))
+(def forever () ((x U32)) U32 (forever x))
+(def lazy-branch () ((x U32)) U32 (if #t x (forever x)))
+(def drop-once () ((x U32)) U32 (begin (drop 0) x))
+(def drop-nested () ((x U32)) U32 (begin (drop 0) (begin (drop 0) x)))

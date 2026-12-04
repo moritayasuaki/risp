@@ -1,0 +1,39 @@
+// Signatures for independently type-checking written scripting expressions.
+fn meta_ground<T: 'static>(_: &T) {}
+fn meta_string_equal(_: String, _: String) -> bool { loop {} }
+fn meta_string_contains(_: String, _: String) -> bool { loop {} }
+fn meta_string_concat(_: String, _: String) -> String { loop {} }
+fn meta_string_trim(_: String) -> String { loop {} }
+fn meta_string_split(_: String, _: String) -> Vec<String> { loop {} }
+fn meta_string_join(_: Vec<String>, _: String) -> String { loop {} }
+fn meta_format_u32(_: u32) -> String { loop {} }
+fn meta_parse_u32(_: String) -> (bool, u32) { loop {} }
+fn meta_path_name(_: String) -> String { loop {} }
+fn meta_path_parent(_: String) -> String { loop {} }
+fn meta_path_join(_: String, _: String) -> String { loop {} }
+fn meta_list_len<T>(_: Vec<T>) -> u32 { loop {} }
+fn meta_list_push<T>(_: Vec<T>, _: T) -> Vec<T> { loop {} }
+fn meta_list_get_or<T>(_: Vec<T>, _: u32, _: T) -> T { loop {} }
+fn meta_map_len<T>(_: std::collections::BTreeMap<String, T>) -> u32 { loop {} }
+fn meta_map_has<T>(_: std::collections::BTreeMap<String, T>, _: String) -> bool { loop {} }
+fn meta_map_put<T>(_: std::collections::BTreeMap<String, T>, _: String, _: T) -> std::collections::BTreeMap<String, T> { loop {} }
+fn meta_map_get_or<T>(_: std::collections::BTreeMap<String, T>, _: String, _: T) -> T { loop {} }
+fn meta_map_keys<T>(_: std::collections::BTreeMap<String, T>) -> Vec<String> { loop {} }
+
+trait MetaStreamResult {}
+impl MetaStreamResult for () {}
+impl MetaStreamResult for bool {}
+fn meta_stream<T, R: MetaStreamResult>(_: fn(T) -> R) {}
+
+trait MetaSortKey {}
+impl MetaSortKey for bool {}
+impl MetaSortKey for u32 {}
+impl MetaSortKey for i64 {}
+impl MetaSortKey for f64 {}
+impl MetaSortKey for Sym {}
+impl MetaSortKey for String {}
+fn meta_list_map<T, U>(_: Vec<T>, _: fn(T) -> U) -> Vec<U> { loop {} }
+fn meta_list_filter<T>(_: Vec<T>, _: fn(T) -> bool) -> Vec<T> { loop {} }
+fn meta_list_fold<T, A>(_: Vec<T>, _: A, _: fn(A, T) -> A) -> A { loop {} }
+fn meta_list_sort<K: MetaSortKey>(_: Vec<K>) -> Vec<K> { loop {} }
+fn meta_list_sort_by<T, K: MetaSortKey>(_: Vec<T>, _: fn(T) -> K) -> Vec<T> { loop {} }

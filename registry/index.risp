@@ -1,0 +1,3 @@
+(risp-index 1)
+(release "retry" "1.0.0" "4a50ee595e6391d1bac24727b73aa984becd08e0cb3baf2954b7008711dcfa93" "Retry a fallible callback with bounded attempts and an optional delay")
+(release "text-lines" "1.0.0" "943afc0033963da29fc8e3de7a2b42fc08a5f069d74faa61d0d4a59580f05209" "Join text lines with LF separators")

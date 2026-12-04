@@ -1,0 +1,12 @@
+(def is-cons () ((shared r Datum)) Bool
+  (match-ref r
+    (nil #f) (bool (b) #f) (num (n) #f) (sym (s) #f)
+    (cons (h t) #t)))
+
+(def spine () ((shared r Datum)) U32
+  (match-ref r
+    (nil 0) (bool (b) 0) (num (n) 0) (sym (s) 0)
+    (cons (h t) (add 1 (spine (reborrow t))))))
+
+(def singleton-symbol () ((s Symbol)) Datum
+  (cons (symbol->datum s) (quote ())))

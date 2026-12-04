@@ -1,0 +1,178 @@
+(export cli-flag cli-option cli-checked-option cli-argument cli-rest cli-parse cli-help)
+
+;; A specification is (kind name placeholder default validation description).
+(def cli-flag () ((name String) (description String)) (List String)
+  (list String "flag" name "" "" "" description))
+
+(def cli-checked-option () ((name String) (placeholder String) (default String)
+                            (pattern String) (description String)) (List String)
+  (list String "option" name placeholder default pattern description))
+
+(def cli-option () ((name String) (placeholder String) (default String)
+                    (description String)) (List String)
+  (cli-checked-option name placeholder default "" description))
+
+(def cli-argument () ((name String) (description String)) (List String)
+  (list String "argument" name "" "" "" description))
+
+(def cli-rest () ((name String) (description String)) (List String)
+  (list String "rest" name "" "" "" description))
+
+(def matches () ((pattern String) (text String)) Bool
+  (begin (let tested (regex-test pattern text)) (field (field tested 1) 0)))
+
+(def declaration-error () ((kind String) (name String) (width U32) (rest Bool) (repeated Bool)) String
+  (begin
+    (let named (if (string-equal kind "flag") #t (string-equal kind "option")))
+    (let positional (if (string-equal kind "argument") #t (string-equal kind "rest")))
+    (if (i64-equal (u32-to-i64 width) +6)
+      (if repeated (string-concat "duplicate argument " name)
+        (if named
+          (if (if (string-equal name "--help") #f
+                  (matches "^--[a-zA-Z0-9][a-zA-Z0-9-]*$" (string-concat name "")))
+              "" (string-concat "invalid option name " name))
+          (if positional
+            (if rest "positional after rest"
+              (if (matches "^[A-Za-z][A-Za-z0-9_-]*$" (string-concat name "")) ""
+                  (string-concat "invalid positional name " name)))
+            (string-concat "unknown argument kind " kind))))
+      "malformed argument specification")))
+
+(def schema () ((specs (List (List String))))
+    (Result (Pair (Map (List String)) (Pair (List String) Bool)))
+  (begin
+    (let-mut table (map-empty (List String)))
+    (let-mut required (list String))
+    (let-mut rest #f)
+    (let-mut problem "")
+    (for-each spec specs
+      (begin
+        (let kind (list-get-or spec 0 ""))
+        (let name (list-get-or spec 1 ""))
+        (drop (if (string-equal problem "")
+          (begin (assign-root problem (declaration-error (string-concat kind "") (string-concat name "")
+                                          (list-len spec) rest (map-has table name))) (unit))
+          (unit)))
+        (drop (if (string-equal kind "argument")
+          (begin (assign-root required (list-push required (string-concat name ""))) (unit))
+          (unit)))
+        (drop (if (string-equal kind "rest") (begin (assign-root rest #t) (unit)) (unit)))
+        (assign-root table (map-put table name spec))
+        (unit)))
+    (if (string-equal problem "") (ok (pair table (pair required rest)))
+        (err (Pair (Map (List String)) (Pair (List String) Bool)) problem))))
+
+;; Check the complete value, including empty strings. A bad pattern diagnoses the spec itself.
+(def value-error () ((spec (List String)) (value String)) String
+  (begin (let pattern (list-get-or spec 4 ""))
+         (if (string-equal pattern "") ""
+           (begin
+             (let name (list-get-or spec 1 ""))
+             (let check (regex-test (string-concat "^(?:" (string-concat pattern ")$")) value))
+             (if (field check 0)
+               (if (field (field check 1) 0) ""
+                 (string-concat "invalid value for " (string-concat name
+                   (string-concat " (expected " (string-concat (list-get-or spec 2 "VALUE") ")")))))
+               (string-concat "invalid validation pattern for "
+                 (string-concat name (string-concat ": " (field (field check 1) 1)))))))))
+
+(def cli-parse () ((specs (List (List String))) (args (List String)))
+    (Result (Pair (Map String) (List String)))
+  (begin
+    (let-ok layout (schema specs))
+    (let table (field layout 0))
+    (let required (field (field layout 1) 0))
+    (let rest (field (field layout 1) 1))
+    (let-mut values (map-empty String))
+    (let-mut positionals (list String))
+    (let-mut pending "")
+    (let-mut options #t)
+    (let-mut help #f)
+    (let-mut problem "")
+    (for-each name (map-keys table)
+      (begin
+        (let spec (map-get-or table name (list String)))
+        (if (string-equal (list-get-or spec 0 "") "option")
+          (begin (let value (list-get-or spec 3 ""))
+                 (let diagnostic (value-error spec (string-concat value "")))
+                 (drop (if (string-equal problem "")
+                           (begin (assign-root problem diagnostic) (unit)) (unit)))
+                 (assign-root values (map-put values name value))
+                 (unit))
+          (unit))))
+    (for-each token args
+      (if (if (string-equal problem "") (if help #f #t) #f)
+        (if (string-equal pending "")
+          (if (if options (matches "^-.+" (string-concat token "")) #f)
+            (if (string-equal token "--")
+              (begin (assign-root options #f) (unit))
+              (if (if (string-equal token "--help") #t (string-equal token "-h"))
+                (begin (assign-root help #t) (unit))
+                (begin
+                  (let key (list-get-or (string-split token "=") 0 ""))
+                  (let spec (map-get-or table key (list String)))
+                  (let kind (list-get-or spec 0 ""))
+                  (if (string-equal kind "flag")
+                    (if (string-contains token "=")
+                      (begin (assign-root problem (string-concat "flag takes no value: " key)) (unit))
+                      (begin (assign-root values (map-put values key "true")) (unit)))
+                    (if (string-equal kind "option")
+                      (if (string-contains token "=")
+                        (begin
+                          (let split (regex-replace "^[^=]*=" (string-concat token "") ""))
+                          (let value (field (field split 1) 0))
+                          (assign-root problem (value-error spec (string-concat value "")))
+                          (assign-root values (map-put values key value))
+                          (unit))
+                        (begin (assign-root pending key) (unit)))
+                      (begin (assign-root problem (string-concat "unknown option " key)) (unit)))))))
+            (begin (assign-root positionals (list-push positionals token)) (unit)))
+          (if (matches "^--|^-[A-Za-z]" (string-concat token ""))
+            (begin (assign-root problem (string-concat "missing value for " pending)) (unit))
+            (begin (let spec (map-get-or table pending (list String)))
+                   (assign-root problem (value-error spec (string-concat token "")))
+                   (assign-root values (map-put values (string-concat pending "") token))
+                   (assign-root pending "")
+                   (unit))))
+        (unit)))
+    (let actual (u32-to-i64 (list-len positionals)))
+    (let expected (u32-to-i64 (list-len required)))
+    (if (string-equal problem "")
+      (if help (ok (pair (map-put values "--help" "true") positionals))
+        (if (string-equal pending "")
+          (if (i64-lt actual expected)
+            (err (Pair (Map String) (List String))
+                 (string-concat "missing argument " (list-get-or required (list-len positionals) "")))
+            (if (if rest #f (i64-gt actual expected))
+              (err (Pair (Map String) (List String))
+                   (string-concat "unexpected argument " (list-get-or positionals (list-len required) "")))
+              (ok (pair values positionals))))
+          (err (Pair (Map String) (List String)) (string-concat "missing value for " pending))))
+      (err (Pair (Map String) (List String)) problem))))
+
+(def cli-help () ((program String) (description String) (specs (List (List String)))) String
+  (begin
+    (let-mut usage (string-concat "Usage: " (string-concat program " [OPTIONS]")))
+    (let-mut lines (list String))
+    (for-each spec specs
+      (begin
+        (let kind (list-get-or spec 0 ""))
+        (let name (list-get-or spec 1 ""))
+        (let summary (list-get-or spec 5 ""))
+        (let label
+          (if (string-equal kind "option")
+            (string-concat name (string-concat " " (list-get-or spec 2 "VALUE")))
+            (string-concat name "")))
+        (drop (if (string-equal kind "argument")
+          (begin (assign-root usage (string-concat usage (string-concat " " name))) (unit))
+          (if (string-equal kind "rest")
+            (begin (assign-root usage (string-concat usage (string-concat " [" (string-concat name "...]")))) (unit))
+            (unit))))
+        (let suffix
+          (if (string-equal kind "option")
+              (string-concat " (default: " (string-concat (list-get-or spec 3 "") ")")) ""))
+        (assign-root lines (list-push lines (string-concat "  " (string-concat label
+          (string-concat "  " (string-concat summary suffix))))))
+        (unit)))
+    (string-join (list String usage description
+      (string-join (list-push lines "  -h, --help  Show this help") "\n")) "\n")))

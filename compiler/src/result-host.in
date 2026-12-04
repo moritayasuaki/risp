@@ -1,0 +1,10 @@
+
+impl<T: Host> Host for Result<T, String> {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match self {
+            Ok(v) => { out.write_all(b"(ok ")?; v.write_host(out)?; }
+            Err(msg) => { out.write_all(b"(err ")?; msg.write_host(out)?; }
+        }
+        out.write_all(b")")
+    }
+}

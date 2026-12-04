@@ -1,0 +1,5 @@
+/target/
+/.lake/
+/.venv/
+__pycache__/
+*.olean

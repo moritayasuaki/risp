@@ -1,0 +1,78 @@
+{
+  "schema": "risp-draft/1",
+  "document": "b2dabf3f-b448-483b-b4ad-e56baea43fa0",
+  "revision": 0,
+  "next_hole": 3,
+  "forms": [
+    [
+      "staged",
+      "1",
+      [
+        "base",
+        [
+          "def",
+          "quoted",
+          [],
+          [],
+          "Datum",
+          [
+            "quote",
+            [
+              "lift",
+              "k",
+              "splice",
+              "x"
+            ]
+          ]
+        ]
+      ],
+      [
+        "emit",
+        "add-offset",
+        [
+          "U32"
+        ],
+        "U32",
+        [
+          "glet",
+          "k",
+          "U32",
+          "4",
+          [
+            "code",
+            [
+              [
+                "x",
+                "U32"
+              ]
+            ],
+            {
+              "hole": "type",
+              "id": 0
+            },
+            [
+              "add",
+              {
+                "hole": "expr",
+                "id": 1
+              },
+              [
+                "splice",
+                [],
+                "U32",
+                [
+                  "lift",
+                  "U32",
+                  {
+                    "hole": "expr",
+                    "id": 2
+                  }
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+}

@@ -1,0 +1,14 @@
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(status) => std::process::ExitCode::from(status),
+        Err(error) => {
+            use std::io::Write;
+            let mut line = error.to_string().into_bytes();
+            line.push(b'\n');
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(&line).and_then(|()| err.flush());
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

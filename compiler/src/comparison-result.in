@@ -1,0 +1,7 @@
+
+trait MetaOutcome { type Item; }
+impl<T> MetaOutcome for Result<T, String> { type Item = T; }
+impl<T> MetaOutcome for (bool, (T, String)) { type Item = T; }
+fn meta_outcome<R: MetaOutcome>(_: R) -> Result<R::Item, String> { loop {} }
+fn meta_from_checked<T>(_: (bool, T), _: String) -> Result<T, String> { loop {} }
+fn meta_from_tagged<T>(_: (bool, (T, String))) -> Result<T, String> { loop {} }

@@ -1,0 +1,8 @@
+(def json-read-file () ((path String)) (Pair Bool (Pair Json String))
+  (begin (let input (Pair Bool (Pair String String)) (try-read-file path))
+         (if (field input 0)
+             (json-parse (field (field input 1) 0))
+             (pair #f (pair (json-null) (field (field input 1) 1))))))
+
+(def json-write-file () ((path String) (value Json)) (Pair Bool (Pair Unit String))
+  (try-write-file path (json-stringify value)))

@@ -1,0 +1,2 @@
+(package "retry-command" "1.0.0")
+(dependency "retry" "1.0.0" "risp-registry:4a50ee595e6391d1bac24727b73aa984becd08e0cb3baf2954b7008711dcfa93:builtin")

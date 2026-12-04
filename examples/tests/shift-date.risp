@@ -1,0 +1,13 @@
+(import "../shift-date.risp" shift)
+(import "std/test" expect)
+
+(def test-leap-day () () (Result Unit)
+  (begin
+    (let-ok day (shift "2024-03-01" "-1"))
+    (expect (string-equal (date-format day) "2024-02-29")
+            "one day before March 1 should be leap day")))
+
+(def test-invalid-date () () Bool
+  (match-result (shift "2023-02-29" "1")
+    (ok day #f)
+    (err message #t)))

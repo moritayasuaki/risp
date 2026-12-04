@@ -1,0 +1,10 @@
+;; All functions in this module belong to the checked scalar Rust translation.
+(def score () ((x U32) (bonus U32) (tag Symbol)) U32
+  (if (symbol-equal tag (symbol high))
+      (if (is-zero x) bonus (add x bonus))
+      0))
+
+(def enabled () ((mut on Bool)) Bool (if on #t #f))
+(def ack () ((value Unit)) Unit (if #t value (unit)))
+
+(def empty () () U32 7)

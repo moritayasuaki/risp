@@ -1,0 +1,9 @@
+(def scan () ((count U32)) Unit
+  (begin (let line (Pair Bool String) (next-line))
+         (if (field line 0)
+             (if (string-contains (field line 1) "ERROR")
+                 (begin (print (field line 1)) (scan (add count 1)))
+                 (scan count))
+             (eprint (format-u32 count)))))
+
+(def main () () Unit (scan 0))

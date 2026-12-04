@@ -1,0 +1,14 @@
+(export sqlite-query sqlite-execute sqlite-transaction)
+
+(def request () ((path String) (mode String) (statement String) (values (List Json))) (Pair Bool (Pair Json String))
+  (sqlite-decode-response
+    (try-sqlite-transport (list String path mode statement (json-stringify (json-array values))))))
+
+(def sqlite-query () ((path String) (statement String) (params (List Json))) (Pair Bool (Pair Json String))
+  (request path "query" statement params))
+
+(def sqlite-execute () ((path String) (statement String) (params (List Json))) (Pair Bool (Pair Json String))
+  (request path "execute" statement params))
+
+(def sqlite-transaction () ((path String) (statements (List Json))) (Pair Bool (Pair Json String))
+  (request path "transaction" "" statements))

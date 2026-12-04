@@ -1,0 +1,9 @@
+;; Construct owned nodes around an opaque quoted tail; each call returns a fresh tree.
+(def packet () ((s Symbol) (n U32) (b Bool)) Datum
+  (cons (symbol->datum s)
+        (cons (u32->datum (if b (add n 1) n))
+              (cons (bool->datum b) (quote (tail 7))))))
+
+(def next-word () ((x U32)) U32 (add x 1))
+
+(def empty-tree () () Datum (quote ()))

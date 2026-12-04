@@ -1,0 +1,12 @@
+(def inc () ((x U32)) U32 (add x 1))
+
+(lf
+  (theorem inc-at-41
+    (Returns (core inc) 41 42)
+    (by-run inc 41 32))
+
+  (theorem specialize-at-41
+    (Pi (f WordFn)
+      (Pi (h (Pi (n Word) (Returns f n n)))
+        (Returns f 41 41)))
+    (lam f (lam h (app h 41)))))

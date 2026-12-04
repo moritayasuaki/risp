@@ -1,0 +1,16 @@
+(import "pkg/retry" retry)
+(export retry-command)
+
+(def run-once () ((program String) (args (List String)) (timeout U32)) (Result Unit)
+  (begin
+    (let-ok child (try-run-process-with (string-concat program "") args "" (map-empty String) timeout))
+    (let status (field child 0))
+    (let streams (field child 1))
+    (write-stdout-bytes (bytes-from-utf8 (field streams 0)))
+    (write-stderr-bytes (bytes-from-utf8 (field streams 1)))
+    (if (is-zero status) (ok (unit))
+      (err Unit (string-concat program (string-concat " exited with status " (format-u32 status)))))))
+
+(def retry-command () ((attempts U32) (delay U32) (timeout U32) (program String) (args (List String)))
+    (Result Unit)
+  ((inst retry Unit) attempts delay (lambda () (Result Unit) (run-once program args timeout))))

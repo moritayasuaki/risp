@@ -1,0 +1,8 @@
+
+fn risp_io<T>(result: std::io::Result<T>, op: &str, offset: usize) -> std::io::Result<T> {
+    result.map_err(|e| std::io::Error::new(e.kind(), format!("HostError at byte {offset}: {op}: {e}")))
+}
+
+fn risp_line_pair(line: Option<String>) -> (bool, String) {
+    match line { Some(text) => (true, text), None => (false, String::new()) }
+}

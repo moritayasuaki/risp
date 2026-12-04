@@ -1,0 +1,11 @@
+;; risp examples/shift-date.risp 2024-03-01 -1
+(def shift () ((text String) (delta String)) (Result Date)
+  (begin
+    (let-ok date (from-checked (date-parse text) "expected a date in YYYY-MM-DD format"))
+    (let-ok days (from-checked (parse-i64 delta) "expected a signed day count"))
+    (from-checked (date-add-days date days) "result outside years 0001 through 9999")))
+
+(def main () ((text String) (delta String)) U32
+  (match-result (shift text delta)
+    (ok date (begin (print (date-format date)) 0))
+    (err message (begin (eprint message) 1))))

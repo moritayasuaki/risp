@@ -1,0 +1,4 @@
+(risp-archive 1 "text-lines" "1.0.0" (requires))
+(library "text-lines" "1.0.0" (requires)
+  (module "lib.risp" "(export join-lines)\n(def join-lines () ((lines (List String))) String (string-join lines \"\\n\"))\n")
+)

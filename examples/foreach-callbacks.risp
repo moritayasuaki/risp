@@ -1,0 +1,6 @@
+(def writer () ((prefix String)) (Fn (String) Unit)
+  (lambda ((msg String)) Unit (print (string-concat prefix msg))))
+(def visit () ((callbacks (List (Fn (String) Unit)))) Unit
+  (for-each f callbacks (invoke f "雪")))
+(def run () () Unit
+  (visit (list (Fn (String) Unit) (writer "A") (writer "B"))))

@@ -1,0 +1,9 @@
+;; Compress a file and base64-encode it for text transport.
+(def main () ((input String) (output String)) U32
+  (begin
+    (let statuses (List U32)
+      (run-pipeline (list (List String) (list String "gzip" "-c") (list String "base64"))
+                    input output))
+    (if (is-zero (list-get-or statuses 0 1))
+        (list-get-or statuses 1 1)
+        (list-get-or statuses 0 1))))

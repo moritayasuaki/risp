@@ -1,0 +1,4 @@
+(export expect)
+
+(def expect () ((condition Bool) (message String)) (Result Unit)
+  (if condition (ok (unit)) (err Unit message)))

@@ -1,0 +1,39 @@
+(module catalog
+  (export Lookup search)
+  (variant Lookup (missing) (found U32))
+
+  (def entry () ((key Symbol) (row Datum)) Lookup
+    (match-datum row
+      (nil (make Lookup missing))
+      (bool (b) (make Lookup missing))
+      (num (n) (make Lookup missing))
+      (sym (s) (make Lookup missing))
+      (cons (label payload)
+        (match-datum label
+          (nil (make Lookup missing))
+          (bool (b) (make Lookup missing))
+          (num (n) (make Lookup missing))
+          (sym (s)
+            (if (symbol-equal key s)
+              (match-datum payload
+                (nil (make Lookup missing))
+                (bool (b) (make Lookup missing))
+                (num (n) (make Lookup found n))
+                (sym (other) (make Lookup missing))
+                (cons (h t) (make Lookup missing)))
+              (make Lookup missing)))
+          (cons (h t) (make Lookup missing))))))
+
+  (def walk () ((key Symbol) (rows Datum)) Lookup
+    (match-datum rows
+      (nil (make Lookup missing))
+      (bool (b) (make Lookup missing))
+      (num (n) (make Lookup missing))
+      (sym (s) (make Lookup missing))
+      (cons (row rest)
+        (case Lookup (entry key row)
+          (missing () (walk key rest))
+          (found (v) (make Lookup found v))))))
+
+  (def search () ((key Symbol) (rows Datum)) Lookup
+    (walk key rows)))

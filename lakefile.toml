@@ -1,0 +1,503 @@
+name = "risp"
+version = "0.1.0"
+defaultTargets = ["BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+
+[[lean_lib]]
+name = "Lookup"
+srcDir = "lookup/lean"
+
+[[lean_lib]]
+name = "LastUse"
+srcDir = "ownership"
+
+[[lean_exe]]
+name = "ownershipCheck"
+root = "Main"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "Stdlib"
+srcDir = "stdlib"
+
+[[lean_lib]]
+name = "StdlibMachine"
+needs = ["librarySource"]
+srcDir = "stdlib"
+
+[[lean_lib]]
+name = "FlowSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "Replay"
+srcDir = "fuel-proof"
+
+[[lean_lib]]
+name = "Trace"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "Cleanup"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "Editor"
+srcDir = "draft"
+
+[[lean_lib]]
+name = "Loans"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "Staging"
+srcDir = "lean"
+
+[[lean_lib]]
+name = "CoreTypes"
+srcDir = "kernel/lean"
+
+[[lean_exe]]
+name = "graphCheck"
+root = "GraphCheck"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CoreTyping"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "LogicalFramework"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "CallMachine"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CoreReader"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "StoreSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "OwnedStore"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "LFSoundness"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "CoreSource"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "CoreGraph"
+srcDir = "kernel/lean"
+
+[[lean_exe]]
+name = "coreCheck"
+root = "CoreMain"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "CoreCalls"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "HostSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "LFDeclarations"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "LFConversion"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "LFNormalization"
+srcDir = "lf"
+
+[[lean_lib]]
+name = "CoreMachine"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CoreReplay"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "MachineSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CoreEvidence"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "MachineFrames"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "EditorChange"
+srcDir = "draft"
+
+[[lean_lib]]
+name = "MachinePrefixes"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CompilerProof"
+needs = ["rustPrelude"]
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "SpineMachine"
+srcDir = "stdlib"
+
+[[lean_exe]]
+name = "editorEdit"
+root = "EditorMain"
+srcDir = "draft"
+
+[[lean_lib]]
+name = "CoreTransport"
+srcDir = "kernel/lean"
+
+[[lean_exe]]
+name = "CompilerCheck"
+root = "CompilerCheck"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "Examples"
+needs = ["exampleSource"]
+srcDir = "examples"
+
+[[lean_lib]]
+name = "EditorWire"
+srcDir = "draft"
+
+[[lean_lib]]
+name = "PrimitiveSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CompilerLibrary"
+needs = ["rustPrelude"]
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "EditorExample"
+needs = ["draftSource"]
+srcDir = "examples"
+
+[[lean_lib]]
+name = "GroundLayout"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CompilerDatum"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "EditorSearch"
+srcDir = "draft"
+
+[[lean_lib]]
+name = "ControlSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "MatchSafety"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "CompilerInvocation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "GenericCalls"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "FormalEnvironment"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "FrameAliases"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "GraphPositions"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "ReturnFrames"
+srcDir = "ownership"
+
+[[input_file]]
+name = "exampleSource"
+path = "examples/increment.risp"
+
+[[input_file]]
+name = "draftSource"
+path = "examples/edit-increment.json"
+
+[[input_file]]
+name = "librarySource"
+path = "stdlib/core.risp"
+
+[[input_file]]
+name = "rustPrelude"
+path = "compiler/lean/scalar-prelude.rs"
+
+[[lean_lib]]
+name = "BranchSimulation"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "GraphAcceptance"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "LibraryPreparation"
+srcDir = "stdlib"
+
+[[lean_lib]]
+name = "CallRegions"
+srcDir = "ownership"
+
+[[input_file]]
+name = "generatedResidual"
+path = "examples/generated-inc.residual.risp"
+
+[[lean_lib]]
+name = "GeneratedExample"
+srcDir = "examples"
+needs = ["generatedResidual"]
+
+[[lean_lib]]
+name = "CompilerArtifact"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "CompilerCalls"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "StringLiterals"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "IOEffects"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "PathGlob"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "HostEffects"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "IOCompiler"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOObservations"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IORows"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOReader"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOCEK"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOFront"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOTailLoop"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOArtifact"
+srcDir = "compiler/lean"
+needs = ["rustPrelude", "ioHostSource", "ioEverydaySource", "ioPipelineSource", "ioPathGlobSource", "ioSupportSource", "ioReturnSource", "ioNumberSource", "ioNumberReturnSource", "ioCollectionReturnSource", "ioProcessSource", "ioScriptMainSource"]
+
+[[lean_exe]]
+name = "ioCheck"
+root = "IOCheck"
+srcDir = "compiler/lean"
+
+[[lean_exe]]
+name = "ioObserve"
+root = "IOObserve"
+srcDir = "compiler/lean"
+
+[[input_file]]
+name = "ioPipelineSource"
+path = "kernel/src/process_pipeline.rs"
+
+[[input_file]]
+name = "ioEverydaySource"
+path = "kernel/src/everyday_io.rs"
+
+[[input_file]]
+name = "ioHostSource"
+path = "kernel/src/host_io.rs"
+
+[[input_file]]
+name = "ioPathGlobSource"
+path = "kernel/src/path_glob.rs"
+
+[[input_file]]
+name = "ioSupportSource"
+path = "compiler/src/io.in"
+
+[[input_file]]
+name = "ioReturnSource"
+path = "compiler/src/host.in"
+
+[[input_file]]
+name = "ioCollectionReturnSource"
+path = "compiler/src/collection-host.in"
+
+[[input_file]]
+name = "ioNumberSource"
+path = "kernel/src/numbers.rs"
+
+[[input_file]]
+name = "ioNumberReturnSource"
+path = "compiler/src/numeric-host.in"
+
+[[input_file]]
+name = "ioProcessSource"
+path = "compiler/src/process.in"
+
+[[input_file]]
+name = "ioScriptMainSource"
+path = "compiler/src/script-main.in"
+
+[[lean_lib]]
+name = "IOExamples"
+srcDir = "examples"
+needs = ["helloSource", "textIOSource"]
+
+[[input_file]]
+name = "helloSource"
+path = "examples/hello-world.risp"
+
+[[input_file]]
+name = "textIOSource"
+path = "examples/text-io.risp"
+
+[[lean_lib]]
+name = "IORefinement"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOWrapper"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "CallbackIO"
+srcDir = "examples"
+needs = ["callbackSource", "callbackRowsSource"]
+
+[[input_file]]
+name = "callbackSource"
+path = "examples/callback-io.risp"
+
+[[input_file]]
+name = "callbackRowsSource"
+path = "examples/callback-rows.risp"
+
+[[lean_lib]]
+name = "IOEffectClosure"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOPolyRows"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOPolySound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOFactoryRows"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOFactorySound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "FactoryIO"
+srcDir = "examples"
+needs = ["factorySource"]
+
+[[input_file]]
+name = "factorySource"
+path = "examples/factory-io.risp"
+
+[[lean_lib]]
+name = "LogFilter"
+srcDir = "examples"
+needs = ["logFilterSource"]
+
+[[input_file]]
+name = "logFilterSource"
+path = "examples/log-filter.risp"
+
+[[lean_lib]]
+name = "IOForEach"
+srcDir = "compiler/lean"
+needs = ["foreachCallbacksSource", "foreachVisitorSource"]
+
+[[input_file]]
+name = "foreachCallbacksSource"
+path = "examples/foreach-callbacks.risp"
+
+[[input_file]]
+name = "foreachVisitorSource"
+path = "conformance/foreach-visitor.rs"
+
+[[lean_lib]]
+name = "ScriptingScalars"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "IOStream"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOCollections"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "IOResultBlock"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "BackupPolicy"
+srcDir = "examples"
+needs = ["backupPolicySource"]
+
+[[input_file]]
+name = "backupPolicySource"
+path = "examples/backup-policy.risp"

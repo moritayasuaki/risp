@@ -1,0 +1,5 @@
+(def emit-record () ((record Json)) Unit
+  (print (json-stringify record)))
+
+(def main () ((source String)) Unit
+  (json-array-each source (fn-val emit-record)))

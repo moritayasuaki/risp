@@ -1,0 +1,7 @@
+{
+  "schema": "risp-draft/1",
+  "document": "314ec96d-b5db-4e61-8dbf-23859b7fa8de",
+  "revision": 0,
+  "next_hole": 1,
+  "forms": [["def", "inc", [], [["x", "U32"]], "U32", {"hole": "expr", "id": 0}]]
+}

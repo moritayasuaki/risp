@@ -1,0 +1,20 @@
+(export file-kind file-size file-modified with-temp-file)
+
+(def file-kind () ((info (Pair String (Pair I64 I64)))) String
+  (field info 0))
+
+(def file-size () ((info (Pair String (Pair I64 I64)))) I64
+  (field (field info 1) 0))
+
+(def file-modified () ((info (Pair String (Pair I64 I64)))) I64
+  (field (field info 1) 1))
+
+;; The host also tracks unremoved temporary files for cleanup if execution aborts.
+(def with-temp-file ((T)) ((use (Fn (String) (Result T)))) (Result T)
+  (begin
+    (let-ok path (try-temp-file))
+    (let result (invoke use (string-concat path "")))
+    (let cleaned (try-remove-file path))
+    (match-result result
+      (ok value (begin (let-ok removed cleaned) (ok value)))
+      (err message (err T message)))))

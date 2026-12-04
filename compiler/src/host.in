@@ -1,0 +1,91 @@
+
+use std::io::{self, Write as IoWrite};
+
+fn boolean(b: bool) -> &'static str { if b { "#t" } else { "#f" } }
+
+trait Host {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()>;
+}
+
+fn write_return(value: impl Host) -> io::Result<()> {
+    let mut line = Vec::new();
+    value.write_host(&mut line)?;
+    line.push(b'\n');
+    let mut out = io::stdout().lock();
+    out.write_all(&line).and_then(|()| out.flush())
+        .map_err(|e| io::Error::new(e.kind(), format!("HostError: writing return value: {e}")))
+}
+
+impl Host for () {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { out.write_all(b"unit") }
+}
+impl Host for bool {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(boolean {})", boolean(*self)) }
+}
+impl Host for u32 {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(word {self})") }
+}
+impl Host for Sym {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(symbol {})", self.0) }
+}
+impl Host for String {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        write_text_value("string", self, out)
+    }
+}
+fn write_text_value(tag: &str, text: &str, out: &mut impl io::Write) -> io::Result<()> {
+    write!(out, "({tag} \"")?;
+    for c in text.chars() {
+        match c {
+            '"' => out.write_all(b"\\\"")?,
+            '\\' => out.write_all(b"\\\\")?,
+            '\n' => out.write_all(b"\\n")?,
+            '\r' => out.write_all(b"\\r")?,
+            '\t' => out.write_all(b"\\t")?,
+            c if c.is_control() => write!(out, "\\u{{{:x}}}", c as u32)?,
+            c => write!(out, "{c}")?,
+        }
+    }
+    out.write_all(b"\")")
+}
+impl Host for Dat {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(b"(datum ")?;
+        self.write_tree(out)?;
+        out.write_all(b")")
+    }
+}
+impl Dat {
+    fn write_tree(&self, out: &mut impl io::Write) -> io::Result<()> {
+        match self {
+            Dat::Nil => out.write_all(b"nil"),
+            Dat::Bool(b) => write!(out, "(bool {})", boolean(*b)),
+            Dat::Num(n) => write!(out, "(num {n})"),
+            Dat::Sym(s) => write!(out, "(sym {})", s.0),
+            Dat::Cons(a,b) => {
+                out.write_all(b"(cons ")?;
+                a.write_tree(out)?;
+                out.write_all(b" ")?;
+                b.write_tree(out)?;
+                out.write_all(b")")
+            }
+        }
+    }
+}
+impl<A: Host, B: Host> Host for (A, B) {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(b"(pair ")?;
+        self.0.write_host(out)?;
+        out.write_all(b" ")?;
+        self.1.write_host(out)?;
+        out.write_all(b")")
+    }
+}
+
+impl Host for Vec<u8> {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(b"(bytes \"")?;
+        for b in self { write!(out, "{b:02x}")?; }
+        out.write_all(b"\")")
+    }
+}

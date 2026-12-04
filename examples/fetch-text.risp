@@ -1,0 +1,7 @@
+(import "std/http" http-get-response http-success)
+
+(def main () ((url String)) (Result U32)
+  (begin
+    (let-ok response (http-get-response url))
+    (print (http-body response))
+    (ok (if (http-success (http-status response)) 0 1))))

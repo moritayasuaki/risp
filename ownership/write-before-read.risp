@@ -1,0 +1,7 @@
+(def last-use () () U32
+  (begin
+    (let-mut x U32 1)
+    (borrow r shared x)
+    (assign-root x 2)
+    (let n U32 (load r))
+    (add n x)))

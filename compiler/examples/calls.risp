@@ -1,0 +1,10 @@
+;; The two parity functions recurse through direct and indirect dispatch.
+(def even-step () ((n U32)) U32
+  (if (is-zero n) 1 (odd-step (add n 4294967295))))
+(def odd-step () ((n U32)) U32
+  (if (is-zero n) 0 (invoke (fn-val even-step) (add n 4294967295))))
+(def select-step () ((n U32)) U32
+  (invoke (if (is-zero n) (fn-val even-step) (fn-val odd-step)) n))
+(def nested () ((n U32)) U32
+  (add (even-step (odd-step n)) n))
+(def spin () ((n U32)) U32 (spin n))

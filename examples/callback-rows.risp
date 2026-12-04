@@ -1,0 +1,8 @@
+(def send-line () ((emit (Fn (String) Unit))) Unit
+  (invoke emit (read-line)))
+
+(def display () ((s String)) Unit (print s))
+(def save () ((s String)) Unit (write-file "saved.txt" s))
+
+(def send-stdout () () Unit (send-line (fn-val display)))
+(def send-file () () Unit (send-line (fn-val save)))

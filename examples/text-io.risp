@@ -1,0 +1,16 @@
+;; Copy input lines to stdout until EOF, including empty lines.
+(def echo () () Unit
+  (begin
+    (let line (Pair Bool String) (next-line))
+    (if (field line 0)
+      (begin (print (field line 1)) (echo))
+      (unit))))
+
+(def warn () ((message String)) Unit
+  (eprint message))
+
+(def save-line () ((path String)) Unit
+  (write-file path (read-line)))
+
+(def show-file () ((path String)) Unit
+  (print (read-file path)))

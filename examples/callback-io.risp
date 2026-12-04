@@ -1,0 +1,16 @@
+;; Select a destination before reading the line to send there.
+(def save () ((line String)) Unit
+  (write-file "saved.txt" line))
+
+(def destination () ((to-file Bool)) (Fn (String) Unit)
+  (if to-file (fn-val save)
+      (lambda ((line String)) Unit (print line))))
+
+(def send-line () ((emit (Fn (String) Unit))) Unit
+  (invoke emit (read-line)))
+
+(def route () ((to-file Bool)) Unit
+  (send-line (destination to-file)))
+
+(def route-on-signal () () Unit
+  (route (signal-pending)))

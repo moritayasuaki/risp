@@ -1,0 +1,29 @@
+(export http-get http-request http-post-json http-get-response http-request-response http-post-json-response http-success)
+
+(def http-request () ((method String) (url String) (headers (Map String)) (body String)) (Pair Bool (Pair Json String))
+  (begin (let args (Pair Bool (Pair (List String) String)) (http-curl-args method url headers body))
+         (if (field args 0)
+             (http-decode-response (try-http-transport (field (field args 1) 0)))
+             (pair #f (pair (json-null) (field (field args 1) 1))))))
+
+(def http-get () ((url String)) (Pair Bool (Pair Json String))
+  (http-request "GET" url (map-empty String) ""))
+
+(def http-post-json () ((url String) (value Json)) (Pair Bool (Pair Json String))
+  (http-request "POST" url (map-put (map-empty String) "Content-Type" "application/json") (json-stringify value)))
+
+;; A response is (status, (headers, body)). Named accessors inspect these fields.
+(def http-request-response () ((method String) (url String) (headers (Map String)) (body String)) (Result (Pair U32 (Pair Json String)))
+  (begin
+    (let-ok args (http-curl-args method url headers body))
+    (from-tagged (http-decode-fields (try-http-transport args)))))
+
+(def http-get-response () ((url String)) (Result (Pair U32 (Pair Json String)))
+  (http-request-response "GET" url (map-empty String) ""))
+
+(def http-post-json-response () ((url String) (value Json)) (Result (Pair U32 (Pair Json String)))
+  (http-request-response "POST" url (map-put (map-empty String) "Content-Type" "application/json") (json-stringify value)))
+
+(def http-success () ((status U32)) Bool
+  (begin (let number (u32-to-i64 status))
+         (if (i64-ge number +200) (i64-lt number +300) #f)))

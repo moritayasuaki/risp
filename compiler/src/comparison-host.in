@@ -1,0 +1,35 @@
+
+fn meta_print(_: String) {}
+fn meta_eprint(_: String) {}
+fn meta_read_line() -> String { loop {} }
+fn meta_next_line() -> (bool, String) { loop {} }
+fn meta_read_file(_: String) -> String { loop {} }
+fn meta_write_file(_: String, _: String) {}
+fn meta_signal_pending() -> bool { loop {} }
+fn meta_list_dir(_: String) -> Vec<String> { loop {} }
+fn meta_env_get(_: String) -> (bool,String) { loop {} }
+fn meta_http_transport(_: Vec<String>) -> (u32,(String,String)) { loop {} }
+fn meta_sqlite_transport(_: Vec<String>) -> (u32,(String,String)) { loop {} }
+fn meta_run_process(_: String, _: Vec<String>) -> (u32,(String,String)) { loop {} }
+fn meta_copy_file(_: String, _: String) {}
+fn meta_rename_path(_: String, _: String) {}
+fn meta_remove_file(_: String) {}
+fn meta_make_dir(_: String) {}
+fn meta_remove_dir(_: String) {}
+fn meta_glob(_: String, _: String) -> Vec<String> { loop {} }
+
+fn meta_read_file_bytes(_: String) -> Vec<u8> { loop {} }
+fn meta_write_file_bytes(_: String, _: Vec<u8>) {}
+fn meta_read_stdin_bytes(_: u32) -> Vec<u8> { loop {} }
+fn meta_write_stdout_bytes(_: Vec<u8>) {}
+fn meta_write_stderr_bytes(_: Vec<u8>) {}
+fn meta_run_pipeline(_: Vec<Vec<String>>, _: String, _: String) -> Vec<u32> { loop {} }
+fn meta_pipeline_bytes(_: Vec<Vec<String>>, _: Vec<u8>) -> (Vec<u32>, Vec<u8>) { loop {} }
+fn meta_file_info(_: String) -> (String, (i64, i64)) { loop {} }
+fn meta_path_within(_: String, _: String) -> bool { loop {} }
+fn meta_replace_copy(_: String, _: String) {}
+fn meta_unix_time() -> i64 { loop {} }
+fn meta_sleep_ms(_: u32) {}
+fn meta_append_file(_: String, _: String) {}
+fn meta_temp_file() -> String { loop {} }
+fn meta_run_process_with(_: String, _: Vec<String>, _: String, _: std::collections::BTreeMap<String, String>, _: u32) -> (u32,(String,String)) { loop {} }

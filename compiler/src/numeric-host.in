@@ -1,0 +1,10 @@
+
+impl Host for i64 {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(i64 {self:+})") }
+}
+impl Host for f64 {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(f64 \"{self}\")") }
+}
+impl Host for numbers::Date {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> { write!(out, "(date \"{self}\")") }
+}

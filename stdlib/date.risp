@@ -1,0 +1,10 @@
+;; Date operations use the Gregorian calendar and Monday-based weeks.
+(def date-is-weekend () ((d Date)) Bool (i64-ge (date-weekday d) +6))
+
+(def date-first-of-month () ((d Date)) Date
+  (begin (let result (Pair Bool Date) (date-add-days d (i64-sub +1 (date-day d))))
+         (field result 1)))
+
+(def date-start-of-week () ((d Date)) Date
+  (begin (let result (Pair Bool Date) (date-add-days d (i64-sub +1 (date-weekday d))))
+         (field result 1)))

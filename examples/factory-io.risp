@@ -1,0 +1,14 @@
+(def acquire () ((factory (Fn (String) (Fn (String) Unit))) (path String)) (Fn (String) Unit)
+  (invoke factory path))
+
+(def writer () ((path String)) (Fn (String) Unit)
+  (begin (eprint "opening")
+         (lambda ((text String)) Unit (write-file path text))))
+
+(def prepare-only () () Unit
+  (begin (drop (acquire (fn-val writer) "saved.txt")) (unit)))
+
+(def save-line () ((path String)) Unit
+  (invoke (acquire (fn-val writer) path) (read-line)))
+
+(def run () () Unit (save-line "saved.txt"))

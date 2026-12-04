@@ -1,0 +1,24 @@
+
+impl<T: Host> Host for Vec<T> {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(b"(list")?;
+        for value in self {
+            out.write_all(b" ")?;
+            value.write_host(out)?;
+        }
+        out.write_all(b")")
+    }
+}
+impl<T: Host> Host for std::collections::BTreeMap<String,T> {
+    fn write_host(&self, out: &mut impl io::Write) -> io::Result<()> {
+        out.write_all(b"(map")?;
+        for (key,value) in self {
+            out.write_all(b" (")?;
+            key.write_host(out)?;
+            out.write_all(b" ")?;
+            value.write_host(out)?;
+            out.write_all(b")")?;
+        }
+        out.write_all(b")")
+    }
+}

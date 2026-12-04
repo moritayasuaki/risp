@@ -1,0 +1,16 @@
+[package]
+rust-version = "1.85"
+name = "risp-interpreter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+risp-services = { path = "../services" }
+risp-signals = { path = "../signals" }
+risp-kernel = { path = "../kernel" }
+risp-compiler = { path = "../compiler" }
+
+[[bin]]
+name = "risp"
+path = "src/main.rs"

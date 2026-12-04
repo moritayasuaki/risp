@@ -1,0 +1,13 @@
+    #[cfg(any(risp_trap_int, risp_trap_term))]
+    let mut process_host = {
+        #[cfg(risp_trap_int)]
+        risp_signals::enable_interrupts().map_err(|e|
+            std::io::Error::new(e.kind(), format!("HostError: installing interrupt handler: {e}")))?;
+        #[cfg(risp_trap_term)]
+        risp_signals::enable_termination().map_err(|e|
+            std::io::Error::new(e.kind(), format!("HostError: installing termination handler: {e}")))?;
+        risp_host::ProcessHost::with_signal_probe(risp_signals::take_interrupt)
+    };
+    #[cfg(not(any(risp_trap_int, risp_trap_term)))]
+    let mut process_host = risp_host::ProcessHost::default();
+    let host = &mut process_host;

@@ -1,0 +1,7 @@
+(staged 1
+  (base)
+  (emit inc (U32) U32
+    (code ((x U32)) U32 (add x (splice () U32 (lift U32 1))))))
+
+(lf
+  (theorem inc-at-41 (Returns (core inc) 41 42) (by-run inc 41 32)))

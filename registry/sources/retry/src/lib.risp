@@ -1,0 +1,25 @@
+(export retry)
+
+;; Divide the remaining attempts into two batches. Even the largest U32 budget
+;; needs at most 33 stack frames in the interpreter and the generated program.
+;; The outer Result carries a sleep error; the inner Result is the callback's.
+(def retry-batch ((T)) ((count I64) (delay U32) (wait Bool) (action (Fn () (Result T))))
+    (Result (Result T))
+  (if (i64-equal count +1)
+    (begin
+      (let pause (if (is-zero delay) #f wait))
+      (let-ok slept (if pause (from-tagged (try-sleep-ms delay)) (ok (unit))))
+      (ok (invoke action)))
+    (begin
+      (let half (i64-div count +2))
+      (let left (field half 1))
+      (let-ok first ((inst retry-batch T) left delay wait action))
+      (match-result first
+        (ok value (ok (ok value)))
+        (err previous ((inst retry-batch T) (i64-sub count left) delay #t action))))))
+
+(def retry ((T)) ((attempts U32) (delay-ms U32) (action (Fn () (Result T)))) (Result T)
+  (if (is-zero attempts) (err T "attempts must be positive")
+    (begin
+      (let-ok last ((inst retry-batch T) (u32-to-i64 attempts) delay-ms #f action))
+      last)))

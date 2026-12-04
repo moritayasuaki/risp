@@ -1,0 +1,5 @@
+(def main () ((path String) (message String)) (Result Unit)
+  (begin
+    (let-ok now (try-unix-time))
+    (let line (string-concat (format-i64 now) (string-concat " " (string-concat message "\n"))))
+    (from-tagged (try-append-file path line))))

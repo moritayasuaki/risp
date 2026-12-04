@@ -1,0 +1,14 @@
+(module app
+  (import catalog Lookup search)
+  (export lookup or-default)
+
+  (def lookup () ((key Symbol) (rows Datum)) Lookup
+    (search key rows))
+
+  (def walk () ((result Lookup) (fallback U32)) U32
+    (case Lookup result
+      (missing () fallback)
+      (found (n) n)))
+
+  (def or-default () ((key Symbol) (rows Datum) (fallback U32)) U32
+    (walk (lookup key rows) fallback)))

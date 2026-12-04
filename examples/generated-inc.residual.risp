@@ -1,0 +1,3 @@
+(def __risp_stage_2 () () U32 1)
+(def __risp_stage_3 () ((x U32)) U32 (add x (__risp_stage_2)))
+(def inc () ((arg0 U32)) U32 (__risp_stage_3 arg0))

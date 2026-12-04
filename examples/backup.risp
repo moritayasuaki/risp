@@ -1,0 +1,100 @@
+(import "std/cli" cli-flag cli-checked-option cli-option cli-argument cli-parse cli-help)
+(import "backup-policy.risp" backup-recent backup-apply)
+(export backup-plan main)
+
+(def options () () (List (List String))
+  (list (List String)
+    (cli-checked-option "--since" "AGE" "24h" "[0-9]+[smhd]" "Include files changed in this period (s, m, h, d)")
+    (cli-flag "--dry-run" "List the files that would be copied")
+    (cli-option "--output" "DIR" "backup" "Destination directory")
+    (cli-argument "PATTERN" "File glob relative to the working directory")))
+
+(def age-seconds () ((age String)) (Result I64)
+  (begin
+    (let-ok parts (regex-find "^([0-9]+)([smhd])$" age))
+    (let-ok count (from-checked (parse-i64 (list-get-or parts 1 "")) "invalid or oversized --since duration"))
+    (let suffix (list-get-or parts 2 ""))
+    (let scale (if (string-equal suffix "d") +86400
+               (if (string-equal suffix "h") +3600 (if (string-equal suffix "m") +60 +1))))
+    (from-checked (i64-checked-mul count scale) "--since duration is too large")))
+
+(def check-output () ((destination String)) (Result Unit)
+  (if (string-equal destination "") (err Unit "--output requires a directory name")
+    (begin
+      (let-ok ancestor (try-path-within "." (string-concat destination "")))
+      (if ancestor (err Unit "--output cannot be the working directory or an ancestor")
+        (begin
+          ;; Strip a trailing slash before lstat so it cannot dereference a destination symlink.
+          (let name (path-name destination))
+          (let-ok info (try-file-info (if (string-equal name "") (string-concat destination "")
+                                          (path-join (path-parent destination) name))))
+          (let kind (field info 0))
+          (if (if (string-equal kind "missing") #t (string-equal kind "directory"))
+              (ok (unit))
+              (err Unit (string-concat "expected a directory at " destination))))))))
+
+;; Validate every existing destination component before any copy. The glob returns
+;; relative names without "..". A symlink in the destination tree is never a copy target.
+(def check-target () ((destination String) (relative String)) (Result Unit)
+  (begin
+    (let target (path-join destination relative))
+    (let-mut current destination)
+    (let-mut problem "")
+    (for-each component (string-split relative "/")
+      (begin
+        (assign-root current (path-join current component))
+        (if (string-equal problem "")
+          (match-result (try-file-info (string-concat current ""))
+            (ok info
+              (begin
+                (let kind (field info 0))
+                (let allowed (if (string-equal kind "missing") #t
+                  (if (string-equal current target) (string-equal kind "file") (string-equal kind "directory"))))
+                (if allowed (unit)
+                  (begin (assign-root problem (string-concat "unsafe destination component " current)) (unit)))))
+            (err diagnostic (begin (assign-root problem diagnostic) (unit))))
+          (unit))))
+    (if (string-equal problem "") (ok (unit)) (err Unit problem))))
+
+(def select-file () ((source String) (destination String) (cutoff I64)) (Result Bool)
+  (begin
+    (let-ok info (try-file-info (string-concat source "")))
+    (if (backup-recent (field info 0) (field (field info 1) 1) cutoff)
+      (begin
+        (let-ok inside (try-path-within (string-concat source "") (string-concat destination "")))
+        (if inside (ok #f)
+          (begin (let-ok checked (check-target destination source)) (ok #t))))
+      (ok #f))))
+
+(def backup-plan () ((pattern String) (destination String) (age String)) (Result (List String))
+  (begin
+    (let-ok seconds (age-seconds age))
+    (let-ok checked (check-output (string-concat destination "")))
+    (let-ok now (try-unix-time))
+    (let-ok cutoff (from-checked (i64-checked-sub now seconds) "--since cutoff is outside the timestamp range"))
+    (let-ok matches (try-glob "." pattern))
+    (list-fold matches (ok (list String))
+        (lambda ((plan (Result (List String))) (path String)) (Result (List String))
+          (begin
+            (let-ok paths plan)
+            (let-ok selected (select-file (string-concat path "") destination cutoff))
+            (ok (if selected (list-push paths path) paths)))))))
+
+(def backup () ((pattern String) (destination String) (age String) (preview Bool)) (Result Unit)
+  (begin
+    (let-ok selected (backup-plan pattern (string-concat destination "") age))
+    (for-each source selected
+      (begin
+        (let target (path-join destination source))
+        (let parent (path-parent target))
+        (backup-apply preview source target parent)))
+    (ok (unit))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok parsed (cli-parse (options) args))
+    (let flags (field parsed 0))
+    (if (map-has flags "--help")
+      (ok (print (cli-help "backup" "Copy recently modified regular files." (options))))
+      (backup (list-get-or (field parsed 1) 0 "") (map-get-or flags "--output" "")
+              (map-get-or flags "--since" "") (map-has flags "--dry-run")))))

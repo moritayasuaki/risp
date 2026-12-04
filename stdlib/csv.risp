@@ -1,0 +1,8 @@
+(def csv-read-file () ((path String)) (Pair Bool (Pair (List (List String)) String))
+  (begin (let input (Pair Bool (Pair String String)) (try-read-file path))
+         (if (field input 0)
+             (csv-parse (field (field input 1) 0))
+             (pair #f (pair (list (List String)) (field (field input 1) 1))))))
+
+(def csv-write-file () ((path String) (rows (List (List String)))) (Pair Bool (Pair Unit String))
+  (try-write-file path (csv-stringify rows)))
