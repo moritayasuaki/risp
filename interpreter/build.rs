@@ -3,6 +3,16 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(risp_desktop)");
     println!("cargo:rerun-if-changed=editor/view.cpp");
+    for file in [
+        "structure_layout.hpp",
+        "structural_edits.hpp",
+        "structure_canvas.hpp",
+        "notation_bar.hpp",
+        "source_projection.hpp",
+        "folded_source.hpp",
+    ] {
+        println!("cargo:rerun-if-changed=editor/{file}");
+    }
     for var in ["FLTK_CONFIG", "CXX", "PATH"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -38,8 +48,14 @@ fn main() {
         String::from_utf8(output.stdout).expect("FLTK flags must be UTF-8")
     };
     let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("risp-view.o");
+    let apple = env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
     let status = Command::new(env::var_os("CXX").unwrap_or_else(|| "c++".into()))
         .args(flags("--cxxflags").split_whitespace())
+        .args(if apple {
+            &["-x", "objective-c++"][..]
+        } else {
+            &[]
+        })
         .args(["-std=c++17", "-O2", "-c", "editor/view.cpp", "-o"])
         .arg(&object)
         .status()
@@ -49,7 +65,6 @@ fn main() {
         "could not compile the native editor widgets"
     );
     println!("cargo:rustc-link-arg-bin=risp={}", object.display());
-    let apple = env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
     for flag in flags("--ldstaticflags").split_whitespace() {
         if apple && flag == "-pthread" {
             continue; // Darwin provides pthreads in libSystem.

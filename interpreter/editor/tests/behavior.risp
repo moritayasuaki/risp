@@ -60,7 +60,24 @@
     (let-ok deps (then-requests (when-action draft "modules") "inspect" "Show imports"))
     (let-ok gen (then-requests (when-action draft "stages") "inspect" "Show intermediate code"))
     (let-ok jump (then-requests (when-action draft "definition") "inspect" "Resolve this name"))
-    (let-ok back (then-requests (when-action draft "back") "go-back" "Return to use"))
-    (let-ok math (then-requests (when-action draft "math") "inspect" "Show formulas"))
+    (then-requests (when-action draft "back") "go-back" "Return to use")))
+
+(def test-notation-changes-only-the-definitions-pane () () (Result Unit)
+  (begin
+    (let draft (given #t #t #t))
+    (let-ok switches (list-fold (list String "source" "blocks" "indent" "math" "category")
+      (ok (unit))
+      (lambda ((prior (Result Unit)) (mode String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (then-requests (when-action draft (string-concat mode "")) "set-notation" mode)))))
     (let-ok combo (then-requests (when-action draft "math category") "" "Only one view at a time"))
+    (let-ok partial (then-requests (when-action draft "block") "" "Only whole action names"))
     (then-requests (when-action draft "math unknown") "" "Only supported commands")))
+
+(def test-retired-view-commands-leave-the-draft-alone () () (Result Unit)
+  (begin
+    (let draft (given #t #t #t))
+    (let-ok dom (then-requests (when-action draft "dom") "" "No tree view"))
+    (let-ok cards (then-requests (when-action draft "hands") "" "No card view"))
+    (then-requests (when-action draft "ellipsis") "" "Folding keeps the current notation")))

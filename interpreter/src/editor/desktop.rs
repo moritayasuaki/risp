@@ -62,7 +62,6 @@ pub(super) struct Editor {
     review: Option<Review>,
     inspection: Option<&'static str>,
     pending: Option<Instant>,
-    focus_offset: usize,
     history: Vec<(usize, Option<&'static str>)>,
     pub(super) closed: bool,
 }
@@ -83,7 +82,6 @@ impl Editor {
             review: None,
             inspection: None,
             pending: None,
-            focus_offset: 0,
             history: Vec::new(),
             closed: false,
         };
@@ -159,6 +157,7 @@ impl Editor {
                 }
                 "start-review" => self.inspect("check"),
                 "inspect" => self.inspect(action),
+                "set-notation" => self.view.set_notation(action),
                 "go-back" => {
                     if let Some((offset, mode)) = self.history.pop() {
                         self.view.select(offset, offset);
@@ -344,7 +343,6 @@ impl Editor {
 
     fn defer_inspection(&mut self) {
         self.review.take();
-        self.focus_offset = self.view.cursor();
         self.pending = Some(Instant::now() + Duration::from_millis(250));
         self.view
             .set_review_mode(self.inspection.unwrap_or("check"));
@@ -362,11 +360,10 @@ impl Editor {
         // cancelled lookup must not consume a Back step.
         let previous = self.inspection;
         self.inspection = Some(mode);
-        self.focus_offset = self.view.cursor();
         let purpose = if mode == "check" {
             Purpose::Check
         } else {
-            Purpose::Inspect(mode, self.focus_offset)
+            Purpose::Inspect(mode, self.view.cursor())
         };
         self.view.set_review_mode(mode);
         self.view.set_review("Checking…");
@@ -418,9 +415,6 @@ impl Editor {
     }
 
     fn poll_review(&mut self) {
-        if self.inspection == Some("ellipsis") && self.view.cursor() != self.focus_offset {
-            self.defer_inspection();
-        }
         if let Some(mode) = self.inspection {
             if self.pending.is_some_and(|time| time <= Instant::now()) {
                 self.inspect(mode);

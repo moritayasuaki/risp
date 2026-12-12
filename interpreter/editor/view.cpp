@@ -1,6 +1,8 @@
 // FLTK widgets for risp edit. The controller owns files, sessions and editor state.
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
+#include <FL/Fl_Multiline_Input.H>
+#include <FL/Fl_Scrollbar.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Group.H>
@@ -13,23 +15,35 @@
 #include <FL/Fl_Tile.H>
 #include <FL/fl_ask.H>
 #include <FL/fl_draw.H>
+#ifdef __APPLE__
+#include <FL/platform.H>
+#import <AppKit/AppKit.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include "structural_edits.hpp"
+#include "source_projection.hpp"
+
+extern "C" int ed_structure(const char *, void *, void (*)(void *, int, int, int, int));
 
 namespace {
 // The numeric values form the interface to editor/widgets.rs.
 enum Action { NoAction, New, Open, Save, SaveAs, Run, Stop, Send, Eof, Close, Changed,
               Check, FullAccess, HideReview, Modules, Stages, Definition, Explain,
-              Back, Dom, Blocks, Ellipsis, Indent, Math, Category, Hands };
+              Back, Source, Blocks, Indent, Math, Category };
 
 struct Inspection {
     Action action;
@@ -40,15 +54,15 @@ constexpr Inspection inspections[] = {
     {Check, "check", "Effects and imports"},
     {Modules, "modules", "Dependencies"},
     {Stages, "stages", "Staged code"},
-    {Dom, "dom", "DOM tree"},
+    {Definition, "definition", "Go to definition"},
+    {Explain, "explain", "Explain symbol"},
+};
+constexpr Inspection notations[] = {
+    {Source, "source", "Source"},
     {Blocks, "blocks", "Blocks"},
-    {Ellipsis, "ellipsis", "Ellipsis"},
     {Indent, "indent", "Indentation"},
     {Math, "math", "Math"},
     {Category, "category", "Category diagram"},
-    {Hands, "hands", "Card hands"},
-    {Definition, "definition", "Go to definition"},
-    {Explain, "explain", "Explain symbol"},
 };
 const Fl_Color ink = fl_rgb_color(27, 41, 57);
 const Fl_Color secondary = fl_rgb_color(81, 100, 119);
@@ -79,13 +93,22 @@ struct Workspace : Fl_Group {
     }
 };
 
+class StructureCanvas;
 struct View {
-    Fl_Text_Buffer source, styles, output, input, report;
+    StructureCanvas *canvas = nullptr;
+    Fl_Widget *notation_bar = nullptr;
+    Fl_Widget *source_bar = nullptr;
+    Action notation = Source;
+    Fl_Text_Buffer source, styles, output, input, report, condensed, condensed_styles;
+    SourceProjection projection;
+    bool projecting = false, pending_projection = false, protected_edit = false;
     std::unique_ptr<Fl_Double_Window> window;
     Workspace *workspace;
-    Fl_Text_Editor *definitions, *entry;
+    Fl_Text_Editor *definitions, *entry, *excerpt;
+    Fl_Text_Editor *text_view() { return excerpt && excerpt->visible() ? excerpt : definitions; }
     Fl_Text_Display *transcript, *review;
-    Fl_Box *status, *mode, *position;
+    Fl_Box *status, *mode;
+    std::string coords, notice;
     Fl_Button *stop, *send;
     Fl_Menu_Button *inspector;
     std::deque<int> actions;
@@ -95,6 +118,36 @@ struct View {
     int cursor = -1;
 };
 std::unique_ptr<View> view;
+
+#ifdef __APPLE__
+// FLTK 1.4.5 samples the current system pointer when it delivers a click.
+// For queued events and accessibility input that can be a different row
+// (or pane). Route the event using the point recorded by Cocoa instead.
+Fl_Event_Dispatch previous_dispatch = nullptr;
+int dispatch_pointer(int ev, Fl_Window *window) {
+    if (view && window == view->window.get() &&
+        (ev == FL_PUSH || ev == FL_RELEASE || ev == FL_MOVE)) {
+        NSEvent *event = NSApp.currentEvent;
+        NSWindow *native = event.window;
+        const NSEventMask mouse = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+            NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
+            NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
+            NSEventMaskOtherMouseDragged | NSEventMaskMouseMoved;
+        if (native && native == (NSWindow *)fl_xid(window) &&
+            (NSEventMaskFromType(event.type) & mouse)) {
+            NSPoint at = event.locationInWindow;
+            float scale = Fl::screen_scale(window->screen_num());
+            int x = int(at.x / scale);
+            int y = int((native.contentView.frame.size.height - at.y) / scale);
+            Fl::e_x_root += x - Fl::e_x;
+            Fl::e_y_root += y - Fl::e_y;
+            Fl::e_x = x;
+            Fl::e_y = y;
+        }
+    }
+    return previous_dispatch ? previous_dispatch(ev, window) : Fl::handle_(ev, window);
+}
+#endif
 
 void enqueue(Action action) {
     auto &pending = view->actions;
@@ -118,7 +171,9 @@ std::string take_text(char *allocated) {
 const Fl_Text_Display::Style_Table_Entry palette[] = {
     {ink, FL_COURIER, 16, 0, 0}, {fl_rgb_color(116, 50, 158), FL_COURIER, 16, 0, 0},
     {fl_rgb_color(37, 87, 168), FL_COURIER, 16, 0, 0}, {accent, FL_COURIER, 16, 0, 0},
-    {fl_rgb_color(95, 112, 128), FL_COURIER_ITALIC, 16, 0, 0}
+    {fl_rgb_color(95, 112, 128), FL_COURIER_ITALIC, 16, 0, 0},
+    {accent, FL_COURIER_BOLD, 16, Fl_Text_Display::ATTR_BGCOLOR, fl_rgb_color(220,243,237)},
+    {fl_rgb_color(112,64,5), FL_COURIER_BOLD, 16, Fl_Text_Display::ATTR_BGCOLOR, fl_rgb_color(255,232,156)}
 };
 
 Vocabulary vocabulary(const char *text) {
@@ -138,6 +193,7 @@ bool delimiter(char c) {
     return c == '(' || c == ')' || c == '"' || c == ';' || std::isspace(static_cast<unsigned char>(c));
 }
 
+void structure_changed(int pos, int added, int removed);
 void source_changed(int pos, int added, int removed, int, const char *, void *) {
     if (!added && !removed) return;
     auto &v = *view;
@@ -167,6 +223,7 @@ void source_changed(int pos, int added, int removed, int, const char *, void *) 
     }
     v.styles.replace(first, last, marks.c_str());
     v.definitions->redisplay_range(first, last);
+    structure_changed(pos, added, removed);
     if (!v.replacing) enqueue(Changed);
 }
 
@@ -177,7 +234,8 @@ void update_position() {
     v.cursor = pos;
     const int line = v.source.count_lines(0, pos) + 1;
     const int column = v.source.count_displayed_characters(v.source.line_start(pos), pos) + 1;
-    v.position->copy_label(("Ln " + std::to_string(line) + "    Col " + std::to_string(column)).c_str());
+    v.coords = "Ln " + std::to_string(line) + "    Col " + std::to_string(column);
+    v.source_bar->redraw();
 }
 
 // Vector controls keep consistent line weights across display scales without
@@ -292,6 +350,9 @@ void prepare_text(Fl_Text_Display *widget, Fl_Text_Buffer *buffer) {
     widget->buffer(buffer);
 }
 enum EditAction { Undo, Redo, Cut, Copy, Paste, SelectAll };
+#include "structure_canvas.hpp"
+#include "folded_source.hpp"
+#include "notation_bar.hpp"
 void edit_action(Fl_Widget *, void *data) {
     auto action = static_cast<EditAction>(reinterpret_cast<intptr_t>(data));
     Fl_Widget *focus = Fl::focus();
@@ -302,6 +363,14 @@ void edit_action(Fl_Widget *, void *data) {
             auto selected = take_text(buffer.selection_text());
             if (!selected.empty()) Fl::copy(selected.data(), static_cast<int>(selected.size()), 1);
         }
+        return;
+    }
+    if (view->canvas->visible() && focus != view->entry) {
+        view->canvas->clipboard(action);
+        return;
+    }
+    if (view->excerpt->visible() && focus != view->entry) {
+        excerpt_action(action);
         return;
     }
     auto *editor = focus == view->entry ? view->entry : view->definitions;
@@ -335,6 +404,21 @@ void make_menu(int w, int h) {
     edit("Edit/Copy", FL_COMMAND + 'c', Copy);
     edit("Edit/Paste", FL_COMMAND + 'v', Paste);
     edit("Edit/Select All", FL_COMMAND + 'a', SelectAll);
+    auto gesture = [&](const char *title, int key, Gesture op) {
+        menu->add(title, key, [](Fl_Widget *, void *data) {
+            view->canvas->gesture(static_cast<Gesture>(reinterpret_cast<intptr_t>(data)));
+        }, reinterpret_cast<void *>(static_cast<intptr_t>(op)));
+    };
+    gesture("Edit/Select enclosing form", FL_ALT + FL_Up, Gesture::Parent);
+    gesture("Edit/Fold or unfold form", FL_COMMAND + FL_SHIFT + '.', Gesture::Fold);
+    gesture("Edit/Mark or unmark", FL_COMMAND + FL_SHIFT + 'm', Gesture::Mark);
+    gesture("Edit/Focus or leave focus", FL_COMMAND + FL_SHIFT + 'f', Gesture::Focus);
+    gesture("Edit/Show all", FL_COMMAND + FL_SHIFT + 'u', Gesture::Expand);
+    gesture("Edit/Clear marks", 0, Gesture::Clear);
+    gesture("Edit/Duplicate piece", duplicate_modifiers() + 'd', Gesture::Duplicate);
+    gesture("Edit/Add expression…", 0, Gesture::Insert);
+    for (auto &item : notations)
+        add((std::string("View/") + item.title).c_str(), 0, item.action);
     for (auto &item : inspections) {
         if (item.action == Definition || item.action == Explain) continue;
         add((std::string("View/") + item.title).c_str(), 0, item.action);
@@ -390,7 +474,7 @@ void ed_set_mode(int mode) {
     badge->redraw();
 }
 
-void ed_init(const char *keywords, const char *types) {
+static void build_window(const char *keywords, const char *types) {
     Fl::scheme("gleam");
 #ifdef __APPLE__
     Fl::set_font(FL_COURIER, "Menlo");
@@ -399,7 +483,10 @@ void ed_init(const char *keywords, const char *types) {
 #else
     constexpr int menu_height = 26;
 #endif
-    constexpr int width = 1000, height = 720, split = 422;
+    int sx, sy, sw, sh;
+    Fl::screen_work_area(sx, sy, sw, sh);
+    const int width = std::clamp(sw - 80, 800, 1240), height = std::clamp(sh - 72, 550, 860);
+    const int split = height * 2 / 3;
     const int top = menu_height + 58;
     view = std::make_unique<View>();
     auto &v = *view;
@@ -439,27 +526,37 @@ void ed_init(const char *keywords, const char *types) {
     auto *code = upper->code = new Fl_Group(0, top, width, split - top);
     code->box(FL_FLAT_BOX);
     code->color(FL_WHITE);
-    auto *source_bar = heading(0, top, width, "Definitions");
-    v.position = caption(122, top, width - 138, "Ln 1    Col 1", true);
-    source_bar->resizable(v.position);
-    source_bar->end();
+    v.source_bar = new DefinitionsBar(0, top, width, heading_height);
+    v.source_bar->tooltip("Parent selects the enclosing parentheses. Fold collapses the selected form.");
+    v.notation_bar = new NotationBar(0, top + heading_height, width, 44);
     const int body_top = top + heading_height + 10;
-    v.definitions = new Fl_Text_Editor(0, body_top, width - 8, split - body_top - 8);
-    prepare_text(v.definitions, &v.source);
-    v.definitions->textsize(16);
-    v.source.tab_distance(2);
-    v.definitions->linenumber_width(54);
-    v.definitions->linenumber_font(FL_COURIER);
-    v.definitions->linenumber_size(12);
-    v.definitions->linenumber_fgcolor(secondary);
-    v.definitions->linenumber_bgcolor(FL_WHITE);
-    v.definitions->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
-    v.definitions->highlight_data(&v.styles, palette, 5, 0, nullptr, nullptr);
+    const int surface = top + heading_height + 44;
+    auto text_editor = [&](Fl_Text_Buffer &buffer, Fl_Text_Buffer &styles) {
+        auto *editor = new SourceEditor(0, surface, width, split - surface);
+        prepare_text(editor, &buffer);
+        editor->textsize(16);
+        buffer.tab_distance(2);
+        editor->linenumber_width(54);
+        editor->linenumber_font(FL_COURIER);
+        editor->linenumber_size(12);
+        editor->linenumber_fgcolor(secondary);
+        editor->linenumber_bgcolor(FL_WHITE);
+        editor->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+        editor->highlight_data(&styles, palette, int(std::size(palette)), 0, nullptr, nullptr);
+        return editor;
+    };
+    v.definitions = text_editor(v.source, v.styles);
+    v.excerpt = text_editor(v.condensed, v.condensed_styles);
+    v.excerpt->hide();
+    v.condensed.canUndo(0);
+    v.condensed.add_modify_callback(visible_edit, nullptr);
     v.source.add_modify_callback(source_changed, nullptr);
+    v.canvas = new StructureCanvas(0, surface, width, split - surface);
+    v.canvas->hide();
     code->resizable(v.definitions);
     code->end();
 
-    constexpr int side = 400, edge = width - side;
+    const int side = 400, edge = width - side;
     auto *review = upper->review = new Fl_Group(edge, top, side, split - top);
     review->box(FL_FLAT_BOX);
     review->color(chrome);
@@ -475,9 +572,9 @@ void ed_init(const char *keywords, const char *types) {
     picker->labelfont(FL_HELVETICA_BOLD);
     picker->labelsize(14);
     picker->textsize(14);
-    picker->tooltip("Inspect effects, dependencies, staged code, notation or symbols");
+    picker->tooltip("Inspect effects, dependencies, staged code or symbols");
     for (auto &item : inspections) {
-        int flags = (item.action == Stages || item.action == Hands) ? FL_MENU_DIVIDER : 0;
+        int flags = (item.action == Stages) ? FL_MENU_DIVIDER : 0;
         picker->add(item.title, 0, callback, action_id(item.action), flags);
     }
     review_bar->resizable(picker);
@@ -530,17 +627,40 @@ void ed_init(const char *keywords, const char *types) {
     command->end();
     lower->resizable(v.transcript);
     lower->end();
-    tile->size_range(upper, 600, 130);
+    tile->size_range(upper, 600, 178);
     tile->size_range(lower, 600, 165);
     tile->end();
     v.window->resizable(tile);
     v.window->end();
-    v.window->show();
-    v.definitions->take_focus();
+#ifdef __APPLE__
+    previous_dispatch = Fl::event_dispatch();
+    Fl::event_dispatch(dispatch_pointer);
+#endif
+}
+
+void ed_init(const char *keywords, const char *types) {
+    build_window(keywords, types);
+    view->window->show();
+    view->definitions->take_focus();
 }
 
 int ed_poll() {
     Fl::wait(view->actions.empty() ? 0.03 : 0.0);
+    auto *focus = Fl::focus();
+    bool outside = focus && !view->canvas->contains(focus);
+    if (view->canvas->editing() && (!view->actions.empty() || outside)) {
+        view->canvas->finish(true);
+        if (outside && focus->active_r() && focus->visible_r()) focus->take_focus();
+        // A click on Run/Save commits the field and enqueues Changed. Process
+        // that edit first so the new session immediately matches the draft.
+        auto &actions = view->actions;
+        if (actions.size() > 1 && actions.back() == Changed) {
+            actions.pop_back();
+            actions.push_front(Changed);
+        }
+    }
+    sync_text();
+    if (view->pending_projection) refresh_text();
     update_position();
     if (view->actions.empty()) return NoAction;
     int action = view->actions.front();
@@ -562,6 +682,7 @@ void ed_set_source(const char *text) {
     view->replacing = false;
     view->definitions->insert_position(0);
     view->definitions->show_insert_position();
+    view->canvas->reveal_selection();
 }
 void ed_set_input(const char *text) {
     replace_text(view->input, text);
@@ -573,8 +694,17 @@ void ed_select(int start, int end) {
     if (start < 0 || start > end || end > v.source.length()) return;
     v.source.select(start, end);
     v.definitions->insert_position(start);
-    v.definitions->show_insert_position();
-    v.definitions->take_focus();
+    v.canvas->reveal_selection();
+    if (v.canvas->visible()) v.canvas->take_focus();
+    else v.text_view()->take_focus();
+}
+void ed_set_notation(const char *name) {
+    for (const auto &item : notations) {
+        if (std::string_view(name) == item.id) {
+            view->canvas->notation(item.action);
+            return;
+        }
+    }
 }
 void ed_set_review_mode(const char *mode) {
     for (auto &item : inspections) {
@@ -596,7 +726,10 @@ void ed_set_review(const char *text) {
         v.review->insert_position(0);
         v.review->scroll(1, 0);
     } else if (v.workspace->review->visible()) {
-        if (v.workspace->review->contains(Fl::focus())) v.definitions->take_focus();
+        if (v.workspace->review->contains(Fl::focus())) {
+            if (v.canvas->visible()) v.canvas->take_focus();
+            else v.text_view()->take_focus();
+        }
         v.workspace->review->hide();
         v.workspace->layout();
     }
@@ -622,7 +755,12 @@ void ed_set_controls(int running, int input_open) {
 }
 void ed_focus_input() { view->entry->take_focus(); }
 void ed_finish() {
+#ifdef __APPLE__
+    Fl::event_dispatch(previous_dispatch);
+#endif
     view->source.remove_modify_callback(source_changed, nullptr);
+    view->condensed.remove_modify_callback(visible_edit, nullptr);
+    view->window.reset();
     view.reset();
 }
 

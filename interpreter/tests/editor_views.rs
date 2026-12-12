@@ -1,9 +1,7 @@
 //! Exercise the editor's read-only projections without a display.
 use risp_interpreter::repl::views::render;
 
-const MODES: [&str; 7] = [
-    "dom", "blocks", "ellipsis", "indent", "math", "category", "hands",
-];
+const MODES: [&str; 4] = ["blocks", "indent", "math", "category"];
 
 #[test]
 fn given_a_shebang_and_a_quoted_list_when_switching_views_then_literals_stay_data() {
@@ -26,11 +24,6 @@ fn given_a_shebang_and_a_quoted_list_when_switching_views_then_literals_stay_dat
 #[test]
 fn given_nested_calls_then_structural_views_keep_lists_distinct_from_atoms() {
     let source = "(pair x (x))";
-    let dom = render(source, "dom", 0).unwrap();
-    assert!(
-        dom.contains("├─ atom  x") && dom.contains("└─ list"),
-        "{dom}"
-    );
     let blocks = render(source, "blocks", 0).unwrap();
     assert!(
         blocks.contains("╭─ pair") && blocks.contains("│  ╭─ x"),
@@ -39,27 +32,16 @@ fn given_nested_calls_then_structural_views_keep_lists_distinct_from_atoms() {
     let indent = render(source, "indent", 0).unwrap();
     assert!(indent.contains("▾ pair\n  x\n  ▾ x"), "{indent}");
     assert!(!indent.contains(['(', ')']));
-    let hand = render(source, "hands", 0).unwrap();
-    assert!(
-        hand.contains("[♠ pair] [♦ x] [♣ #2]") && hand.contains("#2  [♠ x]"),
-        "{hand}"
-    );
 }
 
 #[test]
-fn moving_the_caret_changes_which_branch_is_expanded() {
-    let source = "(def cold () () Unit (print \"雪\"))\n(def warm () () Unit (print \"sun\"))";
-    let show = |where_| render(source, "ellipsis", where_).unwrap();
-    let cold = show(source.find('雪').unwrap());
-    assert!(
-        cold.contains('雪') && cold.contains("(def warm …)") && !cold.contains("sun"),
-        "{cold}"
-    );
-    let warm = show(source.find("sun").unwrap());
-    assert!(
-        warm.contains("sun") && warm.contains("(def cold …)") && !warm.contains('雪'),
-        "{warm}"
-    );
+fn retired_views_cannot_be_requested_as_inspector_reports() {
+    for mode in ["dom", "hands", "ellipsis"] {
+        assert_eq!(
+            render("(pair x (x))", mode, 0).unwrap_err().to_string(),
+            "Unknown expression view"
+        );
+    }
 }
 
 #[test]
@@ -99,13 +81,13 @@ fn when_reviewing_a_factory_then_the_returned_function_has_its_own_signature() {
 
 #[test]
 fn given_incomplete_or_large_input_then_report_the_problem_or_truncate_safely() {
-    assert!(render("(", "dom", 0)
+    assert!(render("(", "blocks", 0)
         .unwrap_err()
         .to_string()
         .contains("unclosed"));
     assert!(render("()", "unknown", 0).is_err());
     let source = "(print \"雪\")\n".repeat(20_000);
-    let output = render(&source, "dom", 0).unwrap();
+    let output = render(&source, "blocks", 0).unwrap();
     assert!(output.len() < 256 * 1024 && output.contains("truncated"));
     let malformed = format!("(print \"{}", "雪".repeat(120_000));
     let error = render(&malformed, "math", 0).unwrap_err().to_string();

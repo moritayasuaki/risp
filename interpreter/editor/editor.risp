@@ -46,10 +46,15 @@
   (if (string-equal action "changed") (list String "refresh-review" "refresh-title")
   (if (string-equal action "back") (list String "go-back")
   (if (string-contains action " ") (list String)
-  (if (string-contains " modules stages definition explain dom blocks ellipsis indent math category hands "
+  (if (string-contains " modules stages definition explain "
                        (string-concat " " (string-concat action " ")))
       (list String "inspect")
-      (list String))))))))
+  ;; A notation changes the editing surface. Leave the inspector, including
+  ;; any in-flight analysis of this document, alone.
+  (if (string-contains " source blocks indent math category "
+                       (string-concat " " (string-concat action " ")))
+      (list String "set-notation")
+      (list String)))))))))
 
 (def session-event () ((action String) (running Bool) (input-open Bool)) (List String)
   (begin

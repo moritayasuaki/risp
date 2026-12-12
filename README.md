@@ -8,20 +8,26 @@ Read [How risp checks a program](spec/type-system.md) for worked examples of cop
 
 ## Try the desktop editor
 
-If risp is installed with desktop support, run `risp edit`. For a fresh checkout, install FLTK 1.4+ (`brew install fltk` on macOS), Rust with Cargo, and a C++17 compiler. On a Mac, `cargo tasks editor-app` creates a local `target/risp.app` you can double-click. You can also launch the editor from the repository root.
+If risp is installed with desktop support, run `risp edit`. To try the latest editor from a checkout, install FLTK 1.4+ (`brew install fltk` on macOS), Rust with Cargo, and a C++17 compiler. On a Mac, `cargo tasks editor-app` creates a local `target/risp.app` you can double-click. On macOS or Linux, launch directly from the repository root with this command.
 
 ```sh
 cargo run --locked --offline -p risp-interpreter --features desktop-editor -- edit
 ```
 
-The **Definitions** pane opens with the function below and a call to `(hello)`. The inspector automatically shows possible effects, top-level effects, imports and signatures for the unsaved text. **Check** refreshes it immediately. Click **Run** (⌘R on Mac, Ctrl+R on Linux) to print the greeting. In **Interactions**, enter `:effects (hello)` to see `(print)`. Change the greeting in **Definitions** and run it again to see your edit take effect. [Editor walkthrough](spec/tooling.md#use-the-graphical-editor)
+The **Definitions** pane opens with the function below and a call to `(hello)`. Click **Run** (⌘R on Mac, Ctrl+R on Linux) to print the greeting. In **Interactions**, enter `:effects (hello)` to see `(print)`.
 
 ```lisp
 (def hello () () Unit
   (print "Hello, world!"))
 ```
 
-Place the cursor on the call to `hello` and press **F12** to jump to its definition. Use **Navigate → Back** to return or **Shift+F1** for an explanation. Choose a read-only projection from **View**, including a DOM tree, blocks, ellipsis, indentation, math, a category diagram and card hands. Open [generated-inc.risp](examples/generated-inc.risp) and choose **View → Staged code** to compare the generated packages with the residual definitions.
+In **Source**, click ▾ beside line 2 to fold just the `print` call. Switch to **Blocks** above the code. The same call stays folded. Click ▸ on its summary to open it, double-click the greeting, type `Hello from risp!` and press Enter.
+
+Press ↑ to select the call and Space to fold it. Back in **Source**, click `(print …)` to reveal the greeting. **Run** prints your edit even before you save.
+
+Use **★ Mark** to highlight expressions you care about, then **Focus** to fold unrelated branches. **Show all** brings everything back and keeps your marks. [Edit and focus in Source, Blocks, Indent, Math and Diagram](spec/tooling.md#edit-expressions-in-definitions)
+
+The inspector shows effects, imports and signatures alongside your edits. **Check** refreshes it immediately. Press **F12** on the call to `hello` to jump to its definition, **Navigate → Back** to return or **Shift+F1** for an explanation. Open [generated-inc.risp](examples/generated-inc.risp) and choose **View → Staged code** to compare the generated packages with the residual definitions. [Editor walkthrough](spec/tooling.md#use-the-graphical-editor)
 
 **Run** starts an OS-sandboxed session with console I/O, embedded standard modules, a 5-second CPU budget and a 256 MiB memory budget. The inspector uses its own restricted worker. If the OS cannot apply the restrictions, the worker stops. [Platform support and limits](spec/tooling.md#restricted-workers)
 

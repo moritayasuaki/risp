@@ -25,13 +25,17 @@ mod widgets {
         pub pending: RefCell<String>,
         pub output: RefCell<String>,
         pub review: RefCell<String>,
+        pub notation: RefCell<String>,
         pub mode: Cell<i32>,
         pub confirmation: Cell<Option<bool>>,
         pub selected: Cell<Option<String>>,
     }
     impl Widgets {
         pub fn open(_: String, _: String) -> Result<Self, std::ffi::NulError> {
-            Ok(Self::default())
+            Ok(Self {
+                notation: RefCell::new("source".into()),
+                ..Self::default()
+            })
         }
         pub fn source(&self) -> String {
             self.draft.borrow().clone()
@@ -61,6 +65,9 @@ mod widgets {
             self.selection.set((start, end));
         }
         pub fn set_review_mode(&self, _: &str) {}
+        pub fn set_notation(&self, mode: &str) {
+            self.notation.replace(mode.to_owned());
+        }
         pub fn set_mode(&self, mode: i32) {
             self.mode.set(mode);
         }
@@ -98,11 +105,12 @@ fn scenario(name: &str, steps: &[&str]) {
     let mut tmp = ProcessHost::default();
     let path = tmp.temp_file().unwrap();
     let note = tmp.temp_file().unwrap();
-    fs::write(&path, "(def hello () () Unit (print \"greeting\")) (hello)").unwrap();
+    let original = "(def hello () () Unit (print \"greeting\")) (hello)";
+    fs::write(&path, original).unwrap();
     fs::write(&note, "original").unwrap();
     let draft = |s: &str| format!("(write-file {note:?} \"{s}\")");
     let mut editor = Editor::open(PathBuf::from(env!("CARGO_BIN_EXE_risp"))).unwrap();
-    editor.view.selected.set(Some(path));
+    editor.view.selected.set(Some(path.clone()));
     editor.dispatch("open").unwrap();
     assert!(
         steps.first().is_some_and(|s| s.starts_with("Given ")),
@@ -137,7 +145,9 @@ fn scenario(name: &str, steps: &[&str]) {
                 editor.view.set_source("(unit)");
                 editor.dispatch("changed").unwrap();
             }
-            "And I close the review immediately" => editor.dispatch("hide-review").unwrap(),
+            "When I close the review immediately" | "And I close the review immediately" => {
+                editor.dispatch("hide-review").unwrap()
+            }
             "Then the review is hidden" => {
                 editor.poll_session().unwrap();
                 assert!(editor.view.review.borrow().is_empty());
@@ -186,7 +196,8 @@ fn scenario(name: &str, steps: &[&str]) {
             "Given an open document" => {
                 wait_for(&mut editor, |v| v.review.borrow().contains("Checked"))
             }
-            "When I add an import and an unused file writer" => {
+            "When I add an import and an unused file writer"
+            | "And I add an import and an unused file writer" => {
                 editor.view.set_source(&format!(
                     "(import \"std/test\" expect)\n(def unused () () Unit {})\n(print \"safe\")",
                     draft("unused")
@@ -246,17 +257,57 @@ fn scenario(name: &str, steps: &[&str]) {
                         && r.contains("(def inc")
                 })
             }
-            "When I switch through every notation" => {
-                for mode in [
-                    "dom", "blocks", "ellipsis", "indent", "math", "category", "hands",
-                ] {
+            "When I switch Definitions to Blocks" | "And I switch Definitions to Blocks" => {
+                editor.dispatch("blocks").unwrap();
+                assert_eq!(*editor.view.notation.borrow(), "blocks");
+            }
+            "And Definitions still shows Blocks" => {
+                assert_eq!(*editor.view.notation.borrow(), "blocks");
+            }
+            "And I send the retired view commands" => {
+                for mode in ["dom", "hands", "ellipsis"] {
                     editor.dispatch(mode).unwrap();
-                    wait_for(&mut editor, |v| {
-                        v.review.borrow().to_ascii_lowercase().starts_with(mode)
-                    });
+                    assert_eq!(*editor.view.notation.borrow(), "blocks");
+                    assert_eq!(editor.view.source(), original);
                 }
             }
-            "Then my staged draft remains intact" => assert_eq!(editor.view.source(), staged),
+            "And I replace the greeting literal" => {
+                // Simulate the widget's byte-range replacement in the document buffer.
+                let literal = "\"greeting\"";
+                let offset = editor.view.source().find(literal).unwrap();
+                let mut draft = editor.view.draft.borrow_mut();
+                draft.replace_range(offset..offset + literal.len(), "\"雪 (new)\"");
+                drop(draft);
+                editor.dispatch("changed").unwrap();
+            }
+            "Then the new greeting appears in the transcript before saving" => {
+                wait_for(&mut editor, |v| v.output.borrow().contains("雪 (new)"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            }
+            "When I save from Blocks" => editor.dispatch("save").unwrap(),
+            "Then only the greeting literal has changed on disk" => {
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    original.replace("greeting", "雪 (new)")
+                );
+            }
+            "When I select a form in the staged draft" => {
+                let form = "(add x (splice () U32 (lift U32 1)))";
+                let offset = staged.find(form).unwrap();
+                editor.view.select(offset, offset + form.len());
+            }
+            "Then each notation in Definitions keeps the selected form and the staged inspector" => {
+                let selection = editor.view.selection.get();
+                let inspector = editor.view.review.borrow().clone();
+                for mode in ["blocks", "indent", "math", "category", "source"] {
+                    editor.dispatch(mode).unwrap();
+                    assert_eq!(*editor.view.notation.borrow(), mode);
+                    assert_eq!(*editor.view.review.borrow(), inspector);
+                    assert_eq!(editor.view.selection.get(), selection);
+                    assert_eq!(editor.view.source(), staged);
+                }
+            }
+            "And my staged draft remains intact" => assert_eq!(editor.view.source(), staged),
             "When I request modules for a local import" => {
                 editor.view.set_source("(import \"private.risp\" secret)");
                 editor.dispatch("changed").unwrap();

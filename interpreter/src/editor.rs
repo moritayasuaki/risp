@@ -7,6 +7,8 @@ mod document;
 #[cfg(risp_desktop)]
 mod session;
 #[cfg(risp_desktop)]
+mod structure;
+#[cfg(risp_desktop)]
 mod widgets;
 
 pub(super) fn launch(file: Option<&str>) -> Result<u8, Box<dyn std::error::Error>> {

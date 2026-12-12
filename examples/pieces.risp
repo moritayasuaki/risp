@@ -1,0 +1,5 @@
+(def twice () ((x U32)) U32
+  (add x x))
+
+(def main () () Unit
+  (print (format-u32 (twice (add 20 1)))))

@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn ed_confirm_access() -> c_int;
     fn ed_set_mode(mode: c_int);
     fn ed_set_review_mode(mode: *const c_char);
+    fn ed_set_notation(mode: *const c_char);
     fn ed_cursor() -> c_int;
     fn ed_select(start: c_int, end: c_int);
     fn ed_set_review(text: *const c_char);
@@ -73,13 +74,11 @@ impl Widgets {
             16 => Some("definition"),
             17 => Some("explain"),
             18 => Some("back"),
-            19 => Some("dom"),
+            19 => Some("source"),
             20 => Some("blocks"),
-            21 => Some("ellipsis"),
-            22 => Some("indent"),
-            23 => Some("math"),
-            24 => Some("category"),
-            25 => Some("hands"),
+            21 => Some("indent"),
+            22 => Some("math"),
+            23 => Some("category"),
             _ => None,
         }
     }
@@ -91,6 +90,9 @@ impl Widgets {
     }
     pub fn set_review_mode(&self, mode: &str) {
         label(ed_set_review_mode, mode);
+    }
+    pub fn set_notation(&self, mode: &str) {
+        label(ed_set_notation, mode);
     }
     pub fn cursor(&self) -> usize {
         unsafe { ed_cursor().max(0) as usize }

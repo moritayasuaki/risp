@@ -24,29 +24,23 @@ impl Write for Page<'_> {
 
 #[derive(Clone, Copy)]
 enum View {
-    Dom,
     Blocks,
-    Ellipsis,
     Indent,
     Math,
     Category,
-    Hands,
 }
 
-/// The caret is a UTF-8 byte offset in the editable source, not in this report.
+/// The editor owns folding and selection. Text reports cover the whole draft.
 pub fn render(
     source: &str,
     mode: &str,
-    cursor: usize,
+    _cursor: usize,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (view, title) = match mode {
-        "dom" => (View::Dom, "DOM · document tree"),
         "blocks" => (View::Blocks, "Blocks · nested forms"),
-        "ellipsis" => (View::Ellipsis, "Ellipsis · follow the caret"),
         "indent" => (View::Indent, "Indent · ▾ opens a list"),
         "math" => (View::Math, "Math · formulas"),
         "category" => (View::Category, "Category · composition and products"),
-        "hands" => (View::Hands, "Hands · expression cards"),
         _ => return Err("Unknown expression view".into()),
     };
     if source.len() > 1024 * 1024 {
@@ -71,7 +65,7 @@ pub fn render(
     };
     if forms.is_empty() {
         page.text.push_str("No forms in this draft.\n");
-    } else if page.render(&forms, view, cursor).is_err() {
+    } else if page.render(&forms, view).is_err() {
         page.text
             .push_str("\n… View truncated. Try a smaller module.\n");
     }
@@ -79,28 +73,14 @@ pub fn render(
 }
 
 impl Page<'_> {
-    fn render(&mut self, forms: &[Tree], view: View, cursor: usize) -> fmt::Result {
-        if matches!(view, View::Hands) {
-            return self.hands(forms);
-        }
-        // In whitespace focus the next form, or the final form at EOF.
-        let focus = forms
-            .partition_point(|t| t.end <= cursor)
-            .min(forms.len() - 1);
-        for (n, form) in forms.iter().enumerate() {
+    fn render(&mut self, forms: &[Tree], view: View) -> fmt::Result {
+        for form in forms {
             match view {
-                View::Dom => self.dom(form, "", n + 1 == forms.len())?,
                 View::Blocks | View::Indent => self.block(form, 0, matches!(view, View::Blocks))?,
-                View::Ellipsis => {
-                    self.write_str(if n == focus { "▸ " } else { "  " })?;
-                    self.fold(form, cursor, n == focus)?;
-                    self.write_char('\n')?;
-                }
                 View::Math | View::Category => {
                     self.expression(form, matches!(view, View::Category))?;
                     self.write_str("\n\n")?;
                 }
-                View::Hands => unreachable!(),
             }
         }
         Ok(())
@@ -108,30 +88,6 @@ impl Page<'_> {
 
     fn leaf(&mut self, t: &Tree) -> fmt::Result {
         self.write_str(&self.source[t.start..t.end])
-    }
-
-    fn dom(&mut self, node: &Tree, prefix: &str, last: bool) -> fmt::Result {
-        self.write_str(prefix)?;
-        self.write_str(if last { "└─ " } else { "├─ " })?;
-        match &node.node {
-            Node::List(items) => {
-                writeln!(self, "list · {}", items.len())?;
-                let branch = format!("{prefix}{}", if last { "   " } else { "│  " });
-                for (i, child) in items.iter().enumerate() {
-                    self.dom(child, &branch, i + 1 == items.len())?;
-                }
-                Ok(())
-            }
-            Node::Atom(_) | Node::String(_) => {
-                self.write_str(if matches!(node.node, Node::String(_)) {
-                    "string  "
-                } else {
-                    "atom  "
-                })?;
-                self.leaf(node)?;
-                self.write_char('\n')
-            }
-        }
     }
 
     fn block(&mut self, node: &Tree, depth: usize, framed: bool) -> fmt::Result {
@@ -161,75 +117,6 @@ impl Page<'_> {
                 self.write_char('\n')
             }
         }
-    }
-
-    // Keep the enclosing forms open and summarize siblings. Retain the name
-    // of a closed definition so the outline remains navigable by eye.
-    fn fold(&mut self, node: &Tree, cursor: usize, open: bool) -> fmt::Result {
-        let Node::List(items) = &node.node else {
-            return self.leaf(node);
-        };
-        self.write_char('(')?;
-        if !open && items.len() > 1 {
-            if let Ok((head, args)) = node.form() {
-                write!(self, "{head} ")?;
-                if matches!(head, "def" | "view" | "let" | "let-mut" | "import")
-                    && args.len() > 1
-                    && !matches!(args[0].node, Node::List(_))
-                {
-                    self.leaf(&args[0])?;
-                    self.write_char(' ')?;
-                }
-            }
-            self.write_char('…')?;
-        } else {
-            for (i, child) in items.iter().enumerate() {
-                if i != 0 {
-                    self.write_char(' ')?;
-                }
-                self.fold(child, cursor, child.start <= cursor && cursor < child.end)?;
-            }
-        }
-        self.write_char(')')
-    }
-
-    // Each application is one hand. A club card names a nested hand by
-    // number, allocated in breadth-first order. Nothing is played or run.
-    fn hands(&mut self, forms: &[Tree]) -> fmt::Result {
-        self.write_str("♠ head   ♦ atom   ♥ text   ♣ hand\n\n")?;
-        let mut queue: Vec<_> = forms.iter().collect();
-        let mut i = 0;
-        while let Some(&node) = queue.get(i) {
-            i += 1;
-            write!(self, "#{i} ")?;
-            let items = match &node.node {
-                Node::List(xs) => xs.as_slice(),
-                _ => std::slice::from_ref(node),
-            };
-            if items.is_empty() {
-                self.write_str("  [empty]")?;
-            }
-            for (index, item) in items.iter().enumerate() {
-                self.write_str(" [")?;
-                match &item.node {
-                    Node::List(_) => {
-                        queue.push(item);
-                        write!(self, "♣ #{}", queue.len())?;
-                    }
-                    Node::Atom(a) if index == 0 && matches!(node.node, Node::List(_)) => {
-                        write!(self, "♠ {a}")?
-                    }
-                    Node::Atom(a) => write!(self, "♦ {a}")?,
-                    Node::String(_) => {
-                        self.write_str("♥ ")?;
-                        self.leaf(item)?;
-                    }
-                }
-                self.write_char(']')?;
-            }
-            self.write_char('\n')?;
-        }
-        Ok(())
     }
 
     fn separated(&mut self, items: &[Tree], separator: &str, diagram: bool) -> fmt::Result {

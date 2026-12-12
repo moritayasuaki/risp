@@ -4,7 +4,7 @@
 
 Open a Terminal and run `risp edit`, or open an existing file with `risp edit examples/hello-world.risp`. The executable includes the Risp editor program. Risp evaluates its actions and performs document I/O. The native host supplies the widgets, file dialogs, atomic save, and pipes to a separate Risp session. [Editor program](../interpreter/editor/editor.risp) · [Risp tests](../interpreter/editor/tests/controller.risp)
 
-To try the desktop version on a Mac with Rust, Cargo, a C++17 compiler and Homebrew, run these commands in Terminal. If you already have the checkout, start in its root and use the last command. Install FLTK first if it is missing.
+On a Mac, install Rust with Cargo, the Xcode Command Line Tools (Clang with C++17 and Objective-C++ support) and Homebrew. Run these commands in Terminal. If you already have the checkout, start in its root and use the last command. Install FLTK first if it is missing.
 
 ```sh
 brew install fltk
@@ -15,7 +15,14 @@ cargo run --locked --offline -p risp-interpreter --features desktop-editor -- ed
 
 For a double-clickable macOS build, run `cargo tasks editor-app` and open `target/risp.app`. This builds a local development bundle. It leaves any installed CLI and file associations alone. Rebuild the bundle and reopen it after editing its source.
 
-On Linux, install the FLTK 1.4+ development libraries, including `fltk-config`, and run the same Cargo command from the checkout. To install or update the `risp` command on your path, run `cargo install --locked --offline --path interpreter --features desktop-editor --force` in the repository root.
+On Linux, install the FLTK 1.4+ development libraries, including `fltk-config`, and run the same Cargo command from the checkout.
+
+To install or update the `risp` command with desktop support on either platform, run these commands in the repository root. The first replaces the copy in Cargo's install directory. Make sure that directory (usually `~/.cargo/bin`) is on your path.
+
+```sh
+cargo install --locked --offline --path interpreter --features desktop-editor --force
+risp edit examples/pieces.risp
+```
 
 ### Review and run a draft
 
@@ -23,7 +30,7 @@ On Linux, install the FLTK 1.4+ development libraries, including `fltk-config`, 
 2. Type `(hello)` in the input at the bottom and press Return to call the same function. Try `:effects (hello)` to see `(print)`. Shift+Return inserts a new line.
 3. Change the greeting in **Definitions** and press ⌘R on Mac or Ctrl+R on Linux. Run starts a fresh session from the current text, including unsaved edits. Use **Save** to keep your changes in a UTF-8 file.
 
-The inspector uses a private snapshot of **Definitions**. Editing cancels the current inspection and clears its result immediately. The selected view refreshes after a 250 ms pause. Use × to hide the pane and stop automatic checks for this document. **Check** or **View** brings it back. Changing the draft leaves the transcript, input and running session intact. Interactions uses the snapshot from the last Run.
+The inspector uses a private snapshot of **Definitions**. Editing cancels the current inspection and clears its result immediately. The selected report refreshes after a 250 ms pause. Use × to hide the pane and stop automatic checks for this document. **Check** or **View → Effects and imports** brings it back. Changing the draft leaves the transcript, input and running session intact. Interactions uses the snapshot from the last Run.
 
 **Whole program** combines possible host operations across the linked definitions, including unused helpers, embedded modules, returned callbacks and top-level expressions. A callback parameter can introduce additional effects. Each function's own row shows these as variables such as `(row 0)`. **Top-level only** lists requests from evaluating the written expressions and bindings. A file containing only definitions can have an empty top-level row even when its `main` writes files. Checking prepares generators and replays embedded LF declarations but never invokes the top-level expressions. A failed check suppresses the summary.
 
@@ -47,21 +54,69 @@ When a program calls `(read-line)`, type the input text in the same box and pres
 
 To explore the editor itself, open `risp edit interpreter/editor/editor.risp` from the checkout and click **Run**. Enter `(editor-action "run" #f #t #t)` in Interactions to see the three requests issued by Run during an active session: stop the old session, clear the transcript, and start a new one. Enter `:effects (editor-read "lesson.risp")` to inspect the file-read effect. After editing the controller, use `risp test interpreter/editor/tests` to check your changes. Rebuild the executable to use them in the installed editor.
 
+### Edit expressions in Definitions
+
+Use the buttons above the code or the **View** menu to change how you edit **Definitions**. In a narrow pane the buttons become a dropdown. All notations share one source buffer and undo history. Switching notation leaves the inspector and live session alone.
+
+In **Source**, double-click either parenthesis of `(print "Hello, world!")` in the starter program to select the call. **Parent** (Option+↑ on Mac, Alt+↑ on Linux) grows the selection to the surrounding definition. Parentheses inside strings and comments stay part of their text.
+
+#### Fold and reopen expressions
+
+Click ▾ to fold a nonempty list through its matching parenthesis. Click ▸ to reopen it. Folds follow you across views. Try folding the `print` call in the starter program, then folding and reopening the entire `hello` definition. The inner `(print …)` stays folded.
+
+- In **Source**, the arrow appears beside the line number when the first item after indentation is a nonempty list. Wrapped lines get no extra arrows. You can also click the colored summary itself to reopen it. For a list in the middle of a line, double-click either parenthesis and choose **Fold**.
+- In **Blocks**, **Indent**, **Math** and **Diagram**, click the triangle on the piece itself, or select the piece and press Space. Clicking the label selects it.
+- In any view, use **Edit → Fold or unfold form** (⌘⇧. on Mac, Ctrl+Shift+. on Linux) to toggle the selected list or the list enclosing the cursor.
+
+In **Source**, you can type around a summary. The editor blocks text changes that cross a summary until you open it. Copying a selection that includes a summary copies the underlying code. Folds and marks belong to the open document. They never change what you save, check or run.
+
+#### Keep important expressions visible
+
+- **★ Mark** (⌘⇧M on Mac, Ctrl+Shift+M on Linux) highlights a token or expression in amber. A folded summary stays highlighted if it contains a mark. Use the same command to remove a mark or **Edit → Clear marks** to remove them all.
+- **Focus** (⌘⇧F on Mac, Ctrl+Shift+F on Linux) keeps the selection and marked pieces in view, along with their enclosing forms and function signatures. It folds unrelated branches. **Exit focus** restores manual folds.
+- **Show all** (⌘⇧U on Mac, Ctrl+Shift+U on Linux) leaves focus and opens every fold, keeping your marks.
+
+#### Edit visually
+
+| Notation | How to read it |
+| --- | --- |
+| **Blocks** | Each list encloses its pieces. The dark tile is the leading name. Select the surrounding frame to work with the whole list. |
+| **Indent** | Follow nesting by indentation and disclosure triangles. `∅` marks an empty list. |
+| **Math** | Read common operators in infix form. Select the `+` in `(x + 1)` and press Enter to edit the original `add` in `(add x 1)`. |
+| **Diagram** | Follow arrows from arguments into a call. The diagram and formulas show syntax. They do not certify mathematical identities or evaluation order. |
+
+In any visual notation, try these gestures.
+
+| To | Action |
+| --- | --- |
+| Select a piece | Click it. Use ↑ for the parent, ↓ to expand a list or select its first child, and ← and → for siblings. Tab and Shift+Tab step through visible pieces in source order. When there is room, click a name in the path above the code to select an enclosing expression. |
+| Edit a piece | Double-click it or press Enter. A string starts with just the text inside the quotes selected. Use Shift+Enter for a newline, Enter to apply or Esc to cancel. |
+| Hide or reveal a list | Click its triangle or select it and press Space. |
+| Insert a form | **+ Add** or Shift+Enter appends to a list or inserts after an atom. **+ New form** adds a top-level expression. Type the new piece in risp syntax. |
+| Move a form | Use Option+← or Option+→ on Mac (Alt+← or Alt+→ on Linux) to reorder siblings. Drag to an edge of another piece to insert before or after it. Drop on the inside of a list frame to append. Follow the highlighted edge or outline. A form cannot move into itself. |
+| Duplicate or remove a form | Select it and use ⌘D on Mac or Ctrl+Shift+D on Linux to duplicate, or Delete to remove it. **Edit → Undo** also works after switching notation. |
+
+For example, choose **Blocks**, select the frame around the final `(hello)` and duplicate it. **Run** now prints two greetings. Switch to **Source** and undo to return to one call.
+
+The editor reads the draft locally to find each piece's UTF-8 byte range. It can display code with type errors. Use **Check** after a move to catch a missing argument or a name that is now out of scope.
+
+If the fold arrows disappear, check for an unfinished expression in **Source**. Folding and visual editing need a complete parse. The editor keeps your text in **Source** if parsing fails or the draft exceeds 1 MiB, 10,000 nodes including comments, or 96 nested lists. After fixing the draft, choose a notation again.
+
+#### Try the same edit in three views
+
+Open [pieces.risp](../examples/pieces.risp) with `risp edit examples/pieces.risp`. In **Blocks**, find `20` inside the call to `twice`. Select it and switch to **Math**. The same number is selected in `20 + 1`. Press Enter, replace it with `30` and press Enter again. In **Diagram**, follow the two inputs into `add`, then follow the result into `twice`. Press **Run** to load the definitions and type `(main)` in **Interactions**. It prints `62`. Undo the edit in **Definitions**, run again and enter `(main)` to get `42`.
+
 ### Inspect source and navigate
 
-Use **View** or the dropdown at the top of the inspector. Edit the original S-expressions in **Definitions**. Each projection is read-only and leaves spelling, comments, selection and undo history in the source intact.
+Choose a report from **View** or the dropdown at the top of the inspector. These reports stay alongside your chosen notation in **Definitions**.
 
 | View | What to look for |
 | --- | --- |
 | Effects and imports | Whole-program and immediate rows, public signatures, callback rows and expression line numbers |
 | Dependencies | Declared imports, selected names and aliases. Embedded modules are followed transitively. Local and package imports are marked blocked and never opened. A parseable draft retains this list even when type checking fails. |
 | Staged code | Open [generated-inc.risp](../examples/generated-inc.risp). Follow `inc` to the generated template and its lifted constant, then compare with the residual definitions. Each stage shows its actual reachable code packages. |
-| DOM tree and Blocks | Inspect atoms, strings and list boundaries as a labelled tree or nested outlines. |
-| Ellipsis and Indentation | Move the caret to expand its path through the draft, or read the whole hierarchy with ▾ and indentation in place of list parentheses. |
-| Math and Category diagram | Read signatures and common operations as Unicode formulas, or trace applications as arrows and products. These are syntax views. They make no claim of mathematical equivalence. |
-| Card hands | Read each list as a numbered hand. ♠ marks the head, ♦ an atom, ♥ a string and ♣ a link to another hand. |
 
-Use **Navigate → Go to definition** (F12) on `hello` in the starter call. **Explain symbol** (Shift+F1) shows the signature or a built-in explanation such as where `print` sends text. **Back** (⌘[ or Ctrl+[) returns to the previous location and view. Navigation understands lexical scope in the current draft. An explicit import leads to its local import declaration. For embedded standard modules, the inspector also shows the exported definition, including behind an alias. An import of all exports selects the embedded module path. Editing clears the location history so that old offsets cannot point into new text.
+Use **Navigate → Go to definition** (F12) on `hello` in the starter call. **Explain symbol** (Shift+F1) shows the signature or a built-in explanation such as where `print` sends text. **Back** (⌘[ or Ctrl+[) restores the previous location and inspector report while keeping the current notation. Navigation understands lexical scope in the current draft. An explicit import leads to its local import declaration. For embedded standard modules, the inspector also shows the exported definition, including behind an alias. An import of all exports selects the embedded module path. Editing clears the location history so that old offsets cannot point into new text.
 
 ### Restricted workers
 
@@ -72,7 +127,7 @@ Ordinary Run, Check and each inspection use fresh worker processes. Run shares i
 | macOS | A deny-by-default Seatbelt profile, a 5-second [CPU limit](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setrlimit.2.html) and a 256 MiB cap on live Rust allocations. A watchdog also checks the process's physical footprint every 10 ms. Native allocations can briefly exceed the budget between samples. |
 | 64-bit x86 or Arm Linux | Requires [close_range](https://man7.org/linux/man-pages/man2/close_range.2.html), no-new-privileges and [seccomp filters](https://docs.kernel.org/userspace-api/seccomp_filter.html). The filter allows standard-stream I/O in the correct direction and selected runtime calls. [Process limits](https://man7.org/linux/man-pages/man2/getrlimit.2.html) set a 256 MiB address-space ceiling and a CPU signal at 5 seconds with a hard stop at 6 seconds. |
 
-If setup fails, including inside an incompatible outer sandbox, the worker stops before processing the draft. It never retries with Full Access. A limit stops that worker and reports the reason. Start another Run for a fresh budget. Syntax projections accept up to 1 MiB of source. The inspector and transcript each keep at most 256 KiB of text. These limits concern editor workers. The native UI, file picker, document saves and any explicitly approved Full Access session are outside the worker sandbox.
+If setup fails, including inside an incompatible outer sandbox, the worker stops before processing the draft. It never retries with Full Access. A limit stops that worker and reports the reason. Start another Run for a fresh budget. The inspector and transcript each keep at most 256 KiB of text. The worker sandbox excludes the native UI (including structural editing, file dialogs and saves) and any explicitly approved Full Access session.
 
 ### Check the Restricted Run proofs
 
@@ -96,7 +151,11 @@ Scenario: Decline a request for full access
 2. Run `cargo tasks check-editor`. Verify the scenario fails for the intended reason. The runner uses the actual risp controller, document operations and child processes with simulated widget events and dialog responses.
 3. For action ordering, add a [Given/When/Then test in risp](../interpreter/editor/tests/behavior.risp) and change the [controller](../interpreter/editor/editor.risp). Use `target/debug/risp test interpreter/editor/tests` for quick feedback. Native tests exercise [save conflicts](../interpreter/tests/editor_document.rs), [review diagnostics](../interpreter/tests/editor_review.rs), [access restrictions](../interpreter/tests/editor_repl.rs) and [session cleanup](../interpreter/tests/editor_session.rs).
 4. Run [macOS](../interpreter/tests/editor_isolation.rs) and [Linux](../interpreter/tests/editor_linux.rs) isolation scenarios on their respective hosts. These probe OS operations directly, including file access, socket creation and process launch. Both Linux filters also have host-independent instruction tests. The workspace scenarios exercise CPU and memory exhaustion from risp followed by a successful new Run.
-5. Run `cargo tasks check-editor` again and refactor while it stays green. Finish with `cargo tasks check-dev`. For widget changes, open the desktop build and try the same workflow with mouse and keyboard. The headless tests do not exercise the toolkit's rendering.
+5. Run `cargo tasks check-editor` again and refactor while it stays green. Finish with `cargo tasks check-dev`. The headless tests cover [source ranges](../interpreter/tests/editor_structure.rs) and, with desktop support, [layout and hit testing](../interpreter/tests/editor_layout.rs), [editing around folds](../interpreter/tests/editor_projection.rs) and [moves and duplication](../interpreter/tests/editor_structural_edits.rs).
+
+With FLTK installed, the [fold arrow test](../interpreter/tests/support/editor_arrows.cpp) draws the editor offscreen and sends clicks through the native widgets in all five notations. It checks nested folds, reopening a summary, line movement and unchanged source bytes. It needs desktop font and display services and skips the widget clicks on Linux without a display. To run just this test, use `cargo test --offline -p risp-interpreter --features desktop-editor --test editor_layout fold_arrows`.
+
+Also check the operating system's event delivery in the running editor. Open [pieces.risp](../examples/pieces.risp), fold line 2, fold line 1 and reopen line 1. The `(add …)` summary should remain on line 2. Fold line 1 again and click the arrow beside line 4 in its new position. You should see `(def twice …)` and `(def main …)`. Switch to **Blocks**, reopen one definition and return to **Source**. The other definition should still be folded.
 
 ## Try code in the REPL
 
