@@ -1,0 +1,3 @@
+[alias]
+# A checkout needs only Cargo and Rust to get its first task runner.
+tasks = "run --quiet --locked --offline --target-dir target -p risp-interpreter -- tasks"

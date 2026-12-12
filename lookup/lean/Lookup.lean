@@ -3,7 +3,7 @@ import Std
 /-!
 Lookup on well-formed tables. A row contains a symbol spelling and a 32-bit
 word. The linked catalog and app definitions below are regenerated from the
-checked Risp trees by tools/check_lean_source.py.
+checked Risp trees by tools/verify/models/translate.risp.
 -/
 
 namespace Risp.TypedLookup

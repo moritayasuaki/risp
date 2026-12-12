@@ -150,6 +150,7 @@ impl Domain<'_> {
             ("pair" | "cons" | "add" | "symbol-equal", [_, _])
             | ("is-zero" | "bool->datum" | "u32->datum" | "symbol->datum", [_])
             | ("if", [_, _, _])
+            | ("resume", [_, _])
             | ("invoke", [_, ..]) => args.iter().try_for_each(|a| self.expr(a, e)),
             ("begin", [ss @ .., v]) => {
                 let mut e = e.clone();
@@ -159,7 +160,7 @@ impl Domain<'_> {
                 self.expr(v, &e)
             }
             ("fn-val", [n, ts @ ..]) => self.callee(n, ts),
-            ("lambda", [ps, r, b]) => {
+            ("lambda" | "cont", [ps, r, b]) => {
                 let ps = params(ps, &[], false)?;
                 ty(r, &[])?;
                 let mut locals = e.clone();

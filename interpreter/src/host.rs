@@ -223,6 +223,7 @@ pub fn encode_type(t: &Type) -> String {
         Type::List(t) => format!("(List {})", encode_type(t)),
         Type::Map(t) => format!("(Map {})", encode_type(t)),
         Type::Pair(a, b) => format!("(Pair {} {})", encode_type(a), encode_type(b)),
+        Type::Cont(a, r) => format!("(Cont {} {})", encode_type(a), encode_type(r)),
         Type::Fn(params, r) => format!(
             "(Fn ({}) {})",
             params.iter().map(encode_type).collect::<Vec<_>>().join(" "),

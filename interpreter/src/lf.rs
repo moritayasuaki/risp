@@ -3,6 +3,7 @@
 //! or signature have already been checked and normalized.
 mod file_contract;
 mod resolve;
+mod write_contract;
 use risp_kernel::{
     identifier, Error, Expr, ExprNode, Kind, Mode, Node, Ready, Result, Tree, Type, Value,
 };
@@ -44,6 +45,9 @@ const BUILTIN_FAMILIES: &[&str] = &[
     "WritesText",
     "WriterFactory",
     "LogsThenWritesCaptured",
+    "WriteTarget",
+    "WriteExpr",
+    "WritesFile",
 ];
 
 fn error(kind: Kind, tree: &Tree, message: &str) -> Error {
@@ -64,7 +68,9 @@ fn binder_name(tree: &Tree) -> Result<&str> {
     match n {
         "lf" | "family" | "rule" | "theorem" | "type" | "Pi" | "lam" | "app" | "the" | "core"
         | "by-run" | "by-affine" | "file-writer" | "by-write-file" | "writer-factory"
-        | "by-writer-factory" => Err(error(Kind::FrontError, tree, "reserved LF binder name")),
+        | "by-writer-factory" | "write-target" | "by-write" => {
+            Err(error(Kind::FrontError, tree, "reserved LF binder name"))
+        }
         _ if BUILTIN_FAMILIES.contains(&n) => {
             Err(error(Kind::FrontError, tree, "reserved LF binder name"))
         }
@@ -117,10 +123,21 @@ impl<'a> Proof<'a> {
                 Rc::new(Form::Pi(word, universe.clone())),
             )),
         ));
+        let write_expr = family("WriteExpr", vec![]);
+        let writes_file = Rc::new(Form::Pi(
+            family("WriteTarget", vec![]),
+            Rc::new(Form::Pi(
+                write_expr.clone(),
+                Rc::new(Form::Pi(write_expr, universe.clone())),
+            )),
+        ));
         Self {
             ready,
             public,
             kinds: HashMap::from([
+                ("WriteTarget".into(), universe.clone()),
+                ("WriteExpr".into(), universe.clone()),
+                ("WritesFile".into(), writes_file),
                 ("FileWriter".into(), universe.clone()),
                 (
                     "WritesText".into(),
@@ -309,6 +326,12 @@ impl<'a> Proof<'a> {
         let (value, actual) = self.infer(t, ctx, d + 1)?;
         if !self.equal(&actual, expected, d + 1)? {
             if let Form::Family(head, indices) = &*actual {
+                if head == "WritesFile"
+                    && matches!(&**expected, Form::Family(name, _) if name == "WritesFile")
+                {
+                    return Err(error(Kind::StaticError, t,
+                        "LF type mismatch: the proved writer, destination or contents differ from the contract"));
+                }
                 if let ("WordAffine", [f, a, b]) = (head.as_str(), indices.as_slice()) {
                     if let (Form::Core(f), Form::Word(a), Form::Word(b)) = (&**f, &**a, &**b) {
                         return Err(error(
@@ -435,6 +458,27 @@ impl<'a> Proof<'a> {
                 op @ ("file-writer" | "by-write-file" | "writer-factory" | "by-writer-factory"),
                 [f],
             ) => self.file_contract(op, f, t),
+            (op @ ("write-target" | "by-write"), [f]) => self.indexed_write(op, f, t, d),
+            ("arg", [index]) => {
+                let n = self.term(index, ctx, &family("Word", vec![]), d + 1)?;
+                Ok((write_contract::arg(n), family("WriteExpr", vec![])))
+            }
+            ("str", [literal]) => {
+                let Node::String(s) = &literal.node else {
+                    return Err(error(
+                        Kind::FrontError,
+                        literal,
+                        "str expects a string literal",
+                    ));
+                };
+                Ok((write_contract::literal(s), family("WriteExpr", vec![])))
+            }
+            ("cat", [left, right]) => {
+                let ty = family("WriteExpr", vec![]);
+                let left = self.term(left, ctx, &ty, d + 1)?;
+                let right = self.term(right, ctx, &ty, d + 1)?;
+                Ok((write_contract::cat(left, right), ty))
+            }
             ("by-affine", [fun]) => {
                 let f = self.function(fun)?;
                 let decl = &self.ready.functions()[&f];

@@ -13,21 +13,90 @@ cd risp
 cargo run --locked --offline -p risp-interpreter --features desktop-editor -- edit
 ```
 
+For a double-clickable macOS build, run `cargo tasks editor-app` and open `target/risp.app`. This builds a local development bundle. It leaves any installed CLI and file associations alone. Rebuild the bundle and reopen it after editing its source.
+
 On Linux, install the FLTK 1.4+ development libraries, including `fltk-config`, and run the same Cargo command from the checkout. To install or update the `risp` command on your path, run `cargo install --locked --offline --path interpreter --features desktop-editor --force` in the repository root.
 
-1. Start with `risp edit`. The **Definitions** pane contains a function named `hello` and a call to it. Click **Run** to see `Hello, world!` in **Interactions**.
+### Review and run a draft
+
+1. Start with `risp edit`. The **Definitions** pane contains a function named `hello` and a call to it. The **Effects and imports** inspector shows the result type `Unit` and effect row `(print)` automatically. Press **Check** (⌘⇧K on macOS, Ctrl+Shift+K on Linux) to return to that view at any time. Click **Run** to see `Hello, world!` in **Interactions**.
 2. Type `(hello)` in the input at the bottom and press Return to call the same function. Try `:effects (hello)` to see `(print)`. Shift+Return inserts a new line.
 3. Change the greeting in **Definitions** and press ⌘R on Mac or Ctrl+R on Linux. Run starts a fresh session from the current text, including unsaved edits. Use **Save** to keep your changes in a UTF-8 file.
 
-To try the writer example, use **Open** to select `examples/factory-io.risp`, then click **Run**. Enter `:type (writer "notes.txt")` to see `(Fn (String) Unit)` and `:effects (writer "notes.txt")` to see `(eprint)`. Both inspections leave the file untouched. To check what the returned callback writes, run `./target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf` in Terminal from the checkout. It prints `Proved (writer-logs-then-writes)`. [Writer source](../examples/factory-io.risp) · [LF contract](../lf/writer-factory.lf)
+The inspector uses a private snapshot of **Definitions**. Editing cancels the current inspection and clears its result immediately. The selected view refreshes after a 250 ms pause. Use × to hide the pane and stop automatic checks for this document. **Check** or **View** brings it back. Changing the draft leaves the transcript, input and running session intact. Interactions uses the snapshot from the last Run.
 
-Run checks the module declarations together, then evaluates top-level expressions in order. When you open a script that only defines functions, invoke the one you want in Interactions, such as `(hello)` or `(main)`. Relative imports and file operations use the document’s directory. An untitled document uses the directory where you launched the editor.
+**Whole program** combines possible host operations across the linked definitions, including unused helpers, embedded modules, returned callbacks and top-level expressions. A callback parameter can introduce additional effects. Each function's own row shows these as variables such as `(row 0)`. **Top-level only** lists requests from evaluating the written expressions and bindings. A file containing only definitions can have an empty top-level row even when its `main` writes files. Checking prepares generators and replays embedded LF declarations but never invokes the top-level expressions. A failed check suppresses the summary.
+
+To try the writer example, use **Open** to select `examples/factory-io.risp`, then click **Check**. Under `writer`, `Effects (eprint)` applies to creating the closure. `Stage 1 (write-file)` applies to invoking it. Effect rows describe potential requests, including requests the host would deny. Click **Run**. Enter `:type (writer "notes.txt")` to see `(Fn (String) Unit)` and `:effects (writer "notes.txt")` to see `(eprint)`. Both inspections leave the file untouched. To check what the returned callback writes, run `./target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf` in Terminal from the checkout. It prints `Proved (writer-logs-then-writes)`. [Writer source](../examples/factory-io.risp) · [LF contract](../lf/writer-factory.lf)
+
+Run checks the module declarations together, then evaluates top-level expressions in order. When you open a script that only defines functions, invoke the one you want in Interactions, such as `(hello)` or `(main)`. The badge next to Interactions shows the current access level.
+
+| Action | What is allowed |
+| --- | --- |
+| **Check** and background inspection | Embedded `std/` imports. A local or package import produces a diagnostic. No interactive input, program file writes or top-level calls. |
+| **Run**, ⌘R, Ctrl+R or F5 | A fresh **Restricted** session with console input and output, including byte streams, and embedded `std/` imports. Host calls to files, the environment, processes, HTTP and SQLite are blocked. |
+| **Run → Run with Full Access…** | After confirmation, the program, its imports and all Interactions for this session have the ordinary CLI host's access. Relative file operations use the document's directory. An untitled document uses the launch directory. |
+
+The full-access dialog defaults to Cancel, which keeps the current session. Approval lasts through `:reset` in that session. Stop, a successful Open, New or a fresh Run ends the previous session. Each full-access launch requires its own confirmation. Full Access and the standalone `risp repl` and script commands retain their ordinary host access without the editor's worker limits. Background inspection stays restricted even during Full Access.
+
+**Save** compares the opened file and its original contents again before replacing it. If the file has changed, disappeared or been replaced, the draft stays open. Use **Save As** with a different name to retain both versions. The editor stages writes in the destination directory and preserves ordinary Unix permission bits. Existing symbolic links are resolved on open. A concurrent modification in the narrow interval between the final check and rename can still race the save.
 
 To use the greeting as a command-line script, replace the final top-level `(hello)` with `(def main () () Unit (hello))`, save it as `greeting.risp`, and run `risp greeting.risp` in Terminal. You can also call `(main)` in Interactions after clicking **Run**.
 
 When a program calls `(read-line)`, type the input text in the same box and press Return. **Run → Send End of Input** closes the input stream. **Stop** ends the running session, including a program waiting for input. Press **Run** to start again.
 
 To explore the editor itself, open `risp edit interpreter/editor/editor.risp` from the checkout and click **Run**. Enter `(editor-action "run" #f #t #t)` in Interactions to see the three requests issued by Run during an active session: stop the old session, clear the transcript, and start a new one. Enter `:effects (editor-read "lesson.risp")` to inspect the file-read effect. After editing the controller, use `risp test interpreter/editor/tests` to check your changes. Rebuild the executable to use them in the installed editor.
+
+### Inspect source and navigate
+
+Use **View** or the dropdown at the top of the inspector. Edit the original S-expressions in **Definitions**. Each projection is read-only and leaves spelling, comments, selection and undo history in the source intact.
+
+| View | What to look for |
+| --- | --- |
+| Effects and imports | Whole-program and immediate rows, public signatures, callback rows and expression line numbers |
+| Dependencies | Declared imports, selected names and aliases. Embedded modules are followed transitively. Local and package imports are marked blocked and never opened. A parseable draft retains this list even when type checking fails. |
+| Staged code | Open [generated-inc.risp](../examples/generated-inc.risp). Follow `inc` to the generated template and its lifted constant, then compare with the residual definitions. Each stage shows its actual reachable code packages. |
+| DOM tree and Blocks | Inspect atoms, strings and list boundaries as a labelled tree or nested outlines. |
+| Ellipsis and Indentation | Move the caret to expand its path through the draft, or read the whole hierarchy with ▾ and indentation in place of list parentheses. |
+| Math and Category diagram | Read signatures and common operations as Unicode formulas, or trace applications as arrows and products. These are syntax views. They make no claim of mathematical equivalence. |
+| Card hands | Read each list as a numbered hand. ♠ marks the head, ♦ an atom, ♥ a string and ♣ a link to another hand. |
+
+Use **Navigate → Go to definition** (F12) on `hello` in the starter call. **Explain symbol** (Shift+F1) shows the signature or a built-in explanation such as where `print` sends text. **Back** (⌘[ or Ctrl+[) returns to the previous location and view. Navigation understands lexical scope in the current draft. An explicit import leads to its local import declaration. For embedded standard modules, the inspector also shows the exported definition, including behind an alias. An import of all exports selects the embedded module path. Editing clears the location history so that old offsets cannot point into new text.
+
+### Restricted workers
+
+Ordinary Run, Check and each inspection use fresh worker processes. Run shares its budget with subsequent Interactions, including after `:reset`. Waiting for input consumes no guest CPU time. Stop is always available for a running session. The editor clears the child's environment, reads at most 8 MiB of source plus one overflow byte, closes the private snapshot and extra descriptors, and applies the OS policy **before parsing**. It also limits risp host calls to console I/O and module loading to embedded standard modules. Inspector workers have no interactive input.
+
+| Platform | OS boundary and resource limits |
+| --- | --- |
+| macOS | A deny-by-default Seatbelt profile, a 5-second [CPU limit](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setrlimit.2.html) and a 256 MiB cap on live Rust allocations. A watchdog also checks the process's physical footprint every 10 ms. Native allocations can briefly exceed the budget between samples. |
+| 64-bit x86 or Arm Linux | Requires [close_range](https://man7.org/linux/man-pages/man2/close_range.2.html), no-new-privileges and [seccomp filters](https://docs.kernel.org/userspace-api/seccomp_filter.html). The filter allows standard-stream I/O in the correct direction and selected runtime calls. [Process limits](https://man7.org/linux/man-pages/man2/getrlimit.2.html) set a 256 MiB address-space ceiling and a CPU signal at 5 seconds with a hard stop at 6 seconds. |
+
+If setup fails, including inside an incompatible outer sandbox, the worker stops before processing the draft. It never retries with Full Access. A limit stops that worker and reports the reason. Start another Run for a fresh budget. Syntax projections accept up to 1 MiB of source. The inspector and transcript each keep at most 256 KiB of text. These limits concern editor workers. The native UI, file picker, document saves and any explicitly approved Full Access session are outside the worker sandbox.
+
+### Check the Restricted Run proofs
+
+Run `cargo tasks check-editor-proofs` from the checkout with Lean, Lake and Rust installed. It checks the session invariants, compares the Linux filters with their Lean instruction images, tests resource boundaries and runs the real controller for all 72 combinations covered by the launch and completion cases. It requires no display or special OS privileges. The separate `cargo tasks check-editor` scenarios exercise the operating system and need a host that permits installing the worker sandbox.
+
+The [proof scope and assumptions](verification.md#restricted-run) distinguish requested effects from performed effects, and the worker's accounting from real process measurements. In particular a passing native memory sample cannot exclude a brief spike between checks.
+
+### Develop the editor with BDD
+
+Use behavior-driven development for changes to the desktop. Start with what a user should observe.
+
+```gherkin
+Scenario: Decline a request for full access
+  Given a restricted session with a greeting and pending input
+  When I decline Run with Full Access
+  Then the original session and my input are intact
+  And the file is untouched
+```
+
+1. Add a scenario to [workspace.feature](../interpreter/editor/workspace.feature). The [headless test](../interpreter/tests/editor_behavior.rs) reads it directly and fails on unknown steps. Use one blank line between scenarios. Add a step definition when a new behavior needs one.
+2. Run `cargo tasks check-editor`. Verify the scenario fails for the intended reason. The runner uses the actual risp controller, document operations and child processes with simulated widget events and dialog responses.
+3. For action ordering, add a [Given/When/Then test in risp](../interpreter/editor/tests/behavior.risp) and change the [controller](../interpreter/editor/editor.risp). Use `target/debug/risp test interpreter/editor/tests` for quick feedback. Native tests exercise [save conflicts](../interpreter/tests/editor_document.rs), [review diagnostics](../interpreter/tests/editor_review.rs), [access restrictions](../interpreter/tests/editor_repl.rs) and [session cleanup](../interpreter/tests/editor_session.rs).
+4. Run [macOS](../interpreter/tests/editor_isolation.rs) and [Linux](../interpreter/tests/editor_linux.rs) isolation scenarios on their respective hosts. These probe OS operations directly, including file access, socket creation and process launch. Both Linux filters also have host-independent instruction tests. The workspace scenarios exercise CPU and memory exhaustion from risp followed by a successful new Run.
+5. Run `cargo tasks check-editor` again and refactor while it stays green. Finish with `cargo tasks check-dev`. For widget changes, open the desktop build and try the same workflow with mouse and keyboard. The headless tests do not exercise the toolkit's rendering.
 
 ## Try code in the REPL
 

@@ -1,0 +1,60 @@
+(import "std/cli" cli-flag cli-option cli-checked-option cli-rest cli-parse cli-help)
+(import "tasks.risp" tasks)
+(import "runner.risp" run-tasks)
+(import "../../tasks.risp" workspace-main)
+(export main)
+
+(def options () () (List (List String))
+  (list (List String)
+    (cli-flag "--dry-run" "Show each planned task and its literal argv as JSON")
+    (cli-flag "--events" "Emit JSON lines for the desktop app")
+    (cli-option "--risp" "PROGRAM" "target/debug/risp" "Risp executable")
+    (cli-option "--project" "DIR" "examples/task-runner/demo" "Directory with main.risp and tests/")
+    (cli-option "--out-dir" "DIR" "target" "Build directory for wordcount")
+    (cli-option "--input" "FILE" "" "Text to count (default is notes.txt in the project)")
+    (cli-checked-option "--timeout-ms" "MS" "120000" "[1-9][0-9]*" "Deadline per child")
+    (cli-rest "TASK" "One target, or list (default)")))
+
+(def required () ((key String) (value String)) (Result String)
+  (if (string-equal value "") (err String (string-concat key " cannot be empty")) (ok value)))
+
+(def dispatch () ((flags (Map String)) (target String) (timeout U32)) (Result Unit)
+  (begin
+    (let-ok out (required "--out-dir" (map-get-or flags "--out-dir" "")))
+    (let-ok tool (required "--risp" (map-get-or flags "--risp" "")))
+    (let-ok root (required "--project" (map-get-or flags "--project" "")))
+    (let binary (path-join out "wordcount"))
+    (let given (map-get-or flags "--input" ""))
+    (let input (if (string-equal given "") (path-join root "notes.txt") given))
+    (let rows (tasks tool root (string-concat binary "") (string-concat input "")))
+    (let dry (map-has flags "--dry-run"))
+    (let running (if dry #f (string-equal target "run")))
+    ;; A user may choose an existing input named wordcount, even through an alias.
+    ;; Keep planning free of filesystem queries and check before launching anything.
+    (let-ok overlap (if running (from-tagged (try-path-within input binary)) (ok #f)))
+    (let-ok safe (if overlap (err Unit "input and executable must have different paths") (ok (unit))))
+    (run-tasks rows target timeout dry (map-has flags "--events") (map-put (map-empty String) "build" out))))
+
+(def demo-main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok parsed (cli-parse (options) args))
+    (let flags (field parsed 0))
+    (let operands (field parsed 1))
+    (if (map-has flags "--help")
+      (ok (print (cli-help "risp-tasks" "Build and run wordcount. Use risp-tasks --workspace for risp development." (options))))
+      (begin
+        (let-ok timeout (from-checked (parse-u32 (map-get-or flags "--timeout-ms" "")) "--timeout-ms exceeds U32"))
+        (let-ok valid (if (i64-gt (u32-to-i64 (list-len operands)) +1)
+                        (err Unit "expected one target") (ok (unit))))
+        (dispatch flags (list-get-or operands 0 "list") timeout)))))
+
+(def main () ((args (List String))) (Result Unit)
+  (if (string-equal (list-get-or args 0 "") "--workspace")
+    (begin
+      (let-mut first #t)
+      (let-mut rest (list String))
+      (for-each arg args
+        (if first (begin (assign-root first #f) (unit))
+          (begin (assign-root rest (list-push rest arg)) (unit))))
+      (workspace-main rest))
+    (demo-main args)))

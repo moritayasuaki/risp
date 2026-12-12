@@ -132,7 +132,7 @@ impl Type {
     /// The longest chain of callbacks accessible through a value of this type.
     pub fn callback_depth(&self) -> usize {
         match self {
-            Self::Fn(_, result) => 1 + result.callback_depth(),
+            Self::Fn(_, result) | Self::Cont(_, result) => 1 + result.callback_depth(),
             Self::List(t) | Self::Map(t) | Self::Outcome(t) => t.callback_depth(),
             Self::Pair(left, right) => left.callback_depth().max(right.callback_depth()),
             _ => 0,
@@ -286,15 +286,22 @@ impl Analysis<'_> {
                 for cell in &captured {
                     result.run.include(&cell.run);
                 }
-                for (dest, row) in result
+                for (index, (dest, row)) in result
                     .returned
                     .iter_mut()
                     .zip(self.templates[name].stages())
+                    .enumerate()
                 {
                     dest.operations.extend(&row.operations);
                     for (i, stage) in row.variables() {
                         match captured.get(i) {
                             Some(cell) => dest.include(&cell.returned[stage]),
+                            // A CPS handler's future arguments come from this
+                            // image. Its unconditional stage bound also covers
+                            // every possible instantiation of those arguments.
+                            None if expr.ty.takes_continuation() => {
+                                dest.operations.extend(&self.pointers[name][index])
+                            }
                             None => dest.include(&EffectScheme::any_callback()),
                         }
                     }
@@ -395,14 +402,36 @@ impl Analysis<'_> {
                         .next()
                         .expect("module tracks at least one callback stage"),
                 );
-                for arg in args {
-                    result.run.include(&self.expr(arg, env)?.run);
-                }
                 // Calling the function consumes exactly one stage. The last
                 // entry bounds a stage beyond the module's tracked depth.
                 result.returned = later
                     .chain(std::iter::once(EffectScheme::any_callback()))
                     .collect();
+                for arg in args {
+                    let value = self.expr(arg, env)?;
+                    result.run.include(&value.run);
+                    if f.ty.takes_continuation() {
+                        if matches!(arg.ty, Type::Cont(..)) {
+                            // A normal CPS path returns through this token.
+                            // Its first stage runs now; subsequent stages
+                            // describe callbacks in the answer.
+                            result.run.include(&value.returned[0]);
+                            for (stage, row) in result.returned.iter_mut().zip(&value.returned[1..])
+                            {
+                                stage.include(row);
+                            }
+                        } else {
+                            // The dynamically selected handler can call or
+                            // pass on ordinary callbacks from its arguments.
+                            for row in value.returned.iter().take(arg.ty.callback_depth()) {
+                                result.run.include(row);
+                                for stage in &mut result.returned {
+                                    stage.include(row);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ExprNode::Match(crate::Scrutinee::Outcome(value), arms) => {
                 let input = self.expr(value, env)?;

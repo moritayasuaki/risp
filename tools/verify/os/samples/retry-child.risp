@@ -1,0 +1,20 @@
+;; This process records each invocation before sleeping or exiting.
+(def main () ((args (List String))) (Result U32)
+  (begin
+    (let mode (list-get-or args 0 ""))
+    (let probe (list-get-or args 1 ""))
+    (let expected (string-join (list String (string-concat mode "") (string-concat probe "") "two words" ""
+          "--timeout-ms" "$(touch should-not-exist)" ";" "雪") "|"))
+    (let-ok validated (if (string-equal (string-join args "|") expected) (ok (unit))
+        (err Unit "child received altered argv")))
+    (let-ok tick (try-run-process probe (list String "timestamp" "")))
+    (let-ok checked (try-append-file "calls" (field (field tick 1) 0)))
+    (let-ok log (try-read-file "calls"))
+    (let first (i64-equal (u32-to-i64 (list-len (string-split log "\n"))) +2))
+    (if (string-equal mode "timeout") (begin (sleep-ms 10000) (ok 0))
+      (if (if (string-equal mode "fail") #t (if first (string-equal mode "second") #f))
+        (begin
+          (write-stdout-bytes (bytes-from-utf8 (if first "out1 " "out2 ")))
+          (write-stderr-bytes (bytes-from-utf8 (if first "err1 " "err2 ")))
+          (ok (if first 4 5)))
+        (begin (write-stdout-bytes (bytes-from-utf8 "done")) (ok 0))))))

@@ -1,0 +1,101 @@
+;; Build all three stages from source on every invocation. Run at the checkout root.
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+(export main)
+
+(def setting () ((key String) (fallback String)) String
+  (begin
+    (let found (env-get key))
+    (let value (field found 1))
+    (if (string-equal value "") fallback value)))
+
+(def sources () () (List String)
+  (list String "bootstrap/reader.risp" "bootstrap/ops.risp" "bootstrap/emit.risp" "bootstrap/main.risp"))
+
+(def capture () ((program String) (args (List String)) (cwd String) (vars (Map String))) (Result String)
+  (begin
+    (let-ok child (try-run-process-with (string-concat program "") args cwd vars 0))
+    (let status (field child 0))
+    (let streams (field child 1))
+    (write-stderr-bytes (bytes-from-utf8 (field streams 1)))
+    (if (is-zero status) (ok (field streams 0))
+      (begin
+        (write-stdout-bytes (bytes-from-utf8 (field streams 0)))
+        (err String (string-concat program (string-concat " exited with status " (format-u32 status))))))))
+
+(def run () ((program String) (args (List String))) (Result Unit)
+  (begin
+    (let-ok out (capture program args "" (map-empty String)))
+    (ok (write-stdout-bytes (bytes-from-utf8 out)))))
+
+;; Never commit a partial source file after a failed write or translation.
+(def save () ((dest String) (text String)) (Result Unit)
+  ((inst with-temp-file Unit)
+    (lambda ((tmp String)) (Result Unit)
+      (begin
+        (let-ok wrote (try-write-file (string-concat tmp "") text))
+        (from-tagged (try-replace-copy tmp dest))))))
+
+(def first-stage () ((seed String) (dir String)) (Result String)
+  (begin
+    (let-ok parts (list-fold (sources) (ok (list String))
+      (lambda ((prior (Result (List String))) (file String)) (Result (List String))
+        (begin
+          (let-ok texts prior)
+          (let-ok text (try-read-file file))
+          (ok (list-push texts text))))))
+    (let src (path-join dir "compiler.risp"))
+    (let bin (path-join dir "stage1/rispc"))
+    (let-ok ready (try-make-dir (path-parent bin)))
+    (let-ok saved (save (string-concat src "") (string-join parts "")))
+    (let-ok built (run seed (list String "build" src "-o" (string-concat bin ""))))
+    (ok bin)))
+
+;; Both links use identical relative filenames to avoid embedding different paths.
+(def next-stage () ((previous String) (dir String) (rustc String)) (Result String)
+  (begin
+    (let-ok ready (try-make-dir (string-concat dir "")))
+    (let-ok rust (capture previous (sources) "" (map-put (map-empty String) "PATH" "")))
+    (let-ok saved (save (path-join dir "compiler.rs") rust))
+    (let-ok linked (capture rustc (list String "--edition=2021" "--crate-name" "risp_bootstrap"
+      "-C" "opt-level=2" "--extern" "risp_boot_rt=../librisp_boot_rt.rlib"
+      "compiler.rs" "-o" "rispc") (string-concat dir "") (map-empty String)))
+    (ok (path-join dir "rispc"))))
+
+(def compare-stages () ((dir String) (name String)) (Result Unit)
+  (begin
+    (let-ok second (try-read-file-bytes (path-join (path-join dir "stage2") name)))
+    (let-ok third (try-read-file-bytes (path-join (path-join dir "stage3") name)))
+    (expect (string-equal (bytes-to-hex second) (bytes-to-hex third))
+            (string-concat "bootstrap stages 2 and 3 differ for " name))))
+
+(def runtimes () ((rustc String) (dir String) (runtime String)) (Result Unit)
+  (begin
+    (let grants (path-join dir "librisp_grants.rlib"))
+    (let-ok normal (run (string-concat rustc "") (list String "--edition=2021" "--crate-type=rlib"
+      "--crate-name" "risp_boot_rt" "-C" "opt-level=2" "bootstrap/runtime.rs" "-o" runtime)))
+    (let-ok permissions (run (string-concat rustc "") (list String "--edition=2021" "--crate-type=rlib"
+      "--crate-name" "risp_grants" "grants/src/lib.rs" "-o" (string-concat grants ""))))
+    (run rustc (list String "--edition=2021" "--crate-type=rlib" "--cfg" "risp_restricted"
+      "--crate-name" "risp_boot_restricted_rt" "--extern" (string-concat "risp_grants=" grants)
+      "bootstrap/runtime.rs" "-o" (path-join dir "librisp_boot_restricted_rt.rlib")))))
+
+(def main () () (Result Unit)
+  (begin
+    (let dir (setting "BOOT_DIR" "target/bootstrap"))
+    (let seed (setting "BOOT_SEED" "target/debug/risp"))
+    (let rustc (setting "RUSTC" "rustc"))
+    (let runtime (path-join dir "librisp_boot_rt.rlib"))
+    (print "Building the seed compiler and runtimes")
+    (let-ok first (first-stage (string-concat seed "") (string-concat dir "")))
+    (let-ok libs (runtimes (string-concat rustc "") (string-concat dir "") (string-concat runtime "")))
+    (print "Rebuilding rispc twice with an empty PATH for translation")
+    (let-ok second (next-stage first (path-join dir "stage2") (string-concat rustc "")))
+    (let-ok third (next-stage second (path-join dir "stage3") (string-concat rustc "")))
+    (let-ok source-match (compare-stages (string-concat dir "") "compiler.rs"))
+    (let-ok binary-match (compare-stages (string-concat dir "") "rispc"))
+    (let-ok tests (run (string-concat seed "") (list String "test" "bootstrap/tests")))
+    (let-ok probes (run (string-concat seed "") (list String "bootstrap/check.risp"
+      (string-concat third "") runtime (string-concat seed "") (string-concat rustc ""))))
+    (let-ok restricted (run seed (list String "bootstrap/check-restricted.risp" third dir rustc)))
+    (ok (print "Bootstrap verified. Stages 2 and 3 have identical Rust source and native executables."))))

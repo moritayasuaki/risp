@@ -1,0 +1,83 @@
+(import "../lib.risp" equal)
+(export after cat replace-one replace-all rows line-fields first-word length-is
+        append-args lean-check numeric starts inspect-block)
+
+(def starts () ((text String) (prefix String)) Bool
+  (string-equal (list-get-or (string-split text prefix) 0 "?") ""))
+
+(def inspect-block () ((xs (List String)) (prefix String)) String
+  (list-get-or (list-filter xs (lambda ((s String)) Bool (starts s prefix))) 0 ""))
+
+(def cat () ((xs (List String))) String (string-join xs ""))
+
+(def after () ((xs (List String)) (count U32)) (List String)
+  (begin
+    (let-mut skip count)
+    (let-mut tail (list String))
+    (for-each item xs
+      (if (is-zero skip)
+        (begin (assign-root tail (list-push tail item)) (unit))
+        (begin (assign-root skip (add skip 4294967295)) (unit))))
+    tail))
+
+(def append-args () ((prefix (List String)) (rest (List String))) (List String)
+  (list-fold rest prefix (lambda ((xs (List String)) (arg String)) (List String) (list-push xs arg))))
+
+(def replace-one () ((s String) (before String) (replacement String)) (Result String)
+  (begin
+    (let parts (string-split s before))
+    (if (string-contains s before)
+      (ok (cat (list String (list-get-or parts 0 "") replacement (string-join (after parts 1) before))))
+      (err String (string-concat "mutation site missing " before)))))
+
+(def replace-all () ((s String) (before String) (replacement String)) String
+  (string-join (string-split s before) replacement))
+
+(def first-word () ((s String)) String
+  (list-get-or (string-split (list-get-or (string-split s " ") 0 "") ":") 0 ""))
+
+(def length-is () ((size U32) (expected U32)) (Result Unit)
+  (equal (format-u32 size) (format-u32 expected)))
+
+(def numeric () ((s String)) (Result U32)
+  (from-checked (parse-u32 s) (string-concat "expected U32: " s)))
+
+(def line-fields () ((line String)) (Result (List String))
+  (begin
+    (let-ok doc (json-parse line))
+    (let-ok fields (from-checked (json-as-array doc) "expected an array"))
+    (list-fold fields (ok (list String))
+      (lambda ((prior (Result (List String))) (value Json)) (Result (List String))
+        (begin
+          (let-ok values prior)
+          (let-ok text (from-checked (json-as-string value) "expected a string"))
+          (ok (list-push values text)))))))
+
+(def rows () ((name String) (count U32) (check (Fn ((List String)) (Result Unit)))) (Result Unit)
+  (begin
+    (let-ok source (try-read-file (path-join "tools/verify/artifact" name)))
+    (let lines (string-split (string-trim source) "\n"))
+    (let-ok complete (length-is (list-len lines) count))
+    (let-mut problem "")
+    (let-mut index 0)
+    (for-each line lines
+      (begin
+        (assign-root index (if (string-equal problem "") (add index 1) index))
+        (if (string-equal problem "")
+          (match-result (line-fields line)
+            (ok fields (match-result (invoke check fields)
+              (ok done (unit))
+              (err msg (begin (assign-root problem msg) (unit)))))
+            (err msg (begin (assign-root problem msg) (unit))))
+          (unit))))
+    (if (string-equal problem "") (ok (unit))
+      (err Unit (cat (list String name " line " (format-u32 index) " " problem))))))
+
+(def lean-check () ((file String) (source String) (wanted Bool)) (Result String)
+  (begin
+    (let-ok wrote (try-write-file (string-concat file "") source))
+    (let-ok child (try-run-process-with "lake" (list String "env" "lean" file) "" (map-empty String) 300000))
+    (let streams (field child 1))
+    (if (if (is-zero (field child 0)) wanted (if wanted #f #t))
+      (ok (field streams 0))
+      (err String (cat (list String (field streams 0) (field streams 1)))))))

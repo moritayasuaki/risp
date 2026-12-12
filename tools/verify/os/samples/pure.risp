@@ -1,0 +1,8 @@
+(def inspect () ((b Bytes)) (Pair I64 (Pair Bool (Pair U32 String)))
+  (pair (bytes-len b) (bytes-at b +2)))
+(def sub () ((b Bytes) (a I64) (z I64)) (Pair Bool (Pair Bytes String)) (bytes-slice b a z))
+(def from-hex () ((s String)) (Pair Bool (Pair Bytes String)) (bytes-from-hex s))
+(def to-utf () ((b Bytes)) (Pair Bool (Pair String String)) (bytes-to-utf8 b))
+(def pack () ((xs (List U32))) (Pair Bool (Pair Bytes String)) (bytes-from-list xs))
+(def combine () ((a Bytes) (s String)) (List U32) (bytes-to-list (bytes-concat a (bytes-from-utf8 s))))
+(def as-hex () ((b Bytes)) String (bytes-to-hex b))

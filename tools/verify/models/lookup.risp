@@ -1,0 +1,215 @@
+(import "../lib.risp" command reject equal contains with-scratch rustc)
+(import "std/test" expect)
+(import "sexpr.risp" items after)
+(import "translate.risp" translate)
+(export verify-lookup)
+
+;; Each request exercises both the nominal result and fallback interface.
+;; Non-row, non-symbol, non-word and improper-tail datums stay distinct.
+(def vectors () () (List (List String))
+  (list (List String)
+    (list String "a" "(nil)" "")
+    (list String "a" "(cons (cons (sym a) (num 8)) (cons (cons (sym b) (num 2)) (nil)))" "8")
+    (list String "b" "(cons (cons (sym a) (num 8)) (cons (cons (sym b) (num 2)) (nil)))" "2")
+    (list String "x" "(cons (cons (sym a) (num 3)) (nil))" "")
+    (list String "a" "(cons (cons (sym a) (num 0)) (nil))" "0")
+    (list String "a" "(cons (cons (sym a) (num 4294967295)) (nil))" "4294967295")
+    (list String "a" "(cons (cons (sym a) (num 8)) (cons (cons (sym a) (num 9)) (nil)))" "8")
+    (list String "a" "(cons (bool true) (cons (cons (sym a) (num 3)) (nil)))" "3")
+    (list String "a" "(cons (cons (num 8) (num 1)) (cons (cons (sym a) (num 3)) (nil)))" "3")
+    (list String "a" "(cons (cons (sym a) (sym x)) (cons (cons (sym a) (num 4)) (nil)))" "4")
+    (list String "a" "(cons (cons (sym b) (num 4)) (sym a))" "")))
+
+(def input () ((c Bool) (source String)) String
+  (begin
+    (let parts (items source))
+    (let tag (list-get-or parts 0 ""))
+    (let value (list-get-or parts 1 ""))
+    (if (string-equal tag "nil") (if c "nil()" "(quote ())")
+    (if (string-equal tag "bool") (if c "truth()" "(bool->datum #t)")
+    (if (string-equal tag "sym")
+        (if c (string-concat "sym(\"" (string-concat value "\")"))
+          (string-concat "(symbol->datum (symbol " (string-concat value "))")))
+    (if (string-equal tag "num")
+        (string-concat (if c "num(" "(u32->datum ") (string-concat value ")"))
+      (string-join (list String (if c "cons(" "(cons ") (input c value)
+        (if c "," " ") (input c (list-get-or parts 2 "")) ")") "")))))))
+
+(def batch () ((c Bool)) String
+  (begin
+    (let-mut lines (list String))
+    (for-each row (vectors)
+      (begin
+        (let key (list-get-or row 0 ""))
+        (let args (string-join (list String (if c "symbol(\"" "(symbol ") key
+          (if c "\")," ") ") (input c (list-get-or row 1 ""))) ""))
+        (assign-root lines (list-push lines
+          (string-join (list String (if c "observe(app_lookup(" "(print (show (app_lookup ")
+          (string-concat args "") (if c "));" ")))")) "")))
+        (assign-root lines (list-push lines
+          (string-join (list String (if c "observe(app_or_default(" "(print (format-u32 (app_or_default ")
+            args (if c ",word(17)));" " 17)))")) "")))
+        (unit)))
+    (if c (string-concat "int main(void){\n" (string-concat (string-join lines "\n") "\nreturn 0;\n}\n"))
+      (string-join (list String
+        "(def show () ((result (Pair Bool U32))) String"
+        "  (if (field result 0) (string-concat \"(found \" (string-concat (format-u32 (field result 1)) \")\")) \"(missing)\"))"
+        "(def main () () Unit (begin" (string-join lines "\n") "(unit)))") "\n"))))
+
+(def expected () () String
+  (begin
+    (let-mut lines (list String))
+    (for-each row (vectors)
+      (begin
+        (let value (list-get-or row 2 ""))
+        (let missing (string-equal value ""))
+        (assign-root lines (list-push lines (if missing "(missing)"
+          (string-concat "(found " (string-concat value ")")))))
+        (assign-root lines (list-push lines (if missing "17" value)))
+        (unit)))
+    (string-concat (string-join lines "\n") "\n")))
+
+(def linked () ((lang String) (catalog String) (app String)) String
+  (string-join (list String (translate (string-concat lang "") catalog) (translate lang app)) "\n\n"))
+
+;; Every generated Lean definition, including both private walk functions,
+;; must be the body appearing in the audited Lean development.
+(def source-link () ((catalog String) (app String)) (Result Unit)
+  (begin
+    (let-ok source (try-read-file "lookup/lean/Lookup.lean"))
+    (let-ok representation (contains (string-concat catalog "") "(variant Lookup (missing) (found U32))"))
+    (let parts (string-split source "-- BEGIN checked example\n"))
+    (let-ok start (equal (format-u32 (list-len parts)) "2"))
+    (let tail (string-split (list-get-or parts 1 "") "\n-- END checked example"))
+    (let-ok end (equal (format-u32 (list-len tail)) "2"))
+    (equal (linked "lean" catalog app) (list-get-or tail 0 ""))))
+
+(def c-check () ((dir String) (catalog String) (app String)) (Result Unit)
+  (begin
+    (let-ok runtime (try-read-file "tools/verify/models/lookup.c.in"))
+    (let code (string-join (list String runtime (linked "c" catalog app) (batch #t)) "\n"))
+    (let file (path-join dir "lookup.c"))
+    (let exe (path-join dir "lookup-c"))
+    (let-ok saved (try-write-file (string-concat file "") code))
+    (let-ok variable (try-env-get "CC"))
+    ;; Preserve a literal executable path, even one containing spaces.
+    ;; CC can also be a command followed by whitespace-separated flags.
+    (let value (field variable 1))
+    (let cc (if (string-equal value "") "cc" value))
+    (let-ok info (try-file-info (string-concat cc "")))
+    (let-ok words (if (string-equal (field info 0) "missing")
+       (from-tagged (regex-find-all "\\S+" cc)) (ok (list String cc))))
+    (let flags (list String "-std=c11" "-pedantic-errors" "-O1" file "-o" (string-concat exe "")))
+    (let compiler (list-get-or words 0 "cc"))
+    (let args (list-fold flags (after words 1)
+      (lambda ((acc (List String)) (arg String)) (List String) (list-push acc arg))))
+    (let-ok compiled (command compiler args))
+    (let-ok actual (command exe (list String)))
+    (equal actual (expected))))
+
+(def compare-risp () ((dir String) (first String) (second String)) (Result Unit)
+  (begin
+    (let code (string-join (list String (linked "risp" first second) (batch #f)) "\n"))
+    (let file (path-join dir "lookup.risp"))
+    (let exe (path-join dir "lookup-native"))
+    (let-ok saved (try-write-file (string-concat file "") code))
+    (let-ok result (command "target/debug/risp" (list String (string-concat file ""))))
+    (let-ok compared (equal result (expected)))
+    (let-ok compiled (command "target/debug/risp" (list String "build" file "-o" (string-concat exe ""))))
+    (let-ok native (command exe (list String)))
+    (equal native (expected))))
+
+(def lookup-tool () () String "target/debug/risp-typed-lookup")
+
+(def controls () () (List (Pair String String))
+  (list (Pair String String)
+    (pair "(module outside (import catalog walk) (export))" "FrontError")
+    (pair "(module outside (import app lookup lookup) (export))" "FrontError")
+    (pair "(module outside (import app lookup) (export lookup))" "FrontError")
+    (pair "(module hidden (export f f) (def f () () U32 1))" "FrontError")
+    (pair "(module other (import catalog Lookup) (export) (variant Local (missing) (found U32)) (def f () ((x Lookup)) Local x))" "StaticError")
+    (pair "(module other (import catalog Lookup) (export) (def f () ((x Lookup)) U32 (case Lookup x (found (v) v))))" "StaticError")
+    (pair "(module other (import catalog Lookup) (export) (def f () () Lookup (make Lookup found #f)))" "StaticError")
+    (pair "(module other (export bad!))" "ReadError")
+    (pair "(module a (export) (def both () ((a Datum) (b Datum)) Datum a) (def test () ((x Datum)) Datum (both (if #t x x) x)))" "StaticError")))
+
+(def modules () ((dir String) (catalog String) (app String)) (Result Unit)
+  (begin
+    (let-ok made (try-make-dir (string-concat dir "")))
+    (let a (path-join dir "a.risp"))
+    (let b (path-join dir "b.risp"))
+    (let-ok left (try-write-file (string-concat a "") catalog))
+    (let-ok right (try-write-file (string-concat b "") (string-concat app "")))
+    (let-ok exports (command (lookup-tool) (list String "--modules" (string-concat dir "") "check")))
+    (let-ok public (equal exports "app lookup\napp or-default\ncatalog search\n"))
+    (let folder (string-concat dir ""))
+    (let-ok rejected (list-fold (controls) (ok (unit))
+      (lambda ((prior (Result Unit)) (control (Pair String String))) (Result Unit)
+        (begin
+          (let-ok previous prior)
+          (let-ok saved (try-write-file (path-join folder "other.risp") (field control 0)))
+          (reject (lookup-tool) (list String "--modules" folder "check") (field control 1))))))
+    (let-ok removed (try-remove-file (path-join dir "other.risp")))
+    (let parts (string-split app "(found (n) n)"))
+    (let-ok present (equal (format-u32 (list-len parts)) "2"))
+    (let-ok changed (try-write-file (string-concat b "") (string-join parts "")))
+    (let-ok missing (reject (lookup-tool) (list String "--modules" (string-concat dir "") "check") "StaticError"))
+    (let-ok first (try-write-file a "(module a (import b fn_b) (export fn_a) (def fn_a () () U32 1))"))
+    (let-ok second (try-write-file b "(module b (import a fn_a) (export fn_b) (def fn_b () () U32 0))"))
+    (reject (lookup-tool) (list String "--modules" dir "check") "cyclic imports")))
+
+(def host () ((request String) (expected String)) (Result Unit)
+  (begin
+    (let args (list-fold (string-split request " ")
+      (list String "--modules" "lookup/examples" "eval")
+      (lambda ((acc (List String)) (arg String)) (List String) (list-push acc arg))))
+    (if (string-equal expected "error") (reject (lookup-tool) args "InterfaceError")
+    (if (string-equal expected "usage") (reject (lookup-tool) args "Usage:")
+      (begin
+        (let-ok output (command (lookup-tool) args))
+        (equal output (string-concat expected "\n")))))))
+
+(def verify-host () () (Result Unit)
+  (begin
+    (let-ok zero (host "apple apple=0 --fallback 7" "0"))
+    (let-ok fallback (host "pear apple=0 --fallback 7" "7"))
+    (let-ok empty (host "pear --fallback 0" "0"))
+    (let-ok omitted (host "pear apple" "usage"))
+    (list-fold (list String "1" "pear =5" "pear apple=-1" "pear apple=4294967296"
+                   "pear --fallback -1" "pear --fallback 4294967296" "pear --fallback ") (ok (unit))
+      (lambda ((prior (Result Unit)) (request String)) (Result Unit)
+        (begin (let-ok passed prior) (host request "error"))))))
+
+(def native () ((dir String) (request String) (expected String)) (Result Unit)
+  (begin
+    (let-ok interpreted (host (string-concat request "") (string-concat expected "")))
+    (let args (list-fold (string-split request " ")
+      (list String "--modules" "lookup/examples" "emit")
+      (lambda ((acc (List String)) (arg String)) (List String) (list-push acc arg))))
+    (let-ok source (command (lookup-tool) args))
+    (let file (path-join dir "lookup.rs"))
+    (let exe (path-join dir "lookup-rust"))
+    (let-ok written (try-write-file (string-concat file "") source))
+    (let-ok compiled (command (rustc) (list String "--edition=2021" file "-o" (string-concat exe ""))))
+    (let-ok output (command exe (list String)))
+    (equal output (string-concat expected "\n"))))
+
+(def check-lookup () ((dir String)) (Result Unit)
+  (begin
+    (let-ok catalog (try-read-file "lookup/examples/catalog.risp"))
+    (let-ok app (try-read-file "lookup/examples/app.risp"))
+    (let-ok exports (command (lookup-tool) (list String "--modules" "lookup/examples" "check")))
+    (let-ok public (equal exports "app lookup\napp or-default\ncatalog search\n"))
+    (let-ok diagnostics (modules (path-join dir "modules") (string-concat catalog "") (string-concat app "")))
+    (let-ok linked-source (source-link (string-concat catalog "") (string-concat app "")))
+    (let-ok c (c-check (string-concat dir "") (string-concat catalog "") (string-concat app "")))
+    (let-ok c-swapped (c-check (string-concat dir "") (string-concat app "") (string-concat catalog "")))
+    (let-ok risp (compare-risp (string-concat dir "") (string-concat catalog "") (string-concat app "")))
+    (let-ok swapped (compare-risp (string-concat dir "") app catalog))
+    (let-ok cli (verify-host))
+    (let-ok hit (native (string-concat dir "") "pear pear=0 pear=17" "(found 0)"))
+    (let-ok absent (native (string-concat dir "") "pear apple=4" "(missing)"))
+    (let-ok default (native dir "pear apple=4 --fallback 9" "9"))
+    (ok (print "Lookup checked 6 source-linked Lean definitions, 22 C11 and risp observations in both module orders, 3 emitted Rust calls and rejection controls."))))
+
+(def verify-lookup () () (Result Unit) (with-scratch (fn-val check-lookup)))

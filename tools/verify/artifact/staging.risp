@@ -1,0 +1,234 @@
+;; Certify the residual actually printed by risp. Use byte offsets to build
+;; candidate templates directly from source and Lean to check backward calls.
+(import "../lib.risp" command equal blocks)
+(import "std/test" expect)
+(import "util.risp" cat after starts numeric length-is replace-one replace-all inspect-block)
+(import "forms.risp" forms children quote-lean)
+(import "syntax.risp" par tree signature types template)
+(import "generator.risp" generator)
+(export staging verify-staged-file)
+
+(def member () ((entry Json) (key String)) String
+  (begin
+    (let attr (json-get entry key))
+    (let value (json-as-string (field attr 1)))
+    (field value 1)))
+
+(def call-target () ((entry Json)) String (member entry "target"))
+
+(def offset () ((o Json) (key String)) (Result U32)
+  (begin
+    (let-ok node (from-checked (json-get o key) "missing byte offset"))
+    (numeric (json-stringify node))))
+
+(def source-site () ((src String) (o Json)) (Result String)
+  (begin
+    (let items (list Json o))
+    (let-ok a (offset (list-get-or items 0 (json-null)) "start"))
+    (let-ok z (offset (list-get-or items 0 (json-null)) "end"))
+    (let bytes (bytes-from-utf8 src))
+    (let-ok slice (bytes-slice bytes (u32-to-i64 a) (u32-to-i64 z)))
+    (let-ok text (bytes-to-utf8 slice))
+    (let sites (forms text))
+    (let-ok size (length-is (list-len sites) 1))
+    (ok (list-get-or sites 0 ""))))
+
+(def wrapper () ((name String) (ts String) (ret String)) String
+  (begin
+    (let-mut params (list String))
+    (let-mut args (list String))
+    (for-each ty (children (string-concat ts ""))
+      (begin
+        (let arg (string-concat "arg" (format-u32 (list-len args))))
+        (assign-root params (list-push params (par (list String (string-concat arg "") ty))))
+        (assign-root args (list-push args arg))
+        (unit)))
+    (let slot (cat (list String "( splice " ts " " (string-concat ret "") " _ " (string-join args " ") " )")))
+    (template (par (list String "def" name "()" (par params) ret slot)))))
+
+(def expected-shape () ((kind String) (name String) (site String) (base String) (exports String)) (Result String)
+  (begin
+    (let parts (children (string-concat site "")))
+    (let op (list-get-or parts 0 ""))
+    (let a (list-get-or parts 1 ""))
+    (let b (list-get-or parts 2 ""))
+    (let c (list-get-or parts 3 ""))
+    (if (string-equal kind "template")
+      (begin
+        (let-ok code (equal op "code"))
+        (ok (template (par (list String "def" name "()" a b c)))))
+    (if (string-equal kind "lift")
+      (begin
+        (let-ok lift (equal op "lift"))
+        (let literal (par (list String "$lift" (string-concat a ""))))
+        (ok (template (par (list String "def" name "()" "()" a literal)))))
+      (begin
+        (let-ok public-name (equal name (string-concat a "")))
+        (if (string-equal kind "base")
+          (begin
+            (let-ok same (equal (string-concat site "") base))
+            (ok (cat (list String "(.literal " (tree site) ")"))))
+          (begin
+            (let-ok tag (equal kind "export"))
+            (let-ok emit (equal op "emit"))
+            (let-ok exported (expect (string-contains exports site) "missing export"))
+            (ok (wrapper a b c)))))))))
+
+(def check-residual () ((source String) (residual String) (origins String) (ready String)
+                        (damage Bool)) (Result String)
+  (begin
+    (let code (forms residual))
+    (let-ok doc (json-parse origins))
+    (let-ok sites (from-checked (json-as-array doc) "invalid stage origins"))
+    (let-ok complete (length-is (list-len sites) (list-len code)))
+    (let staged (children (inspect-block (forms (string-concat source "")) "( staged ")))
+    (let bases (after (children (list-get-or staged 2 "")) 1))
+    (let-ok depth (numeric (list-get-or staged 1 "")))
+    (let emits (after staged 3))
+    (let-ok emitted (expect (if (is-zero (list-len emits)) #f #t) "no staged emit"))
+    (let exported (string-join emits "\n"))
+    (let public (children (list-get-or (forms ready) 1 "")))
+    (let-ok size (length-is (list-len public) (add (list-len bases) (list-len emits))))
+    (let-mut seen (map-empty String))
+    (let-mut signatures (map-empty String))
+    (let-mut observed (map-empty String))
+    (let-mut expected (list String))
+    (let-mut actual (list String))
+    (let-mut problem "")
+    (for-each decl code
+      (begin
+        (let i (list-len actual))
+        (let result (begin
+          (let parts (children (string-concat decl "")))
+          (let name (list-get-or parts 1 ""))
+          (let params (types (list-get-or parts 3 "")))
+          (let ret (list-get-or parts 4 ""))
+          (let sig (signature (string-concat params "") (string-concat ret "")))
+          (let kind (member (list-get-or sites i (json-null)) "kind"))
+          (let-ok site (source-site (string-concat source "") (list-get-or sites i (json-null))))
+          (let-ok id (equal (member (list-get-or sites i (json-null)) "name") (string-concat name "")))
+          (let private (if (string-equal kind "lift") #t (string-equal kind "template")))
+          (let-ok fresh (expect (if private (if (string-contains source name) #f #t) #t) "stage name collision"))
+          (let-ok shape (expected-shape (string-concat kind "") (string-concat name "") site
+            (list-get-or bases i "") (string-concat exported "")))
+          (let q (quote-lean (string-concat name "")))
+          (assign-root expected (list-push expected (cat (list String "⟨" (string-concat q "") ", "
+            (string-concat sig "") ", " shape (if private ", true, false⟩" ", false, true⟩")))))
+          (assign-root actual (list-push actual (cat (list String "⟨" q ", " (string-concat sig "") ", " (tree decl) "⟩"))))
+          (let visible (if private (unit)
+            (begin (assign-root signatures (map-put signatures (string-concat name "") sig)) (unit))))
+          ;; Follow only backward edges. Rebuild the residual observation with
+          ;; each concrete helper renamed to its slot's occurrence name.
+          (let obj (list-get-or sites i (json-null)))
+          (let-ok nodes (from-checked (json-get obj "calls") "missing call origins"))
+          (let-ok calls (from-checked (json-as-array nodes) "invalid call origins"))
+          (let-mut captured (list String))
+          (let-mut body (list-get-or parts 5 ""))
+          (let-mut slot "h")
+          (for-each target (list-map calls (fn-val call-target))
+            (begin
+              (assign-root captured (list-push captured (map-get-or seen target "unknown")))
+              (assign-root body (match-result (replace-one body (cat (list String "( " target " "))
+                (cat (list String "( " (string-concat slot "") " ")))
+                (ok text text) (err why "unknown")))
+              (assign-root slot (string-concat slot "h"))
+              (unit)))
+          (let output (par (list String params ret body (par captured))))
+          (assign-root seen (map-put seen (string-concat name "") output))
+          (assign-root observed (if (string-equal kind "export")
+            (map-put observed name (map-get-or seen (list-get-or (children (list-get-or parts 5 "")) 0 "") "unknown")) observed))
+          (ok (unit))))
+        (match-result result (ok done (unit)) (err why (begin (assign-root problem why) (unit))))))
+    (let-ok success (expect (string-equal problem "") problem))
+    (let-mut comparisons (list String))
+    (for-each emit emits
+      (begin
+        (let target (list-get-or (children (string-concat emit "")) 1 ""))
+        (let label (string-concat "gen" (format-u32 (list-len comparisons))))
+        (let term (generator (add depth 4294967295) emit (string-concat label "")))
+        (let output (tree (map-get-or observed target "unknown")))
+        (assign-root comparisons (list-push comparisons (cat (list String term
+          "\nexample : observe (generate " label ") = " output " := by cbv\n"))))
+        (unit)))
+    (let by-name signatures)
+    (let pub (list-map public (lambda ((n String)) String
+      (cat (list String "(" (quote-lean (string-concat n "")) ", " (map-get-or by-name n "unknown") ")")))))
+    (ok (cat (list String
+      "def e : List Expected := [" (string-join expected ",\n") "]\n"
+      "def d : List Definition := [" (string-join actual ",\n") "]\n"
+      "def p : Context := [" (string-join pub ", ") "]\n"
+      "example : Certified e d p := (check_iff ..).mp (by decide)\n"
+      (if damage (cat (list String
+        "example : check e d ((\"bogus\", ⟨.nil,.nil⟩)::p) = false := by decide\n"
+        "example : check e d.reverse p = false := by decide\n"
+        "example : check e (d.map fun x => {x with body := .atom \"bad\"}) p = false := by decide\n")) "")
+      (cat comparisons))))))
+
+(def staged-case () ((dir String) (lean String) (label String) (source String)) (Result Unit)
+  (begin
+    (let file (path-join dir "test.risp"))
+    (let-ok save (try-write-file (string-concat file "") (string-concat source "")))
+    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+    (let-ok origins (command "target/debug/risp" (list String "origins" (string-concat file ""))))
+    (let-ok ready (command "target/debug/risp" (list String "check" file)))
+    (let-ok canonical (if (string-equal label "generated-inc")
+      (equal (string-concat residual "") (read-file "examples/generated-inc.residual.risp")) (ok (unit))))
+    (let-ok body (check-residual source residual origins ready (string-equal label "specialize-three")))
+    (let ns (replace-all label "-" "_"))
+    (from-tagged (try-append-file lean (cat (list String "\nnamespace " (string-concat ns "") "\n" body "end " ns "\n"))))))
+
+(def fold-case () ((dir String) (lean String) (depth U32) (n String)) (Result Unit)
+  (begin
+    (let-mut code (cat (list String "(fold-u32 " (string-concat n "")
+      " (prev (Code (U32) U32) (code ((x U32)) U32 x)) (code ((x U32)) U32 (add 1 (splice (U32) U32 prev x))))")))
+    (let-mut tower "(Code (U32) U32)")
+    (for-each level (list U32 0 1 2 3)
+      (if (i64-gt (u32-to-i64 depth) (u32-to-i64 (add level 1)))
+        (begin
+          (assign-root code (cat (list String "(code () " (string-concat tower "") " " code ")")))
+          (assign-root tower (cat (list String "(Code () " tower ")")))
+          (unit)) (unit)))
+    (let source (cat (list String "(staged " (format-u32 depth) " (base) (emit plus (U32) U32 " code "))")))
+    (staged-case dir lean (cat (list String "depth_" (format-u32 depth) "_fold_" n)) source)))
+
+(def init-file () ((lean String)) (Result Unit)
+  (from-tagged (try-write-file lean
+    "import Staging\nopen Risp.Staging Risp.Staging.Build\nset_option maxRecDepth 16384\nset_option maxHeartbeats 4000000\n")))
+
+(def verify-staged-file () ((dir String) (file String)) (Result Unit)
+  (begin
+    (let lean (path-join dir "Check.lean"))
+    (let-ok init (init-file (string-concat lean "")))
+    (let-ok source (try-read-file file))
+    (let label (if (string-equal source (read-file "examples/generated-inc.risp")) "generated-inc" "UserModule"))
+    (let-ok built (staged-case dir (string-concat lean "") label source))
+    (let-ok pass (command "lake" (list String "env" "lean" lean)))
+    (ok (print "Lean certified the residual and checked its typed generators."))))
+
+(def staging () ((dir String)) (Result Unit)
+  (begin
+    (let lean (path-join dir "Check.lean"))
+    (let proof (string-concat lean ""))
+    (let-ok init (init-file (string-concat lean "")))
+    (let suite (list-filter (blocks (read-file "spec/risp-kernel-spec.md") "lisp")
+      (lambda ((s String)) Bool (if (starts (string-concat s "") ";; staged-accept ") (string-contains s "(staged ") #f))))
+    (let-ok count (length-is (list-len suite) 6))
+    (let root (string-concat dir ""))
+    (let output (string-concat lean ""))
+    (let-ok special (staged-case (string-concat dir "") (string-concat lean "") "slot-in-lifted-lambda"
+      "\n(staged 1 (base)\n  (emit run () U32\n    (code () U32 (invoke (lambda () U32 (splice () U32 (lift U32 42)))))))\n"))
+    (let-ok example (staged-case (string-concat dir "") (string-concat lean "") "generated-inc"
+      (read-file "examples/generated-inc.risp")))
+    (let-ok fixed (list-fold suite (ok (unit))
+      (lambda ((prior (Result Unit)) (source String)) (Result Unit)
+        (begin
+          (let-ok previous prior)
+          (let name (list-get-or (string-split source "  ") 1 ""))
+          (staged-case dir lean name source)))))
+    (let-ok generated (list-fold (list U32 1 2 3 4 5) (ok (unit))
+      (lambda ((previous (Result Unit)) (depth U32)) (Result Unit)
+        (list-fold (list String "0" "1" "4" "7") previous
+          (lambda ((prior (Result Unit)) (n String)) (Result Unit)
+            (begin (let-ok done prior) (fold-case root output depth n)))))))
+    (let-ok verified (command "lake" (list String "env" "lean" proof)))
+    (ok (print "Lean certified 28 residuals, checked their typed generators and rejected three corruptions."))))

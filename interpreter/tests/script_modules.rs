@@ -505,3 +505,26 @@ fn streaming_example_emits_records_across_file_buffers() {
     assert_eq!(success(p.cli(&["stream.risp", "array.json"])), expected);
     assert_eq!(success(native(&exe, &p.0, &["array.json"])), expected);
 }
+
+#[test]
+fn tasks_runs_only_the_current_projects_script_and_forwards_arguments() {
+    let project = Project::new();
+    let missing = project.cli(&["tasks", "build"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no tasks.risp"));
+    project.file(
+        "tasks.risp",
+        r#"(def main () ((args (List String))) U32
+             (begin (print (string-join args "|")) 7))"#,
+    );
+    let run = project.cli(&["tasks", "--dry-run", "two words", "x&y"]);
+    assert_eq!(run.status.code(), Some(7));
+    assert_eq!(run.stdout, b"--dry-run|two words|x&y\n");
+    let nested = project.file("subproject/empty", "");
+    let from_child = Command::new(env!("CARGO_BIN_EXE_risp"))
+        .arg("tasks")
+        .current_dir(nested.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&from_child.stderr).contains("no tasks.risp"));
+}

@@ -1,0 +1,192 @@
+;; Compare Rust to the Lean machine on the real residuals. Each certified
+;; return must become a strict prefix when the step bound is one smaller.
+(import "../lib.risp" command equal blocks reject)
+(import "std/test" expect)
+(import "util.risp" append-args cat after rows numeric length-is starts inspect-block)
+(export machine)
+
+(def core () ((file String) (args (List String))) (Result String)
+  (begin
+    (let-ok output (command ".lake/build/bin/coreCheck" (append-args (list String file) args)))
+    (ok (string-trim output))))
+
+(def certificate () ((file String) (args (List String)) (want String)) (Result Unit)
+  (begin
+    (let argv (list-push (append-args (list String "certify") args) "--steps"))
+    (let-ok answer (core (string-concat file "") (list-push (list-map argv (lambda ((v String)) String v)) "100000")))
+    (let height (list-get-or (string-split answer " ") 1 ""))
+    (let-ok n (numeric (string-concat height "")))
+    (let-ok positive (expect (if (is-zero n) #f #t) "zero-step return"))
+    (let-ok full (equal (string-concat answer "") (cat (list String "(return " (string-concat height "") " " want ")"))))
+    (let prev (format-u32 (add n 4294967295)))
+    (let-ok short (core (string-concat file "") (list-push (list-map argv (lambda ((v String)) String v)) (string-concat prev ""))))
+    (let-ok short-ok (equal short (cat (list String "(prefix " prev ")"))))
+    (let-ok exact (core file (list-push argv height)))
+    (equal exact answer)))
+
+(def source-of () ((label String) (location String)) (Result String)
+  (if (string-equal location "spec")
+    (begin
+      (let-ok spec (try-read-file "spec/risp-kernel-spec.md"))
+      (let name (string-concat label " "))
+      (let matching (list-filter (blocks spec "lisp")
+        (lambda ((block String)) Bool (string-contains (list-get-or (string-split block "\n") 0 "") name))))
+      (let-ok once (length-is (list-len matching) 1))
+      (ok (list-get-or matching 0 "")))
+    (if (starts (string-concat location "") "(") (ok location) (from-tagged (try-read-file location)))))
+
+(def portable () ((file String) (fields (List String))) (Result Unit)
+  (begin
+    (let-ok source (source-of (list-get-or fields 0 "") (list-get-or fields 1 "")))
+    (let want (list-get-or fields 2 ""))
+    (let args (after fields 3))
+    (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
+    (let-ok actual (command "target/debug/risp" (append-args (list String "run" (string-concat file "")) (list-map args (lambda ((v String)) String v)))))
+    (let-ok correct (equal (string-trim actual) (string-concat want "")))
+    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+    (let prepared (if (string-contains source "(staged") residual
+                      (if (string-contains source "(lf") residual source)))
+    (let-ok saved (try-write-file (string-concat file "") prepared))
+    (let-ok result (core (string-concat file "") (append-args (list String "run") (list-map args (lambda ((v String)) String v)))))
+    (let-ok agrees (equal result (string-concat want "")))
+    (certificate file args want)))
+
+(def batch () ((file String) (args (List String)) (expected (List String))) (Result Unit)
+  (begin
+    (let requests (string-concat (string-join args "\n") "\n"))
+    (let-ok reply (try-pipeline-bytes (list (List String)
+      (list String ".lake/build/bin/coreCheck" file "batch")) (bytes-from-utf8 requests)))
+    (let-ok status (length-is (list-get-or (field reply 0) 0 1) 0))
+    (let-ok actual (bytes-to-utf8 (field reply 1)))
+    (let lines (string-split (string-trim actual) "\n"))
+    (let-ok size (length-is (list-len lines) (list-len expected)))
+    (let-mut index 0)
+    (let-mut error "")
+    (for-each want expected
+      (begin
+        (let got (list-get-or lines index ""))
+        (let valid (if (string-contains want "Error:") (starts (string-concat got "") (string-concat want ""))
+                     (string-equal got want)))
+        (let checked (if valid (unit)
+          (begin (assign-root error (cat (list String (list-get-or args index "") " expected " want " got " got))) (unit))))
+        (assign-root index (add index 1))
+        (unit)))
+    (equal error "")))
+
+;; All trees of depth at most two over four leaves. Compute the right
+;; spine independently and retain the original input in the expected pair.
+(def leaves () () (List (Pair String U32))
+  (list (Pair String U32) (pair "nil" 0) (pair "(num 7)" 0) (pair "(bool #f)" 0) (pair "(sym x)" 0)))
+
+(def expand () ((trees (List (Pair String U32)))) (List (Pair String U32))
+  (begin
+    (let-mut result (leaves))
+    (for-each left (list-map trees (lambda ((t (Pair String U32))) (Pair String U32) t))
+      (for-each right (list-map trees (lambda ((t (Pair String U32))) (Pair String U32) t))
+        (begin
+          (let tree (cat (list String "(cons " (string-concat (field left 0) "") " " (field right 0) ")")))
+          (assign-root result (list-push result (pair tree (add 1 (field right 1)))))
+          (unit))))
+    result))
+
+(def family () ((file String)) (Result Unit)
+  (begin
+    (let-ok spec (try-read-file "spec/risp-interpreter-spec.md"))
+    (let modules (blocks spec "lisp"))
+    (let code (string-concat (inspect-block (list-map modules (lambda ((v String)) String v)) "(def is-cons ") (inspect-block modules "(def both-cons ")))
+    (let-ok wrote (try-write-file (string-concat file "") code))
+    (let trees (expand (expand (leaves))))
+    (let-ok count (length-is (list-len trees) 404))
+    (let-mut queries (list String))
+    (let-mut answers (list String))
+    (for-each t trees
+      (begin
+        (let value (cat (list String "(datum " (field t 0) ")")))
+        (let spine (field t 1))
+        (let bit (if (is-zero spine) "(boolean #f)" "(boolean #t)"))
+        (assign-root queries (list-push queries (string-concat "run\texchange-live\t" value)))
+        (assign-root answers (list-push answers "(datum nil)"))
+        (assign-root queries (list-push queries (string-concat "run\tsame-list\t" value)))
+        (assign-root answers (list-push answers (string-concat bit "")))
+        (assign-root queries (list-push queries (string-concat "run\tinspect-and-keep\t" value)))
+        (assign-root answers (list-push answers
+          (cat (list String "(pair " bit " (pair (word " (format-u32 spine) ") " value "))"))))
+        (unit)))
+    (let-ok observed (batch (string-concat file "") (list-map queries (lambda ((v String)) String v)) (list-map answers (lambda ((v String)) String v))))
+    (let actual queries)
+    (let expected answers)
+    (let-ok end (list-fold (list U32 1209 1210 1211) (ok (unit))
+      (lambda ((prior (Result Unit)) (n U32)) (Result Unit)
+        (begin
+          (let-ok done prior)
+          (certificate file (after (string-split (list-get-or actual n "") "\t") 1) (list-get-or expected n ""))))))
+    (ok (print "Checked 1212 ownership observations and 21 exact certificate boundaries."))))
+
+(def machine () ((dir String)) (Result Unit)
+  (begin
+    (let file (path-join dir "input.risp"))
+    (let-ok curated (rows "calls.jsonl" 18
+      (lambda ((row (List String))) (Result Unit) (portable file row))))
+    (let-ok trees (family (path-join dir "library.risp")))
+    (replay (path-join dir "fuel.risp"))))
+
+(def at-height () ((file String) (source String) (name String) (argument String) (answer String)
+                   (height U32) (k U32)) (Result Unit)
+  (if (i64-ge (u32-to-i64 k) (u32-to-i64 (add height 3))) (ok (unit))
+    (begin
+      (let low (i64-lt (u32-to-i64 k) (u32-to-i64 height)))
+      (let request (string-join (list String "replay" (string-concat name "")
+                            (string-concat argument "") (format-u32 k)) "\t"))
+      (let expected (if low "StaticError:" (cat (list String "(word " (string-concat answer "") ")"))))
+      (let-ok independent (batch (string-concat file "") (list String request) (list String expected)))
+      (let statement (cat (list String "\n(lf (theorem observed (Returns (core " (string-concat name "")
+                            ") " (string-concat argument "") " " (string-concat answer "") ") (by-run "
+                            (string-concat name "") " " (string-concat argument "") " " (format-u32 k) ")))")))
+      (let proof (string-concat file ".proof.risp"))
+      (let-ok wrote (try-write-file (string-concat proof "") (string-concat source statement)))
+      (let-ok checked (if low (reject "target/debug/risp" (list String "check" proof) "StaticError")
+         (begin (let-ok ready (command "target/debug/risp" (list String "check" proof))) (ok (unit)))))
+      (at-height file source name argument answer height (add k 1)))))
+
+(def heights () ((file String) (source String) (data String)) (Result Unit)
+  (begin
+    (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
+    (let-ok prepare (if (string-contains source "(staged")
+      (begin
+        (let-ok ordinary (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+        (from-tagged (try-write-file (string-concat file "") ordinary))) (ok (unit))))
+    (let-ok doc (json-parse data))
+    (let-ok cases (from-checked (json-as-array doc) "missing replay table"))
+    (list-fold cases (ok (unit))
+      (lambda ((prior (Result Unit)) (item Json)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let-ok row (from-checked (json-as-array item) "invalid replay witness"))
+          (let-ok n (from-checked (json-as-string (list-get-or row 0 (json-null))) "missing function"))
+          (let-ok input (from-checked (json-as-number (list-get-or row 1 (json-null))) "missing input"))
+          (let-ok out (from-checked (json-as-number (list-get-or row 2 (json-null))) "missing output"))
+          (let-ok bound (from-checked (json-as-number (list-get-or row 3 (json-null))) "missing bound"))
+          (let-ok size (numeric bound))
+          (at-height file source n input out size 0))))))
+
+(def replay () ((file String)) (Result Unit)
+  (begin
+    (let spec (blocks (read-file "risp-replay-fuel.md") "lisp"))
+    (let witnesses (cat (list String
+      "[[\"id\",7,7,2],[\"inc\",7,8,3],[\"nested\",7,9,5],[\"indirect\",7,8,4],"
+      "[\"flat\",7,7,4],[\"choose\",0,7,4],[\"choose\",1,12,5],[\"discard\",7,7,4],"
+      "[\"tagged\",7,7,4],[\"borrowed\",7,7,5],[\"via-word\",7,7,6]]")))
+    (let-ok base (heights (string-concat file "") (list-get-or spec 0 "") witnesses))
+    (let-ok staged (heights (string-concat file "") (list-get-or spec 1 "") "[[\"inc\",7,8,4]]"))
+    (let-ok extra (heights (string-concat file "") (read-file "fuel/extra.risp") (read-file "fuel/extra.json")))
+    (let-ok negative (batch file (list String
+      "replay\tforever\t7\t0" "replay\tforever\t7\t1" "replay\tforever\t7\t7"
+      "replay\tforever\t7\t25" "replay\tforever\t7\t100"
+      "certify\tforever\t--steps\t255\t(word 7)" "certify\tmissing\t--steps\t0"
+      "certify\tforever\t--steps\t0\t(boolean #t)" "run\tforever\t--steps\t0\t(word 7)"
+      "run\tforever\t--steps\t255\t(word 7)" "run\tforever\t--steps\t0\t(boolean #t)"
+      "run\tmissing\t--steps\t0")
+      (list String "StaticError:" "StaticError:" "StaticError:" "StaticError:" "StaticError:"
+        "(prefix 255)" "InterfaceError:" "InterfaceError:" "Limit(runtime)" "Limit(runtime)"
+        "InterfaceError:" "InterfaceError:")))
+    (ok (print "Rust and Lean agreed at all LF replay bounds and recursive limits."))))

@@ -1,0 +1,4 @@
+Risp can run a script or build a native program.
+Check its effects before running it.
+Test the pure functions with small examples.
+Then try the same input both ways.

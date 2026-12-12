@@ -1,0 +1,24 @@
+(def main () ((source String) (dest String)) Unit
+  (begin
+    (let count U32
+      ((inst relay String U32) (reader source)
+        (cont ((text String)) U32 (begin (write-file dest text) 1))))
+    (let summary String
+      (invoke (fn-val relay U32 String) (counter count)
+        (cont ((n U32)) String (string-concat "saved: " (format-u32 n)))))
+    (print summary)))
+
+(def relay ((A) (R)) ((f (Fn ((Cont A R)) R)) (k (Cont A R))) R
+  (invoke f k))
+
+(def reader () ((path String)) (Fn ((Cont String U32)) U32)
+  (begin
+    (let signal (Pair Bool (Pair Bool String)) (try-signal-pending))
+    (if (field (field signal 1) 0)
+        (lambda ((k (Cont String U32))) U32 (resume k (read-file path)))
+        (fn-val read-input))))
+
+(def read-input () ((k (Cont String U32))) U32 (resume k (read-line)))
+
+(def counter () ((count U32)) (Fn ((Cont U32 String)) String)
+  (lambda ((k (Cont U32 String))) String (resume k count)))

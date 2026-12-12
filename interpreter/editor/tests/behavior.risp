@@ -1,0 +1,66 @@
+;; Executable acceptance scenarios. Given describes the actual editor state,
+;; When uses the production controller, Then compares the ordered requests.
+(import "../editor.risp" editor-action)
+(import "std/test" expect)
+
+(def given () ((dirty Bool) (running Bool) (input-open Bool)) (Pair Bool (Pair Bool Bool))
+  (pair dirty (pair running input-open)))
+
+(def when-action () ((state (Pair Bool (Pair Bool Bool))) (action String)) String
+  (string-join (editor-action action (field state 0)
+                    (field (field state 1) 0) (field (field state 1) 1)) " "))
+
+(def then-requests () ((actual String) (expected String) (message String)) (Result Unit)
+  (expect (string-equal (string-concat actual "") (string-concat expected ""))
+          (string-concat message (string-concat "\nexpected " (string-concat expected
+            (string-concat "\nreceived " actual))))))
+
+(def test-check-keeps-the-live-session-and-unsaved-text () () (Result Unit)
+  (begin
+    (let draft (given #t #t #t))
+    (let actions (when-action draft "check"))
+    (then-requests actions "start-review" "Check must leave both panes intact")))
+
+(def test-edit-invalidates-the-previous-review () () (Result Unit)
+  (begin
+    (let draft (given #t #t #t))
+    (let actions (when-action draft "changed"))
+    (then-requests actions "refresh-review refresh-title" "A stale review must disappear on edit")))
+
+(def test-dismiss-review-keeps-the-program-running () () (Result Unit)
+  (begin
+    (let active (given #f #t #t))
+    (let actions (when-action active "hide-review"))
+    (then-requests actions "hide-review" "Dismissing a check must keep the REPL")))
+
+(def test-full-access-needs-permission-before-stopping-the-old-session () () (Result Unit)
+  (begin
+    (let active (given #t #t #t))
+    (let actions (when-action active "run-full"))
+    (then-requests actions "confirm-access stop-session clear-interactions start-full-session"
+                   "Cancel must keep the old session, transcript and unsaved edits")))
+
+(def test-next-run-always-returns-to-restricted-access () () (Result Unit)
+  (begin
+    (let active (given #f #t #f))
+    (let actions (when-action active "run"))
+    (then-requests actions "stop-session clear-interactions start-session"
+                   "Full access must never become the default")))
+
+(def test-full-access-from-idle-still-prompts () () (Result Unit)
+  (begin
+    (let idle (given #f #f #f))
+    (let actions (when-action idle "run-full"))
+    (then-requests actions "confirm-access clear-interactions start-full-session"
+                   "A clean document grants no permissions")))
+
+(def test-inspections-dont-run-the-document () () (Result Unit)
+  (begin
+    (let draft (given #t #t #t))
+    (let-ok deps (then-requests (when-action draft "modules") "inspect" "Show imports"))
+    (let-ok gen (then-requests (when-action draft "stages") "inspect" "Show intermediate code"))
+    (let-ok jump (then-requests (when-action draft "definition") "inspect" "Resolve this name"))
+    (let-ok back (then-requests (when-action draft "back") "go-back" "Return to use"))
+    (let-ok math (then-requests (when-action draft "math") "inspect" "Show formulas"))
+    (let-ok combo (then-requests (when-action draft "math category") "" "Only one view at a time"))
+    (then-requests (when-action draft "math unknown") "" "Only supported commands")))

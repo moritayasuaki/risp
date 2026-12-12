@@ -1,6 +1,46 @@
 name = "risp"
 version = "0.1.0"
-defaultTargets = ["RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+defaultTargets = ["EditorSafety", "TypeSoundness", "SoundScalar", "SoundExample", "ContUse", "ContinuationIO", "ContinuationForward", "ContinuationPoly", "ContLinearity", "ContFront", "ContArtifact", "contCheck", "RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFFileWrite", "LFFileWriteFactory", "LFFileWriteExample", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+
+[[lean_lib]]
+name = "SoundBase"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundStore"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundCalls"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundPaths"
+srcDir = "ownership"
+
+[[lean_lib]]
+name = "SoundEval"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundDepth"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundArguments"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "SoundScalar"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "TypeSoundness"
+srcDir = "kernel/lean"
+
+[[lean_lib]]
+name = "SoundExample"
+srcDir = "examples"
 
 [[lean_lib]]
 name = "Lookup"
@@ -119,6 +159,19 @@ name = "LFAffine"
 srcDir = "lf"
 
 [[lean_lib]]
+name = "LFFileWriteExample"
+srcDir = "lf"
+needs = ["fileWriteExampleSource"]
+
+[[input_file]]
+name = "fileWriteExampleSource"
+path = "lf/file-write.risp"
+
+[[lean_lib]]
+name = "LFFileWrite"
+srcDir = "lf"
+
+[[lean_lib]]
 name = "LFWriteContract"
 srcDir = "lf"
 needs = ["writeContractSource"]
@@ -131,6 +184,10 @@ needs = ["factorySource"]
 [[input_file]]
 name = "writeContractSource"
 path = "lf/write-text.risp"
+
+[[lean_lib]]
+name = "LFFileWriteFactory"
+srcDir = "lf"
 
 [[lean_lib]]
 name = "LFConversion"
@@ -523,3 +580,107 @@ needs = ["backupPolicySource"]
 [[input_file]]
 name = "backupPolicySource"
 path = "examples/backup-policy.risp"
+
+
+[[lean_lib]]
+name = "ContLinearity"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContFront"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContData"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContinuationIO"
+srcDir = "examples"
+needs = ["continuationSource"]
+
+[[input_file]]
+name = "continuationSource"
+path = "examples/continuation-io.risp"
+
+[[lean_lib]]
+name = "ContinuationForward"
+srcDir = "examples"
+needs = ["continuationRelaySource"]
+
+[[input_file]]
+name = "continuationRelaySource"
+path = "examples/continuation-relay.risp"
+
+[[lean_lib]]
+name = "ContSubstitution"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContPoly"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContinuationPoly"
+srcDir = "examples"
+needs = ["continuationPolyRelaySource"]
+
+[[input_file]]
+name = "continuationPolyRelaySource"
+path = "examples/continuation-poly-relay.risp"
+
+[[lean_lib]]
+name = "ContArtifact"
+srcDir = "compiler/lean"
+
+[[lean_exe]]
+name = "contCheck"
+root = "ContCheck"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "ContUse"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "EditorBudget"
+srcDir = "interpreter/lean"
+needs = ["editorLimitSource"]
+
+[[input_file]]
+name = "editorLimitSource"
+path = "interpreter/src/repl/limits.rs"
+
+[[lean_lib]]
+name = "EditorConsole"
+srcDir = "interpreter/lean"
+
+[[lean_lib]]
+name = "EditorConsoleSource"
+srcDir = "interpreter/lean"
+needs = ["editorConsoleSource"]
+
+[[input_file]]
+name = "editorConsoleSource"
+path = "interpreter/src/repl/console.rs"
+
+[[lean_lib]]
+name = "EditorLaunch"
+srcDir = "interpreter/lean"
+needs = ["editorControllerSource"]
+
+[[input_file]]
+name = "editorControllerSource"
+path = "interpreter/editor/editor.risp"
+
+[[lean_lib]]
+name = "EditorFilter"
+srcDir = "interpreter/lean"
+
+[[lean_lib]]
+name = "EditorFilterImage"
+srcDir = "interpreter/lean"
+
+[[lean_lib]]
+name = "EditorSafety"
+srcDir = "interpreter/lean"

@@ -1,0 +1,41 @@
+;; Generate imports from the current Lake manifest. Unknown library syntax
+;; must fail the audit rather than silently removing a library from its scope.
+(import "lib.risp" command with-scratch contains)
+(import "std/test" expect)
+(export main)
+
+(def libraries () ((config String)) (Result (List String))
+  (begin
+    (let-mut first #t)
+    (let-mut names (list String))
+    (for-each part (string-split config "[[lean_lib]]")
+      (if first (begin (assign-root first #f) (unit))
+        (begin
+          (let line (list-get-or (string-split (string-trim part) "\n") 0 ""))
+          (let fields (string-split line "\""))
+          (let name (list-get-or fields 1 ""))
+          (let valid (regex-test "^[a-zA-Z][a-zA-Z0-9_.]*$" (string-concat name "")))
+          (let header (string-equal (string-trim (list-get-or fields 0 "")) "name ="))
+          (assign-root names (list-push names (if (if header (field (field valid 1) 0) #f) name "")))
+          (unit))))
+    (let invalid (list-filter names (lambda ((name String)) Bool (string-equal name ""))))
+    (if (if (is-zero (list-len names)) #f (is-zero (list-len invalid))) (ok names)
+      (err (List String) "cannot enumerate every lean_lib in lakefile.toml"))))
+
+(def audit () ((dir String)) (Result Unit)
+  (begin
+    (let-ok config (try-read-file "lakefile.toml"))
+    (let-ok names (libraries config))
+    (let args (list-fold names (list String "build")
+      (lambda ((xs (List String)) (s String)) (List String) (list-push xs s))))
+    (let-ok built (command "lake" args))
+    (let imports (list-map names (lambda ((name String)) String (string-concat "import " name))))
+    (let-ok body (try-read-file "tools/verify/Audit.lean.in"))
+    (let file (path-join dir "Audit.lean"))
+    (let-ok saved (try-write-file (string-concat file "")
+      (string-join (list String "import Lean" (string-join imports "\n") body) "\n")))
+    (let-ok report (command "lake" (list String "env" "lean" file)))
+    (let-ok counted (contains (string-concat report "") "compiled theorem and axiom declarations"))
+    (ok (print (string-trim report)))))
+
+(def main () () (Result Unit) (with-scratch (fn-val audit)))

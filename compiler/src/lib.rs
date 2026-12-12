@@ -55,7 +55,11 @@ fn host_method(op: &str) -> Option<&'static str> {
 }
 
 fn invalid(message: &str) -> Error {
-    Error::new(Kind::RuntimeFault, 0, format!("invalid compiler IR: {}", message))
+    Error::new(
+        Kind::RuntimeFault,
+        0,
+        format!("invalid compiler IR: {}", message),
+    )
 }
 
 fn place(p: &Place) -> String {
@@ -164,6 +168,7 @@ struct Emitter<'a> {
     host_io: bool,
     restricted_sites: bool,
     closures: bool,
+    continuations: bool,
     collections: bool,
     record_streams: bool,
 }
@@ -188,14 +193,16 @@ impl<'a> Emitter<'a> {
             generics: &[],
             next_temp: 0,
             closures: module.uses_closures(),
+            continuations: module.uses_continuations(),
             collections: module.uses_collections(),
             record_streams: false,
             restricted_sites: false,
-            host_io: module.uses_host_extension()
-                && module
-                    .functions()
-                    .keys()
-                    .any(|name| module.may_perform_io(name)),
+            host_io: module.uses_continuations()
+                || (module.uses_host_extension()
+                    && module
+                        .functions()
+                        .keys()
+                        .any(|name| module.may_perform_io(name))),
         }
     }
 
@@ -222,11 +229,12 @@ impl<'a> Emitter<'a> {
             Type::List(t) => format!("Vec<{}>", self.ty(t)?),
             Type::Map(t) => format!("std::collections::BTreeMap<String, {}>", self.ty(t)?),
             Type::Pair(a, b) => format!("({}, {})", self.ty(a)?, self.ty(b)?),
+            Type::Cont(a, r) => format!("Continuation<{}, {}>", self.ty(a)?, self.ty(r)?),
             Type::Fn(inputs, r) => {
                 let params = inputs.iter().map(|t| self.ty(t)).collect::<Result<_>>()?;
                 let signature = format!(
                     "({}) -> {}",
-                    self.with_host(params, "&mut dyn HostIo"),
+                    self.with_host(params, self.host_ty()),
                     self.result_ty(self.ty(r)?)
                 );
                 if self.closures {
@@ -253,6 +261,28 @@ impl<'a> Emitter<'a> {
             parts.push(host.to_owned());
         }
         parts.join(", ")
+    }
+
+    fn host_ty(&self) -> &'static str {
+        if self.continuations {
+            "&mut ControlRun<'_>"
+        } else {
+            "&mut dyn HostIo"
+        }
+    }
+
+    fn io_receiver(&self) -> &'static str {
+        if self.continuations {
+            "host.io"
+        } else {
+            "host"
+        }
+    }
+
+    fn start_control(&self, source: &mut String) {
+        if self.continuations {
+            source.push_str("    let host = &mut ControlRun::new(host);\n");
+        }
     }
 
     fn result_ty(&self, ty: String) -> String {
@@ -355,7 +385,7 @@ impl<'a> Emitter<'a> {
             "\nfn {}{}({}) -> {} {{\n    {}\n}}\n",
             self.item(name, &[])?,
             generics,
-            self.with_host(params, "host: &mut dyn HostIo"),
+            self.with_host(params, &format!("host: {}", self.host_ty())),
             self.result_ty(self.ty(&sig.result)?),
             body
         ))
@@ -367,7 +397,7 @@ impl<'a> Emitter<'a> {
 
     fn request_site(&self, offset: usize) -> String {
         if self.restricted_sites {
-            format!("host.set_request_site({offset}); ")
+            format!("{}.set_request_site({offset}); ", self.io_receiver())
         } else {
             String::new()
         }
@@ -403,8 +433,9 @@ impl<'a> Emitter<'a> {
                 format!("risp_io(result, {op:?}, {offset})?")
             };
             let site = self.request_site(offset);
+            let io = self.io_receiver();
             return Ok(format!(
-                "{{ let p = {path}; let f = {callback}; {site}let file = host.open_read(&p); let result = record_stream::visit(file, record_stream::Records::{next}, |row| -> std::io::Result<bool> {{ {body} }})?; {finish} }}"
+                "{{ let p = {path}; let f = {callback}; {site}let file = {io}.open_read(&p); let result = record_stream::visit(file, record_stream::Records::{next}, |row| -> std::io::Result<bool> {{ {body} }})?; {finish} }}"
             ));
         }
         if let Some(method) = host_method(op) {
@@ -420,7 +451,7 @@ impl<'a> Emitter<'a> {
             if method == "sqlite_transport" {
                 args.push("service_codec::SQLITE_REQUEST".into());
             }
-            let method_call = format!("host.{method}({})", args.join(", "));
+            let method_call = format!("{}.{method}({})", self.io_receiver(), args.join(", "));
             bindings.push_str(&self.request_site(offset));
             let optional = matches!(method, "next_line" | "env_get");
             let call = if op.starts_with("try-") {
@@ -580,30 +611,41 @@ impl<'a> Emitter<'a> {
                 format!("{{ let {tmp}: {} = {value}; {tmp} }}", self.ty(&e.ty)?)
             }
             ExprNode::Closure(name, saved) => {
-                let Type::Fn(params, _) = &e.ty else {
-                    return Err(invalid("closure needs Fn type"));
+                let (arity, once) = match &e.ty {
+                    Type::Fn(params, _) => (params.len(), false),
+                    Type::Cont(_, _) => (1, true),
+                    _ => return Err(invalid("closure needs a function or continuation type")),
                 };
                 let mut bindings = String::new();
                 let mut passed = Vec::new();
                 for (i, cell) in saved.iter().enumerate() {
                     write!(bindings, "let c{i} = {}; ", self.expr(cell)?).unwrap();
-                    passed.push(format!("c{i}.clone()"));
+                    passed.push(if once {
+                        format!("c{i}")
+                    } else {
+                        format!("c{i}.clone()")
+                    });
                 }
-                let formals = (0..params.len())
-                    .map(|i| format!("a{i}"))
-                    .collect::<Vec<_>>();
+                let formals = (0..arity).map(|i| format!("a{i}")).collect::<Vec<_>>();
                 passed.extend(formals.iter().cloned());
                 let args = self.with_host(passed, "host");
                 let formals = self.with_host(formals, "host");
                 let tmp = self.temp();
                 let ty = self.ty(&e.ty)?;
                 let target = self.item(name, &[])?;
-                format!(
-                    "{{ {bindings}let {tmp}: {ty} = std::rc::Rc::new(move |{formals}| {target}({args})); {tmp} }}"
-                )
+                let body = format!("move |{formals}| {target}({args})");
+                let value = if once {
+                    format!("Continuation::new({body}, host)?")
+                } else {
+                    format!("std::rc::Rc::new({body})")
+                };
+                format!("{{ {bindings}let {tmp}: {ty} = {value}; {tmp} }}")
             }
             ExprNode::Invoke(f, xs) => {
-                let callee = format!("({})", self.expr(f)?);
+                let mut callee = format!("({})", self.expr(f)?);
+                if matches!(f.ty, Type::Cont(..)) {
+                    callee.push_str(".resume");
+                }
                 let args = self.exprs(xs)?;
                 self.call(&callee, args)
             }
@@ -777,6 +819,9 @@ impl<'a> Emitter<'a> {
             source.push_str(HOST_IO);
             source.push_str("\n}\nuse risp_host::HostIo;\n");
             source.push_str(include_str!("io.in"));
+            if self.continuations {
+                source.push_str(include_str!("continuation.in"));
+            }
         }
         for (name, view) in m.views() {
             source.push_str(&self.view(name, view)?);
@@ -871,6 +916,7 @@ pub fn emit_call(m: &Ready, name: &str, ts: &[Type], args: &[Value]) -> Result<S
     source.push_str("\nfn run() -> std::io::Result<()> {\n");
     if emitter.host_io {
         append_process_host(&mut source, m, name);
+        emitter.start_control(&mut source);
     }
     let mut actuals = Vec::new();
     for (i, (arg, param)) in args

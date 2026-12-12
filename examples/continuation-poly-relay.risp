@@ -1,0 +1,2 @@
+(def relay ((A) (R)) ((f (Fn ((Cont A R)) R)) (k (Cont A R))) R
+  (invoke f k))

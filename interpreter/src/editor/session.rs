@@ -3,13 +3,22 @@ use risp_interpreter::ProcessHost;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Restricted,
+    Full,
+    Check,
+    Inspect(&'static str, usize),
+}
+
 pub(super) struct Session {
+    pub(super) purpose: Purpose,
     child: Child,
     reaped: bool,
-    input: Option<Sender<String>>,
+    input: Option<SyncSender<String>>,
     output: Receiver<String>,
     // ProcessHost owns and removes the private snapshot once the child is reaped.
     _snapshot: ProcessHost,
@@ -63,17 +72,38 @@ impl Session {
         document: &Path,
         snapshot: &str,
         owner: ProcessHost,
+        purpose: Purpose,
     ) -> io::Result<Self> {
         let mut cmd = Command::new(exe);
-        cmd.args(["repl", "--editor-buffer"])
+        let mode = match purpose {
+            Purpose::Restricted => "--editor-buffer",
+            Purpose::Full => "--trusted-editor-buffer",
+            Purpose::Check => "--check-editor-buffer",
+            Purpose::Inspect(..) => "--inspect-editor-buffer",
+        };
+        let interactive = matches!(purpose, Purpose::Restricted | Purpose::Full);
+        cmd.args(["repl", mode])
             .arg(document)
             .arg(snapshot)
-            .current_dir(
+            .stdin(if interactive {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        if let Purpose::Inspect(mode, cursor) = purpose {
+            cmd.arg(mode).arg(cursor.to_string());
+        }
+        if purpose == Purpose::Full {
+            cmd.current_dir(
                 document
                     .parent()
                     .ok_or_else(|| io::Error::other("missing document directory"))?,
-            )
-            .stdin(Stdio::piped());
+            );
+        } else {
+            cmd.env_clear();
+            #[cfg(unix)]
+            cmd.current_dir("/");
+        }
         let (events, output) = mpsc::sync_channel(32);
         #[cfg(unix)]
         let stream = {
@@ -98,19 +128,22 @@ impl Session {
             thread::spawn(move || read_output(err, errors));
             thread::spawn(move || read_output(out, events));
         }
-        let (input, receiver) = mpsc::channel::<String>();
-        let mut stdin = child.stdin.take().unwrap();
-        thread::spawn(move || {
-            for text in receiver {
-                if stdin.write_all(text.as_bytes()).is_err() {
-                    break;
+        let input = child.stdin.take().map(|mut stdin| {
+            let (input, receiver) = mpsc::sync_channel::<String>(16);
+            thread::spawn(move || {
+                for text in receiver {
+                    if stdin.write_all(text.as_bytes()).is_err() {
+                        break;
+                    }
                 }
-            }
+            });
+            input
         });
         Ok(Self {
+            purpose,
             child,
             reaped: false,
-            input: Some(input),
+            input,
             output,
             _snapshot: owner,
         })
@@ -120,8 +153,13 @@ impl Session {
         self.input
             .as_ref()
             .ok_or_else(|| io::Error::other("input is closed"))?
-            .send(text)
-            .map_err(|_| io::Error::other("session has ended"))
+            .try_send(text)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::other("Session input is busy. Try again.")
+                }
+                mpsc::TrySendError::Disconnected(_) => io::Error::other("session has ended"),
+            })
     }
     pub(super) fn accepting(&self) -> bool {
         self.input.is_some()

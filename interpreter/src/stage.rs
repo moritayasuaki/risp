@@ -4,7 +4,7 @@ use risp_kernel::{identifier, Kind, Node, Result, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SCALARS: &[&str] = &["Unit", "Bool", "U32", "Symbol"];
-const RESERVED: &str = "staged base emit Code code splice lift glet fold-u32 def view Unit Bool U32 I64 F64 Date Symbol String print eprint read-line next-line read-file write-file signal-pending Datum Json Bytes Copy Pair Result match-result let-ok from-tagged from-checked List Map for-each Fn mut ref ref-mut project field if begin let let-mut borrow assign-root replace-place write-ref touch drop shared unique via share reborrow unit symbol quote pair cons add is-zero symbol-equal bool->datum u32->datum symbol->datum lambda invoke load fn-val inst match-datum match-ref nil bool num sym";
+const RESERVED: &str = "staged base emit Code code splice lift glet fold-u32 def view Unit Bool U32 I64 F64 Date Symbol String print eprint read-line next-line read-file write-file signal-pending Datum Json Bytes Copy Pair Result match-result let-ok from-tagged from-checked List Map for-each Fn Cont mut ref ref-mut project field if begin let let-mut borrow assign-root replace-place write-ref touch drop shared unique via share reborrow unit symbol quote pair cons add is-zero symbol-equal bool->datum u32->datum symbol->datum lambda invoke cont resume load fn-val inst match-datum match-ref nil bool num sym";
 
 type Scope = BTreeMap<String, String>;
 type Env = BTreeMap<String, Value>;
@@ -58,7 +58,7 @@ fn check_type(t: &Tree, remaining: usize) -> Result<()> {
             [op, item] if remaining == 0 && matches!(op.atom()?, "List" | "Map" | "Result") => {
                 check_type(item, 0)
             }
-            [op, a, b] if remaining == 0 && op.atom()? == "Pair" => {
+            [op, a, b] if remaining == 0 && matches!(op.atom()?, "Pair" | "Cont") => {
                 check_type(a, 0)?;
                 check_type(b, 0)
             }
@@ -607,42 +607,57 @@ pub(crate) fn check(t: &Tree) -> Result<Checked<'_>> {
     })
 }
 
+impl Build {
+    fn reachable(&self, active: &[usize]) -> BTreeSet<usize> {
+        // Edges point backward in allocation order; scan reachable packages once.
+        let mut reachable: BTreeSet<usize> = active.iter().copied().collect();
+        for (id, p) in self.packages.iter().enumerate().rev() {
+            if reachable.contains(&id) {
+                let mut refs = BTreeSet::new();
+                names(&p.body, &mut refs);
+                reachable.extend(refs.iter().filter_map(|s| self.slots.get(s)));
+            }
+        }
+        reachable
+    }
+}
+
 impl Checked<'_> {
-    pub(crate) fn build(self) -> Result<Image> {
-        let Checked {
-            build: mut b,
-            items,
-            exports,
-            public,
-        } = self;
-        let mut origins = crate::item_origins(items)?;
+    // The observer borrows each completed stage. Ordinary builds never copy,
+    // render or retain intermediate traces.
+    fn generate(&mut self, mut observe: impl FnMut(usize, &Self, &[usize])) -> Result<Vec<usize>> {
         let mut active = vec![];
-        for e in &exports {
+        for e in &self.exports {
             let g = e.generator;
-            let Value::Package(id) = b.eval(g, &Env::new())? else {
+            let Value::Package(id) = self.build.eval(g, &Env::new())? else {
                 return Err(front(g));
             };
             active.push(id);
         }
-        for _ in 1..b.depth {
+        observe(1, self, &active);
+        for stage in 2..=self.build.depth {
             for id in &mut active {
-                let Value::Package(next) = b.apply(*id, vec![])? else {
-                    return Err(front(&b.packages[*id].body));
+                let Value::Package(next) = self.build.apply(*id, vec![])? else {
+                    return Err(front(&self.build.packages[*id].body));
                 };
                 *id = next;
             }
+            observe(stage, self, &active);
         }
-        // Edges point backward in allocation order; scan reachable packages once.
-        let mut reachable: BTreeSet<usize> = active.iter().copied().collect();
-        for (id, p) in b.packages.iter().enumerate().rev() {
-            if reachable.contains(&id) {
-                let mut refs = BTreeSet::new();
-                names(&p.body, &mut refs);
-                reachable.extend(refs.iter().filter_map(|s| b.slots.get(s)));
-            }
-        }
+        Ok(active)
+    }
+
+    pub(crate) fn build(mut self) -> Result<Image> {
+        let mut origins = crate::item_origins(self.items)?;
+        let active = self.generate(|_, _, _| {})?;
+        let Checked {
+            build: b,
+            items,
+            exports,
+            public,
+        } = self;
         let mut residual = items.to_vec();
-        for id in reachable {
+        for id in b.reachable(&active) {
             let p = &b.packages[id];
             let mut origin = p.origin.clone();
             slot_origins(&p.body, &b.slots, &mut origin.calls);
@@ -673,6 +688,54 @@ impl Checked<'_> {
             origins,
         })
     }
+}
+
+/// Show closed packages as code, preserving each private slot reference.
+/// Only an explicit editor request runs this path. No runtime entry is called.
+pub(crate) fn inspect(t: &Tree) -> Result<String> {
+    const MAX_TRACE: usize = 255 * 1024;
+    let mut report = String::new();
+    let mut truncated = false;
+    check(t)?.generate(|stage, checked, active| {
+        if truncated {
+            return;
+        }
+        let b = &checked.build;
+        let mut append = |text: &str| {
+            if text.len() > MAX_TRACE - report.len() {
+                truncated = true;
+                return false;
+            }
+            report.push_str(text);
+            true
+        };
+        if !append(&format!("Stage {stage}\n")) {
+            return;
+        }
+        for (export, &id) in checked.exports.iter().zip(active) {
+            if !append(&format!("  {} → {}\n", export.name, b.packages[id].name)) {
+                return;
+            }
+        }
+        for id in b.reachable(active) {
+            let p = &b.packages[id];
+            if !append(&format!(
+                "\n{} · {}\n(code {} {} {})\n",
+                p.name,
+                p.origin.kind,
+                show(&p.params),
+                show(&p.result),
+                show(&p.body)
+            )) {
+                return;
+            }
+        }
+        append("\n");
+    })?;
+    if truncated {
+        report.push_str("\n… Stage trace truncated.\n");
+    }
+    Ok(report)
 }
 
 fn slot_origins(t: &Tree, slots: &BTreeMap<String, usize>, out: &mut Vec<(String, usize, usize)>) {
@@ -721,5 +784,68 @@ fn check_core_names(t: &Tree) -> Result<()> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod inspection {
+    use super::*;
+
+    fn trace(source: &str) -> Result<String> {
+        inspect(&risp_kernel::read(source)?[0])
+    }
+
+    #[test]
+    fn a_single_stage_shows_the_same_hygienic_slots_as_the_residual_program() {
+        let source = include_str!("../../examples/generated-inc.risp");
+        let report = trace(source).unwrap();
+        let ready = crate::prepare(source).unwrap();
+        let slot = |kind| {
+            &ready
+                .origins()
+                .iter()
+                .find(|o| o.kind == kind)
+                .unwrap()
+                .name
+        };
+        assert!(report.starts_with("Stage 1\n"), "{report}");
+        assert!(report.contains(&format!("inc → {}", slot("template"))));
+        assert!(report.contains("(code () U32 1)"));
+        let body = format!("(add x ({}))", slot("lift"));
+        assert!(report.contains(&body) && ready.residual().contains(&body));
+        assert!(!report.contains("(splice") && !report.contains("theorem"));
+    }
+
+    #[test]
+    fn every_stage_includes_active_exports_and_only_reachable_packages() {
+        let source = "(staged 2 (base)
+            (emit next () U32 (code () (Code () U32)
+                (glet unused (Code () U32) (lift U32 9876)
+                    (code () U32 (splice () U32 (lift U32 (add 2 3)))))))
+            (emit zero () U32 (code () (Code () U32) (lift U32 0))))";
+        let report = trace(source).unwrap();
+        let (first, last) = report.split_once("Stage 2\n").unwrap();
+        for step in [first, last] {
+            assert!(step.contains("next →") && step.contains("zero →"), "{step}");
+        }
+        assert!(first.contains("(splice () U32 (lift U32 (add 2 3)))"));
+        assert!(last.contains("(code () U32 5)") && last.contains("(code () U32 0)"));
+        assert!(!last.contains("9876") && !last.contains("splice"));
+    }
+
+    #[test]
+    fn an_invalid_generator_fails_before_showing_any_packages() {
+        let bad = "(staged 1 (base) (emit f () U32 (lift U32 #f)))";
+        assert_eq!(trace(bad).unwrap_err().kind, Kind::StaticError);
+    }
+
+    #[test]
+    fn an_oversized_trace_ends_with_a_notice_at_a_package_boundary() {
+        let literal = "雪".repeat(90_000);
+        let source =
+            format!(r#"(staged 1 (base) (emit text () String (code () String "{literal}")))"#);
+        let report = trace(&source).unwrap();
+        assert!(report.len() < 256 * 1024);
+        assert!(report.contains("trace truncated") && !report.contains("雪"));
     }
 }

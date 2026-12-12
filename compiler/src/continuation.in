@@ -1,0 +1,34 @@
+
+// One context per top-level invocation, shared by ordinary calls, callbacks and resumes.
+struct ControlRun<'a> {
+    io: &'a mut dyn HostIo,
+    next: u64,
+}
+
+impl<'a> ControlRun<'a> {
+    fn new(io: &'a mut dyn HostIo) -> Self {
+        Self { io, next: 0 }
+    }
+}
+
+struct Continuation<A, R> {
+    id: u64,
+    body: Box<dyn FnOnce(A, &mut ControlRun<'_>) -> std::io::Result<R>>,
+}
+
+impl<A, R> Continuation<A, R> {
+    fn new(
+        body: impl FnOnce(A, &mut ControlRun<'_>) -> std::io::Result<R> + 'static,
+        run: &mut ControlRun<'_>,
+    ) -> std::io::Result<Self> {
+        let id = run.next;
+        run.next = id.checked_add(1).ok_or_else(|| std::io::Error::other("continuation identifier exhausted"))?;
+        run.io.control_event(risp_host::ControlEvent::Create(id));
+        Ok(Self { id, body: Box::new(body) })
+    }
+
+    fn resume(self, arg: A, run: &mut ControlRun<'_>) -> std::io::Result<R> {
+        run.io.control_event(risp_host::ControlEvent::Resume(self.id));
+        (self.body)(arg, run)
+    }
+}

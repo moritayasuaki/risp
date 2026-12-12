@@ -1,0 +1,85 @@
+(import "plan.risp" plan)
+(export run-tasks)
+
+(def emit () ((values (List String))) Unit
+  (print (json-stringify (json-array
+    (list-map values (lambda ((value String)) Json (json-string value)))))))
+
+(def preview () ((name String) (program String) (args (List String))) Unit
+  (emit (list-fold args (list String name program)
+    (lambda ((row (List String)) (arg String)) (List String) (list-push row arg)))))
+
+(def launch () ((name String) (program String) (args (List String)) (out String) (timeout U32))
+    (Result (Pair U32 (Pair String String)))
+  (begin
+    (let-ok ready (if (string-equal out "") (ok (unit)) (from-tagged (try-make-dir out))))
+    (from-tagged (try-run-process-with program args "" (map-empty String) timeout))))
+
+(def run-step () ((name String) (program String) (args (List String))
+                  (out String) (timeout U32) (events Bool)) (Result Unit)
+  (begin
+    (let started (if events (emit (list String "start" (string-concat name "")))
+      (print (string-concat "==> " name))))
+    (match-result (launch (string-concat name "") program args out timeout)
+      (ok child
+        (begin
+          (let status (field child 0))
+          (let streams (field child 1))
+          (let shown (if events
+            (emit (list String (if (is-zero status) "done" "failed")
+                       (string-concat name "") (field streams 0) (field streams 1)))
+            (begin
+              (write-stdout-bytes (bytes-from-utf8 (field streams 0)))
+              (write-stderr-bytes (bytes-from-utf8 (field streams 1))))))
+          (if (is-zero status) (ok (unit))
+            (err Unit (string-concat name (string-concat " exited with status " (format-u32 status)))))))
+      (err reason
+        (begin
+          (let failed (if events (emit (list String "failed" (string-concat name "") "" (string-concat reason ""))) (unit)))
+          (err Unit (string-join (list String name ": " reason) "")))))))
+
+(def describe () ((row (List String))) Unit
+  (begin
+    (let-mut text "")
+    (let-mut separator "")
+    (for-each item row
+      (begin
+        (assign-root text (string-concat text (string-concat separator item)))
+        (assign-root separator (if (string-equal separator "") " <- " ", "))
+        (unit)))
+    (print text)))
+
+;; Each header gives a target and its prerequisites. A group has an empty
+;; executable and contributes only its prerequisites to the preview and run.
+;; Output directories are created just before the step that needs them.
+(def run-tasks () ((rows (List (Pair (List String) (Pair String (List String)))))
+                   (target String) (timeout U32) (dry Bool) (events Bool)
+                   (directories (Map String))) (Result Unit)
+  (begin
+    (let-mut graph (list (List String)))
+    (let-mut commands (map-empty (Pair String (List String))))
+    (for-each row rows
+      (begin
+        (let header (field row 0))
+        (let name (list-get-or header 0 ""))
+        (assign-root commands (map-put commands name (field row 1)))
+        (assign-root graph (list-push graph header))
+        (unit)))
+    (let index commands)
+    (let listing (string-equal target "list"))
+    (let first (list-get-or (list-get-or graph 0 (list String)) 0 ""))
+    (let-ok order (plan (list-map graph (lambda ((row (List String))) (List String) row))
+                        (if listing first target)))
+    (if listing
+      (ok (for-each row graph
+        (if events (emit row) (describe row))))
+      (list-fold order (ok (unit))
+        (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+          (begin
+            (let-ok previous prior)
+            (let command (map-get-or index name (pair "" (list String))))
+            (let program (field command 0))
+            (let args (field command 1))
+            (if (string-equal program "") (ok (unit))
+              (if dry (ok (preview name program args))
+                (run-step (string-concat name "") program args (map-get-or directories name "") timeout events)))))))))

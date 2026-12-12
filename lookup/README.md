@@ -2,6 +2,10 @@
 
 An executable two-file example for the proposed module and variant extension to Risp Draft 0.9. It looks up an unsigned word by symbol and distinguishes a stored zero from a missing key. File access, argument parsing and printing belong to the host.
 
+## Verify from the checkout
+
+Run `cargo tasks verify-models` from the repository root. The [risp driver](../tools/verify/models/lookup.risp) checks the module pair against the C11 oracle and source-linked Lean definitions. It also compares emitted Rust calls and runs rejection controls. The Python commands below are optional historical reference tools.
+
 ## Try the example
 
 From this directory, use Python 3.10 or later. The portable runner checks the two Risp source files and compares the interpreter’s answer with compiled Python execution on every call.

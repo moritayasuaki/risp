@@ -1,0 +1,17 @@
+(def send ((A) (R)) ((x A) (k (Cont A R))) R (resume k x))
+
+(def pass-list ((T) (R)) ((xs (List T)) (k (Cont (List T) R))) R
+  ((inst send (List T) R) xs k))
+
+(def convert () ((xs (List Datum)) (ans (Result (Map (Pair Date F64)))))
+    (Result (Map (Pair Date F64)))
+  ((inst pass-list Datum (Result (Map (Pair Date F64)))) xs
+    (cont ((items (List Datum))) (Result (Map (Pair Date F64)))
+      (begin (eprint "received") ans))))
+
+(def words () ((xs (List U32))) (List U32)
+  ((inst pass-list U32 (List U32)) xs (cont ((ys (List U32))) (List U32) ys)))
+
+(def document () ((x (Pair Symbol Json))) (Pair Symbol Json)
+  (invoke (fn-val send (Pair Symbol Json) (Pair Symbol Json)) x
+    (cont ((y (Pair Symbol Json))) (Pair Symbol Json) y)))

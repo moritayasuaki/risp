@@ -1,0 +1,106 @@
+(import "../lib.risp" command run equal blocks contains reject)
+(import "std/test" expect)
+(import "util.risp" starts after replace-one cat length-is)
+(export ownership)
+
+(def validate () ((file String) (source String) (trace String) (prefix Bool) (want Bool)) (Result Unit)
+  (begin
+    (let-ok wrote (try-write-file (string-concat file "") trace))
+    (let mode (if prefix "--validate-prefix" "--validate-trace"))
+    (let-ok result (run ".lake/build/bin/ownershipCheck" (list String mode source file)))
+    (let-ok status (length-is (field result 0) (if want 0 1)))
+    (let streams (field result 1))
+    (let-ok stdout (equal (field streams 0) (if want "Valid\n" "")))
+    (if want (ok (unit))
+      (expect (starts (field streams 1) "TraceError") "expected a trace error"))))
+
+(def prefixes () ((file String) (source String) (lines (List String)) (prev String)) (Result Unit)
+  (if (i64-le (u32-to-i64 (list-len lines)) +1) (ok (unit))
+    (begin
+      (let part (cat (list String prev (list-get-or lines 0 "") "\n")))
+      (let-ok prefix (validate (string-concat file "") (string-concat source "") (string-concat part "") #t #t))
+      (let-ok incomplete (validate (string-concat file "") (string-concat source "") (string-concat part "") #f #f))
+      (prefixes file source (after lines 1) part))))
+
+(def traces () ((dir String)) (Result Unit)
+  (begin
+    (let file (path-join dir "events.trace"))
+    (let good "ownership/last-use.risp")
+    (let-ok data (command "target/debug/risp" (list String "trace" (string-concat good "") "last-use")))
+    (let-ok complete (validate (string-concat file "") (string-concat good "") (string-concat data "") #f #t))
+    (let lines (string-split (string-trim data) "\n"))
+    (let-ok short (prefixes (string-concat file "") (string-concat good "")
+      (list-map lines (lambda ((s String)) String s)) ""))
+    (let saved (read-file "conformance/traces/last-use-wrong-root.trace"))
+    (let-ok bad (validate (string-concat file "") (string-concat good "") saved #f #f))
+    (let original (string-concat data ""))
+    (let second (list-get-or lines 1 ""))
+    (let third (list-get-or lines 2 ""))
+    (let edits (list (Pair String String)
+      (pair "(request last-use" "(request other") (pair "(event 1 " "(event 2 ")
+      (pair "last-use 59" "last-use 58") (pair "load U32" "issue U32")
+      (pair "cleanup U32 U32" "cleanup U32 hole") (pair "() () exchange" "(0) () exchange")
+      (pair "() () read" "() (0) read") (pair "read U32" "read Bool") (pair "(word 3)" "(word 4)")
+      (pair (string-concat second "\n") "")
+      (pair (string-concat second "") (cat (list String (string-concat second "") "\n" (string-concat second ""))))
+      (pair (cat (list String (string-concat second "") "\n" (string-concat third "")))
+            (cat (list String third "\n" second)))))
+    (let-ok damaged (list-fold edits (ok (unit))
+      (lambda ((prior (Result Unit)) (edit (Pair String String))) (Result Unit)
+        (begin
+          (let-ok done prior)
+          (let-ok forged (replace-one data (field edit 0) (field edit 1)))
+          (validate file good forged #f #f)))))
+    (let other (path-join dir "changed.risp"))
+    (let-ok wrote (try-write-file (string-concat other "") (cat (list String
+      "; shifts all offsets\n(def changed () () U32\n"
+      "  (begin (let-mut a U32 4294967295)\n"
+      "         (borrow cap shared a) (let first U32 (load cap)) (touch cap)\n"
+      "         (assign-root a (add (load cap) 1)) (let second U32 a)\n"
+      "         (assign-root a 2) (add first (add a second))))\n"))))
+    (let-ok second-run (command "target/debug/risp" (list String "trace" (string-concat other "") "changed")))
+    (let-ok returned (contains (string-concat second-run "") "(return (word 1))"))
+    (let-ok shifted (validate (path-join dir "events.trace") (string-concat other "") second-run #f #t))
+    (validate (path-join dir "events.trace") other
+      original #f #f)))
+
+(def check-graph () ((file String) (text String) (wanted Bool)) (Result Unit)
+  (begin
+    (let-ok wrote (try-write-file (string-concat file "") text))
+    (if wanted
+      (begin (let-ok valid (command ".lake/build/bin/graphCheck" (list String file))) (ok (unit)))
+      (reject ".lake/build/bin/graphCheck" (list String file) ""))))
+
+(def ownership () ((dir String)) (Result Unit)
+  (begin
+    (let-ok replay (traces (string-concat dir "")))
+    (let accepted (list-filter (blocks (read-file "spec/risp-kernel-spec.md") "lisp")
+      (lambda ((line String)) Bool (starts line ";; accept"))))
+    (let-ok count (length-is (list-len accepted) 8))
+    (let all (list-push (list-push accepted (read-file "stdlib/core.risp")) (read-file "ownership/last-use.risp")))
+    (let source (path-join dir "graph.risp"))
+    (let path (path-join dir "graphs.json"))
+    (let-ok graph (list-fold all (ok "")
+      (lambda ((prior (Result String)) (text String)) (Result String)
+        (begin
+          (let-ok done prior)
+          (let-ok wrote (try-write-file (string-concat source "") text))
+          (let-ok raw (command "target/debug/risp" (list String "flow-graphs" source)))
+          (let-ok checked (check-graph path (string-concat raw "") #t))
+          (let-ok doc (json-parse raw))
+          (ok (json-stringify doc))))))
+    ;; Exchange the live reference use and owner write. Then independently
+    ;; erase the initial assignment and redirect the terminal to a dangling node.
+    (let file (path-join dir "graphs.json"))
+    (let use "[\"use\",0,false]")
+    (let write "[\"owner\",[0,[]],true]")
+    (let-ok saved-use (replace-one (string-concat graph "") (string-concat use "") "LOAN"))
+    (let-ok early (replace-one saved-use (string-concat write "") use))
+    (let-ok swapped (replace-one early "LOAN" write))
+    (let-ok stale (check-graph (string-concat file "") swapped #f))
+    (let-ok erased (replace-one (string-concat graph "")
+      "\"memory\":[\"assign\",0],\"succ\":[6]" "\"memory\":[\"idle\"],\"succ\":[6]"))
+    (let-ok moved (check-graph (string-concat file "") erased #f))
+    (let-ok edge (replace-one graph "\"succ\":[]" "\"succ\":[8]"))
+    (let-ok dangling (check-graph file edge #f))
+    (ok (print "Lean checked Rust ownership graphs, traces, all strict prefixes and corruption controls."))))

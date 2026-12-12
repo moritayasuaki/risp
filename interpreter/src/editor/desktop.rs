@@ -1,9 +1,37 @@
-use super::{session::Session, widgets::Widgets};
+use super::{
+    document::Document,
+    session::{Purpose, Session},
+    widgets::Widgets,
+};
 use risp_interpreter::{HostIo, ProcessHost, Ready, Value};
 use std::{
-    env, fs, io,
-    path::{Path, PathBuf},
+    env,
+    path::PathBuf,
+    process::ExitStatus,
+    time::{Duration, Instant},
 };
+
+fn failure(purpose: Purpose, status: ExitStatus) -> String {
+    if purpose != Purpose::Full {
+        let reason = match status.code() {
+            Some(123) => Some("Memory limit reached · 256 MiB"),
+            Some(124) => Some("CPU limit reached · 5 seconds"),
+            Some(125) => Some("Restricted worker stopped · isolation unavailable"),
+            _ => None,
+        };
+        if let Some(message) = reason {
+            return message.into();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if status.signal() == Some(24) {
+                return "CPU limit reached · 5 seconds".into();
+            }
+        }
+    }
+    status.to_string()
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SOURCE: &str = include_str!("../../editor/editor.risp");
@@ -14,86 +42,63 @@ fn string(value: Value) -> Result<String> {
         _ => Err("expected String from editor controller".into()),
     }
 }
-fn path_str(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| "editor paths must be UTF-8".into())
-}
-fn io_call(
-    controller: &Ready,
-    name: &str,
-    args: Vec<Value>,
-    host: &mut ProcessHost,
-) -> Result<Value> {
-    match controller.invoke_with_host(name, &[], args, None, host)? {
-        Value::Success(v) => Ok(*v),
-        Value::Failure(e) => Err(e.into()),
-        _ => Err("expected a Result from editor I/O".into()),
-    }
-}
-fn write_source(controller: &Ready, path: &Path, source: String) -> Result<()> {
-    io_call(
-        controller,
-        "editor-write",
-        vec![Value::String(path_str(path)?.into()), Value::String(source)],
-        &mut ProcessHost::default(),
-    )?;
-    Ok(())
+
+// The review child has no interactive input. Replacing or closing this job
+// drops its output receiver and private snapshot along with the process.
+struct Review {
+    child: Session,
+    output: String,
+    previous: Option<&'static str>,
+    remember: bool,
 }
 
-// Write on the destination volume so a failed or interrupted save cannot
-// truncate the user's original. Preserve executable scripts and symlink targets.
-fn save_source(controller: &Ready, path: &Path, source: String) -> Result<()> {
-    use std::hash::{BuildHasher, RandomState};
-    let target = match path.canonicalize() {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
-        Err(e) => return Err(e.into()),
-    };
-    let parent = target.parent().ok_or("missing document directory")?;
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let names = RandomState::new();
-    let scratch = (0..128)
-        .find_map(|i| {
-            let p = parent.join(format!(".risp-save-{:016x}", names.hash_one(i)));
-            match options.open(&p) {
-                Ok(_) => Some(Ok(p)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(e)),
-            }
-        })
-        .ok_or("could not stage save in document directory")??;
-    let result = (|| -> Result<()> {
-        write_source(controller, &scratch, source)?;
-        if let Ok(info) = fs::metadata(&target) {
-            fs::set_permissions(&scratch, info.permissions())?;
-        }
-        fs::rename(&scratch, &target)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&scratch);
-    }
-    result
-}
-
-struct Editor {
+pub(super) struct Editor {
     controller: Ready,
-    view: Widgets,
+    pub(super) view: Widgets,
     executable: PathBuf,
-    document: Option<PathBuf>,
+    document: Option<Document>,
     saved: String,
     session: Option<Session>,
-    closed: bool,
+    review: Option<Review>,
+    inspection: Option<&'static str>,
+    pending: Option<Instant>,
+    focus_offset: usize,
+    history: Vec<(usize, Option<&'static str>)>,
+    pub(super) closed: bool,
 }
 
 impl Editor {
-    fn dispatch(&mut self, action: &str) -> Result<()> {
+    pub(super) fn open(executable: PathBuf) -> Result<Self> {
+        let controller = risp_interpreter::prepare(SOURCE)?;
+        let starter = string(controller.invoke("editor-startup", &[], vec![])?)?;
+        let keywords = string(controller.invoke("editor-keywords", &[], vec![])?)?;
+        let types = string(controller.invoke("editor-types", &[], vec![])?)?;
+        let mut editor = Self {
+            controller,
+            view: Widgets::open(keywords, types)?,
+            executable,
+            document: None,
+            saved: starter,
+            session: None,
+            review: None,
+            inspection: None,
+            pending: None,
+            focus_offset: 0,
+            history: Vec::new(),
+            closed: false,
+        };
+        editor.view.set_source(&editor.saved);
+        editor.dispatch("opened")?;
+        Ok(editor)
+    }
+
+    pub(super) fn dispatch(&mut self, action: &'static str) -> Result<()> {
+        let result = self.apply(action);
+        self.controls();
+        result
+    }
+
+    fn apply(&mut self, action: &'static str) -> Result<()> {
         let dirty = self.view.source() != self.saved;
         let requests = self.controller.invoke(
             "editor-action",
@@ -108,11 +113,13 @@ impl Editor {
         let Value::List(requests) = requests else {
             return Err("expected editor command list".into());
         };
-        // A file picked before the unsaved-changes prompt belongs to this
-        // transition. A canceled prompt must never retain it for a later event.
+        // Dialog results never outlive an action. In particular, canceling or
+        // failing a full-access run cannot grant the next run permission.
         let mut selected = None;
+        let mut approved = None;
         for request in requests {
-            match string(request)?.as_str() {
+            let request = string(request)?;
+            match request.as_str() {
                 "choose-open" => {
                     selected = self.view.choose(false, "").map(PathBuf::from);
                     if selected.is_none() {
@@ -124,24 +131,62 @@ impl Editor {
                     2 if self.save(false)? => {}
                     _ => break,
                 },
+                "confirm-access" => {
+                    let draft = self.view.source();
+                    if action != "run-full"
+                        || !self.view.confirm_access()
+                        || draft != self.view.source()
+                    {
+                        break;
+                    }
+                    approved = Some(draft);
+                }
                 "load-document" => self.load(selected.take().ok_or("no document selected")?)?,
                 "new-document" => {
+                    self.hide_review();
                     self.document = None;
                     self.saved.clear();
                     self.view.set_source("");
                 }
-                "save-document" => {
-                    if !self.save(false)? {
+                "save-document" | "save-document-as" => {
+                    if !self.save(request == "save-document-as")? {
                         break;
                     }
                 }
-                "save-document-as" => {
-                    if !self.save(true)? {
-                        break;
+                "open-review" => {
+                    self.inspection = Some("check");
+                    self.refresh_review();
+                }
+                "start-review" => self.inspect("check"),
+                "inspect" => self.inspect(action),
+                "go-back" => {
+                    if let Some((offset, mode)) = self.history.pop() {
+                        self.view.select(offset, offset);
+                        match mode {
+                            None => self.hide_review(),
+                            Some("definition" | "explain") => {
+                                self.begin_inspection("explain", false)
+                            }
+                            Some(m) => self.inspect(m),
+                        }
+                    } else {
+                        self.view.status("No earlier location");
+                    }
+                }
+                "hide-review" => self.hide_review(),
+                "refresh-review" => {
+                    self.refresh_review();
+                    if self.session.is_some() {
+                        self.view.status("Source changed · Run to refresh");
                     }
                 }
                 "start-session" => {
-                    self.start()?;
+                    self.session = Some(self.spawn(Purpose::Restricted, self.view.source())?);
+                    self.dispatch("started")?;
+                }
+                "start-full-session" => {
+                    let draft = approved.take().ok_or("Full access needs confirmation")?;
+                    self.session = Some(self.spawn(Purpose::Full, draft)?);
                     self.dispatch("started")?;
                 }
                 "stop-session" => {
@@ -173,8 +218,8 @@ impl Editor {
                 "refresh-title" => {
                     let name = self
                         .document
-                        .as_deref()
-                        .and_then(Path::file_name)
+                        .as_ref()
+                        .and_then(|doc| doc.path().file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("Untitled.risp");
                     let title = self.controller.invoke(
@@ -191,7 +236,7 @@ impl Editor {
                     self.controls();
                     self.view.focus();
                 }
-                "status-ready" => self.view.status("Ready to run"),
+                "status-ready" => self.view.status("Ready"),
                 "status-running" => self.view.status("Running"),
                 "status-stopped" => self.view.status("Stopped"),
                 "status-ended" => self.view.status("Session ended"),
@@ -201,40 +246,39 @@ impl Editor {
                 other => return Err(format!("unknown editor request: {other}").into()),
             }
         }
-        self.controls();
         Ok(())
     }
+
     fn controls(&self) {
         self.view.controls(
             self.session.is_some(),
             self.session.as_ref().is_some_and(Session::accepting),
         );
+        // A background Check must never obscure an active full-access REPL.
+        self.view
+            .set_mode(match self.session.as_ref().map(|s| s.purpose) {
+                Some(Purpose::Full) => 2,
+                Some(Purpose::Restricted) => 1,
+                _ if self.review.is_some() => 3,
+                _ => 0,
+            });
     }
-    fn load(&mut self, path: PathBuf) -> Result<()> {
-        let path = path.canonicalize()?;
-        let data = io_call(
-            &self.controller,
-            "editor-read",
-            vec![Value::String(path_str(&path)?.into())],
-            &mut ProcessHost::default(),
-        )?;
-        let text = string(data)?;
-        if text.contains('\0') {
-            return Err("the document contains a NUL byte; open a UTF-8 Risp source file".into());
-        }
+    pub(super) fn load(&mut self, path: PathBuf) -> Result<()> {
+        let (doc, text) = Document::open(&self.controller, &path)?;
+        self.hide_review();
         self.saved = text;
-        self.document = Some(path);
+        self.document = Some(doc);
         self.view.set_source(&self.saved);
         self.dispatch("opened")
     }
     fn save(&mut self, save_as: bool) -> Result<bool> {
         let path = match (&self.document, save_as) {
-            (Some(path), false) => path.clone(),
+            (Some(doc), false) => doc.path().to_owned(),
             _ => {
                 let suggestion = self
                     .document
-                    .as_deref()
-                    .and_then(Path::to_str)
+                    .as_ref()
+                    .and_then(|doc| doc.path().to_str())
                     .unwrap_or("untitled.risp");
                 let Some(selected) = self.view.choose(true, suggestion) else {
                     return Ok(false);
@@ -243,71 +287,207 @@ impl Editor {
             }
         };
         let text = self.view.source();
-        save_source(&self.controller, &path, text.clone())?;
+        let previous = self.document.as_ref().map(|doc| (doc, self.saved.as_str()));
+        let next = Document::save(&self.controller, &path, text.clone(), previous)?;
+        if self.document.as_ref().map(Document::path) != Some(next.path()) {
+            self.refresh_review();
+        }
         self.saved = text;
-        self.document = Some(path);
+        self.document = Some(next);
         self.dispatch("saved")?;
         Ok(true)
     }
-    fn start(&mut self) -> Result<()> {
+    fn spawn(&self, purpose: Purpose, source: String) -> Result<Session> {
         let document = match &self.document {
-            Some(p) => p.canonicalize().unwrap_or_else(|_| p.clone()),
+            Some(doc) => doc.path().to_owned(),
             None => env::current_dir()?.join("untitled.risp"),
         };
         let mut host = ProcessHost::default();
         let snapshot = host.temp_file()?;
-        write_source(&self.controller, Path::new(&snapshot), self.view.source())?;
-        self.session = Some(Session::start(
+        match self.controller.invoke_with_host(
+            "editor-write",
+            &[],
+            vec![Value::String(snapshot.clone()), Value::String(source)],
+            None,
+            &mut host,
+        )? {
+            Value::Success(_) => (),
+            Value::Failure(msg) => return Err(msg.into()),
+            _ => return Err("expected a Result from editor-write".into()),
+        }
+        Ok(Session::start(
             &self.executable,
             &document,
             &snapshot,
             host,
-        )?);
-        Ok(())
+            purpose,
+        )?)
     }
-    fn poll_session(&mut self) -> Result<()> {
+
+    fn hide_review(&mut self) {
+        self.pending = None;
+        self.inspection = None;
+        self.review.take();
+        self.view.set_review("");
+    }
+
+    fn refresh_review(&mut self) {
+        // Positions are only meaningful in the snapshot they came from.
+        self.history.clear();
+        if matches!(self.inspection, Some("definition" | "explain")) {
+            self.inspection = Some("check");
+        }
+        if self.inspection.is_some() {
+            self.defer_inspection();
+        }
+    }
+
+    fn defer_inspection(&mut self) {
+        self.review.take();
+        self.focus_offset = self.view.cursor();
+        self.pending = Some(Instant::now() + Duration::from_millis(250));
+        self.view
+            .set_review_mode(self.inspection.unwrap_or("check"));
+        self.view.set_review("Waiting for changes…");
+    }
+
+    fn inspect(&mut self, mode: &'static str) {
+        self.begin_inspection(mode, true)
+    }
+
+    fn begin_inspection(&mut self, mode: &'static str, remember: bool) {
+        self.pending = None;
+        self.review.take();
+        // Keep the previous view until navigation succeeds. A missed or
+        // cancelled lookup must not consume a Back step.
+        let previous = self.inspection;
+        self.inspection = Some(mode);
+        self.focus_offset = self.view.cursor();
+        let purpose = if mode == "check" {
+            Purpose::Check
+        } else {
+            Purpose::Inspect(mode, self.focus_offset)
+        };
+        self.view.set_review_mode(mode);
+        self.view.set_review("Checking…");
+        let child = match self.spawn(purpose, self.view.source()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.view.set_review(&format!("Review unavailable · {e}"));
+                self.inspection = previous;
+                return;
+            }
+        };
+        self.review = Some(Review {
+            child,
+            output: String::new(),
+            previous,
+            remember,
+        });
+    }
+
+    fn show_review(&mut self, review: &Review) {
+        let report = &review.output;
+        if let Purpose::Inspect(mode @ ("definition" | "explain"), cursor) = review.child.purpose {
+            let Some((header, text)) = report.split_once('\n') else {
+                self.view.set_review("Invalid symbol report");
+                return;
+            };
+            if review.remember {
+                if self.history.len() >= 64 {
+                    self.history.remove(0);
+                }
+                self.history.push((cursor, review.previous));
+            }
+            if mode == "definition" && self.view.cursor() == cursor {
+                let mut words = header.split_ascii_whitespace();
+                if let (Some("JUMP"), Some(a), Some(b), None) =
+                    (words.next(), words.next(), words.next(), words.next())
+                {
+                    if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                        if self.view.source().get(start..end).is_some() {
+                            self.view.select(start, end);
+                        }
+                    }
+                }
+            }
+            self.view.set_review(text);
+        } else {
+            self.view.set_review(report);
+        }
+    }
+
+    fn poll_review(&mut self) {
+        if self.inspection == Some("ellipsis") && self.view.cursor() != self.focus_offset {
+            self.defer_inspection();
+        }
+        if let Some(mode) = self.inspection {
+            if self.pending.is_some_and(|time| time <= Instant::now()) {
+                self.inspect(mode);
+                self.controls();
+            }
+        }
+        let Some(Review {
+            child,
+            output,
+            previous,
+            ..
+        }) = &mut self.review
+        else {
+            return;
+        };
+        let done = child.poll(|text| output.push_str(&text));
+        if output.len() > 256 * 1024 {
+            self.view
+                .set_review("Review exceeds 256 KiB. Check a smaller module.");
+        } else {
+            match done {
+                Ok(None) => return,
+                Ok(Some(status)) if status.success() => {
+                    let review = self.review.take().unwrap();
+                    self.show_review(&review);
+                }
+                Ok(Some(status)) => {
+                    if matches!(child.purpose, Purpose::Inspect("definition" | "explain", _)) {
+                        self.inspection = *previous;
+                    }
+                    if status.code() == Some(1) && !output.is_empty() {
+                        self.view.set_review(output);
+                    } else {
+                        self.view.set_review(&format!(
+                            "Check failed · {}\n\n{output}",
+                            failure(child.purpose, status)
+                        ));
+                    }
+                }
+                Err(e) => self.view.set_review(&format!("Check failed · {e}")),
+            }
+        }
+        self.review.take();
+        self.controls();
+    }
+
+    pub(super) fn poll_session(&mut self) -> Result<()> {
+        self.poll_review();
         if let Some(s) = &mut self.session {
-            if let Some(status) = s.poll(|text| self.view.append(&text))? {
+            let exit = match s.poll(|text| self.view.append(&text)) {
+                Ok(exit) => exit,
+                Err(e) => {
+                    self.session.take();
+                    self.dispatch("failed")?;
+                    return Err(e.into());
+                }
+            };
+            if let Some(status) = exit {
+                let purpose = s.purpose;
                 self.session.take();
                 if !status.success() {
-                    self.view.append(&format!("\n{status}\n"));
+                    self.view
+                        .append(&format!("\n{}\n", failure(purpose, status)));
                 }
                 self.dispatch(if status.success() { "exited" } else { "failed" })?;
             }
         }
         Ok(())
     }
-}
-
-pub(super) fn run(file: Option<&str>) -> Result<()> {
-    let controller = risp_interpreter::prepare(SOURCE)?;
-    let starter = string(controller.invoke("editor-startup", &[], vec![])?)?;
-    let keywords = string(controller.invoke("editor-keywords", &[], vec![])?)?;
-    let types = string(controller.invoke("editor-types", &[], vec![])?)?;
-    let mut editor = Editor {
-        controller,
-        view: Widgets::open(keywords, types)?,
-        executable: env::current_exe()?,
-        document: None,
-        saved: starter,
-        session: None,
-        closed: false,
-    };
-    editor.view.set_source(&editor.saved);
-    editor.dispatch("opened")?;
-    if let Some(file) = file {
-        if let Err(e) = editor.load(env::current_dir()?.join(file)) {
-            editor.view.error(&e.to_string());
-        }
-    }
-    while !editor.closed {
-        if let Some(action) = editor.view.poll() {
-            if let Err(e) = editor.dispatch(action) {
-                editor.view.error(&e.to_string());
-                editor.controls();
-            }
-        }
-        editor.poll_session()?;
-    }
-    Ok(())
 }

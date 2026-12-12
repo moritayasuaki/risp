@@ -131,6 +131,10 @@ impl Ready {
         lf::contract(source, &self.core, &self.public)
     }
 
+    /// Resource-use projection of the resolved program for independent Lean checking.
+    pub fn control_certificate(&self) -> String {
+        self.core.control_certificate()
+    }
     /// Checked residual function graphs for independent ownership verification.
     pub fn typing_certificate(&self) -> String {
         self.core.typing_certificate()

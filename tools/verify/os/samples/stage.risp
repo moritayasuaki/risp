@@ -1,0 +1,36 @@
+;; A sequential pipeline cannot complete the "announce"/"listen" handshake.
+(def wait () ((marker String) (count I64)) Bool
+  (begin
+    (let info (file-info (string-concat marker "")))
+    (if (string-equal (field info 0) "file") #t
+      (if (i64-equal count +0) #f (begin (sleep-ms 10) (wait marker (i64-sub count +1)))))))
+
+(def pump () () Unit
+  (begin
+    (let data (read-stdin-bytes 32768))
+    (if (i64-equal (bytes-len data) +0) (unit)
+      (begin (write-stdout-bytes data) (pump)))))
+
+(def main () ((args (List String))) U32
+  (begin
+    (let mode (list-get-or args 0 ""))
+    (let arg (list-get-or args 1 ""))
+    (if (string-equal mode "announce")
+      (begin
+        (write-stdout-bytes (bytes-from-utf8 "!"))
+        (if (wait arg +500) (begin (let done (pump)) 7) 34))
+    (if (string-equal mode "listen")
+      (if (string-equal (bytes-to-hex (read-stdin-bytes 1)) "21")
+        (begin
+          (write-file arg "")
+          (let done (pump))
+          (let marker (bytes-from-hex "fe"))
+          (write-stderr-bytes (field (field marker 1) 0))
+          3)
+        35)
+    (if (string-equal mode "one") (begin (write-stdout-bytes (read-stdin-bytes 1)) 0)
+    (if (string-equal mode "early") (begin (write-stdout-bytes (read-stdin-bytes 3)) 0)
+    (if (string-equal mode "literal")
+      (if (i64-equal (bytes-len (read-stdin-bytes 1)) +0)
+        (begin (write-stdout-bytes (bytes-from-utf8 arg)) 0) 36)
+      (begin (sleep-ms 60000) 37))))))))

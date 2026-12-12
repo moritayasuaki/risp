@@ -1,0 +1,22 @@
+(import "../count.risp" report)
+(import "std/test" expect)
+
+(def check-report () ((text String) (expected String)) (Result Unit)
+  (begin
+    (let-ok actual (report text))
+    (expect (string-equal actual expected) (string-concat "got " actual))))
+
+(def test-empty () () (Result Unit)
+  (check-report "" "lines 0  words 0  bytes 0"))
+
+(def test-blank-lines () () (Result Unit)
+  (check-report "\n\n" "lines 2  words 0  bytes 2"))
+
+(def test-final-line-without-newline () () (Result Unit)
+  (check-report "one\ntwo" "lines 2  words 2  bytes 7"))
+
+(def test-crlf-and-tabs () () (Result Unit)
+  (check-report "  one\t\ttwo \r\n" "lines 1  words 2  bytes 13"))
+
+(def test-utf8 () () (Result Unit)
+  (check-report "猫 café\n" "lines 1  words 2  bytes 10"))

@@ -6,6 +6,12 @@ unsafe extern "C" {
     fn ed_finish();
     fn ed_poll() -> c_int;
     fn ed_ask_save() -> c_int;
+    fn ed_confirm_access() -> c_int;
+    fn ed_set_mode(mode: c_int);
+    fn ed_set_review_mode(mode: *const c_char);
+    fn ed_cursor() -> c_int;
+    fn ed_select(start: c_int, end: c_int);
+    fn ed_set_review(text: *const c_char);
     fn ed_get_source() -> *const c_char;
     fn ed_get_input() -> *const c_char;
     fn ed_choose_file(save: c_int, suggested: *const c_char) -> *const c_char;
@@ -59,8 +65,43 @@ impl Widgets {
             8 => Some("eof"),
             9 => Some("close"),
             10 => Some("changed"),
+            11 => Some("check"),
+            12 => Some("run-full"),
+            13 => Some("hide-review"),
+            14 => Some("modules"),
+            15 => Some("stages"),
+            16 => Some("definition"),
+            17 => Some("explain"),
+            18 => Some("back"),
+            19 => Some("dom"),
+            20 => Some("blocks"),
+            21 => Some("ellipsis"),
+            22 => Some("indent"),
+            23 => Some("math"),
+            24 => Some("category"),
+            25 => Some("hands"),
             _ => None,
         }
+    }
+    pub fn confirm_access(&self) -> bool {
+        unsafe { ed_confirm_access() == 1 }
+    }
+    pub fn set_mode(&self, mode: i32) {
+        unsafe { ed_set_mode(mode) }
+    }
+    pub fn set_review_mode(&self, mode: &str) {
+        label(ed_set_review_mode, mode);
+    }
+    pub fn cursor(&self) -> usize {
+        unsafe { ed_cursor().max(0) as usize }
+    }
+    pub fn select(&self, start: usize, end: usize) {
+        if let (Ok(a), Ok(b)) = (start.try_into(), end.try_into()) {
+            unsafe { ed_select(a, b) }
+        }
+    }
+    pub fn set_review(&self, text: &str) {
+        label(ed_set_review, text);
     }
     pub fn ask_save(&self) -> i32 {
         unsafe { ed_ask_save() }

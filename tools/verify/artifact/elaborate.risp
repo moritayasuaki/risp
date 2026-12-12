@@ -1,0 +1,98 @@
+;; Build Lean LF declarations from the actual source. Pi binders in a
+;; theorem statement and lambda names in its proof can differ. Keep their
+;; de Bruijn environments separate when supplying lambda domains.
+(import "forms.risp" children quote-lean)
+(import "util.risp" cat after)
+(export declarations)
+
+(def apply-lf () ((left String) (right String)) String
+  (cat (list String "(.app " left " " right ")")))
+
+(def extend () ((name String) (env String)) String
+  (cat (list String name " " env)))
+
+(def reference () ((name String) (env String) (rules String)) String
+  (begin
+    (let-mut index 0)
+    (let-mut found #f)
+    (for-each item (string-split env " ")
+      (if found (unit)
+        (if (string-equal name item)
+          (begin (assign-root found #t) (unit))
+          (begin (assign-root index (add index 1)) (unit)))))
+    (let number (parse-u32 (string-concat name "")))
+    (let rule (string-contains rules (cat (list String " " (string-concat name "") " "))))
+    (if found (cat (list String "(.var " (format-u32 index) ")"))
+      (if (field number 0)
+        (cat (list String "(.word " name ")"))
+        (cat (list String (if rule "(.rule " "(.earlier ") (quote-lean name) ")"))))))
+
+(def lf-type () ((t String) (env String) (rules String)) String
+  (begin
+    (let fields (children (string-concat t "")))
+    (let op (list-get-or fields 0 t))
+    (if (string-equal op "type") ".type"
+    (if (string-equal op "Pi")
+      (begin
+        (let param (children (list-get-or fields 1 "")))
+        (let dom (lf-type (list-get-or param 1 "") (string-concat env "") (string-concat rules "")))
+        (let body (lf-type (list-get-or fields 2 "") (extend (list-get-or param 0 "") env) rules))
+        (cat (list String "(.pi " dom " " body ")")))
+      (list-fold (after fields 1) (cat (list String "(.family " (quote-lean op) ")"))
+        (lambda ((lhs String) (arg String)) String
+          (apply-lf lhs (lf-term arg env rules "" ""))))))))
+
+(def lf-term () ((t String) (env String) (rules String) (expected String) (type-env String)) String
+  (begin
+    (let fields (children (string-concat t "")))
+    (let op (list-get-or fields 0 ""))
+    (let a (list-get-or fields 1 ""))
+    (let b (list-get-or fields 2 ""))
+    (if (string-equal op "") (reference t env rules)
+    (if (string-equal op "lam")
+      (begin
+        (let pi (children expected))
+        (let param (children (list-get-or pi 1 "")))
+        (let dom (lf-type (list-get-or param 1 "") (string-concat type-env "") (string-concat rules "")))
+        (let value (lf-term b (extend a env) rules (list-get-or pi 2 "") (extend (list-get-or param 0 "") type-env)))
+        (cat (list String "(.lam " dom " " value ")")))
+    (if (string-equal op "the")
+      (begin
+        (let ty (lf-type (string-concat a "") (string-concat env "") (string-concat rules "")))
+        (cat (list String "(.ascribe " ty " " (lf-term b (string-concat env "") rules a env) ")")))
+    (if (string-equal op "core") (cat (list String "(.core " (quote-lean a) ")"))
+    (if (string-equal op "by-run")
+      (cat (list String "(.byRun " (quote-lean a) " " b " " (list-get-or fields 3 "") ")"))
+    (if (string-equal op "by-affine") (cat (list String "(.rule (Affine.key " (quote-lean a) "))"))
+    (if (string-equal op "str") (cat (list String "(.rule (lfStringRule " (quote-lean a) "))"))
+    (if (string-equal op "arg") (apply-lf "(.rule \"#write-arg\")" (lf-term a env rules "" ""))
+    (if (if (string-equal op "cat") #t (string-equal op "app"))
+      (begin
+        (let lhs (lf-term a (string-concat env "") (string-concat rules "") "" ""))
+        (apply-lf (if (string-equal op "cat") (apply-lf "(.rule \"#write-cat\")" lhs) lhs)
+          (lf-term b env rules "" "")))
+      (begin
+        (let key (if (string-equal op "file-writer") "writer"
+          (if (string-equal op "by-write-file") "write-file" op)))
+        (cat (list String "(.rule " (quote-lean (cat (list String "#" key "/" a))) ")"))))))))))))))
+
+(def declarations () ((blocks (List String))) (List String)
+  (begin
+    (let-mut rules " ")
+    (let-mut result (list String))
+    (for-each block blocks
+      (for-each decl (after (children block) 1)
+        (begin
+          (let fields (children decl))
+          (let kind (list-get-or fields 0 ""))
+          (let name (list-get-or fields 1 ""))
+          (let ty (list-get-or fields 2 ""))
+          (let theorem (string-equal kind "theorem"))
+          (let proof (if theorem
+            (string-concat " " (lf-term (list-get-or fields 3 "") "" (string-concat rules "") (string-concat ty "") "")) ""))
+          (let entry (cat (list String "." (if theorem "theoremDef" (string-concat kind "")) " "
+            (quote-lean (string-concat name "")) " " (lf-type ty "" (string-concat rules "")) proof)))
+          (assign-root result (list-push result entry))
+          (assign-root rules (if (string-equal kind "rule") (cat (list String " " name " " rules)) rules))
+          (unit))))
+    result))

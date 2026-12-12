@@ -1,0 +1,50 @@
+(import "std/http" http-request http-post-json http-request-response http-success)
+(import "std/sqlite" sqlite-query sqlite-execute sqlite-transaction)
+
+(def report () ((reply (Pair Bool (Pair Json String)))) U32
+  (if (field reply 0)
+      (begin (print (json-stringify (field (field reply 1) 0))) 0)
+      (begin (eprint (field (field reply 1) 1)) 1)))
+
+(def database () ((mode String) (db String) (sql String) (json String)) U32
+  (begin (let parsed (Pair Bool (Pair Json String)) (json-parse json))
+         (let args (Pair Bool (List Json)) (json-as-array (field (field parsed 1) 0)))
+         (if (string-equal mode "query")
+             (report (sqlite-query db sql (field args 1)))
+             (if (string-equal mode "execute")
+                 (report (sqlite-execute db sql (field args 1)))
+                 (report (sqlite-transaction db (field args 1)))))))
+
+(def replace () ((pattern String) (text String) (replacement String)) U32
+  (begin (let answer (Pair Bool (Pair String String)) (regex-replace pattern text replacement))
+         (if (field answer 0)
+             (begin (print (field (field answer 1) 0)) 0)
+             (begin (eprint (field (field answer 1) 1)) 1))))
+
+(def matches () ((op String) (pattern String) (text String)) U32
+  (begin (let answer (Pair Bool (Pair (List String) String))
+           (if (string-equal op "first") (regex-find pattern text)
+               (if (string-equal op "all") (regex-find-all pattern text)
+                   (regex-split pattern text))))
+         (if (field answer 0)
+             (begin (print (string-join (field (field answer 1) 0) "|")) 0)
+             (begin (eprint (field (field answer 1) 1)) 1))))
+
+(def fields () ((method String) (url String) (body String)) (Result U32)
+  (begin
+    (let-ok response (http-request-response method url (map-empty String) body))
+    (print (format-u32 (http-status response)))
+    (print (json-stringify (http-headers response)))
+    (print (http-body response))
+    (ok (if (http-success (http-status response)) 0 1))))
+
+(def main () ((mode String) (a String) (b String) (c String)) U32
+  (if (string-equal mode "replace") (replace a b c)
+      (if (string-equal mode "matches") (matches a b c)
+          (if (string-equal mode "post-json") (report (http-post-json a (json-string b)))
+              (if (string-equal mode "request")
+                  (report (http-request a b (map-put (map-empty String) "X-Risp" "hello") c))
+                  (if (string-equal mode "fields")
+                      (match-result (fields a b c)
+                        (ok status status) (err reason (begin (eprint reason) 2)))
+                      (database mode a b c)))))))

@@ -279,3 +279,23 @@ fn scalar_literals_are_available_in_residual_code() {
         assert!(prepare(source).is_err(), "{source}");
     }
 }
+
+#[test]
+fn every_cps_template_must_discharge_its_uninstantiated_continuation() {
+    let source = "(staged 1 (base)
+      (emit deliver ((Cont U32 U32)) U32
+        (if #t (code ((k (Cont U32 U32))) U32 (resume k 1))
+               (code ((k (Cont U32 U32))) U32 (resume k 2)))))";
+    assert_eq!(analyze(source).unwrap(), ["deliver"]);
+    let ready = prepare(source).unwrap();
+    assert!(ready.control_certificate().contains("\"deliver\""));
+    for body in [
+        "2",
+        "(add 1 (resume k 2))",
+        "(begin (drop (resume k 1)) (resume k 2))",
+    ] {
+        let bad = source.replace("(resume k 2)", body);
+        assert_eq!(analyze(&bad).unwrap_err().kind, Kind::StaticError);
+        assert_eq!(prepare(&bad).unwrap_err().kind, Kind::StaticError);
+    }
+}

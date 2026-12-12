@@ -1,0 +1,1 @@
+(def relay () ((f (Fn ((Cont Unit Unit)) Unit)) (k (Cont Unit Unit))) Unit (invoke f k))

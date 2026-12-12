@@ -2,6 +2,8 @@ use crate::flow::{Event, Flow, Loans};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "control.rs"]
+mod control;
 #[path = "domain.rs"]
 mod domain;
 #[path = "result_check.rs"]
@@ -46,6 +48,9 @@ fn reserved(s: &str) -> bool {
                 | "from-tagged"
                 | "Pair"
                 | "Fn"
+                | "Cont"
+                | "cont"
+                | "resume"
                 | "Copy"
                 | "def"
                 | "view"
@@ -134,17 +139,30 @@ fn ty(t: &Tree, gs: &[(String, bool)]) -> Result<Type> {
         }),
         Node::String(_) => Err(t.front("expected a data type")),
         Node::List(_) => match t.form()? {
+            ("Cont", [_, _]) => {
+                Err(t.bad("Cont belongs only on the final immutable parameter of a CPS function"))
+            }
             ("Result", [k]) => Ok(Type::Outcome(Box::new(ty(k, gs)?))),
             ("List", [k]) => Ok(Type::List(Box::new(ty(k, gs)?))),
             ("Map", [k]) => Ok(Type::Map(Box::new(ty(k, gs)?))),
             ("Pair", [a, b]) => Ok(Type::Pair(Box::new(ty(a, gs)?), Box::new(ty(b, gs)?))),
-            ("Fn", [args, res]) => Ok(Type::Fn(
-                args.list()?
-                    .iter()
-                    .map(|x| ty(x, gs))
-                    .collect::<Result<_>>()?,
-                Box::new(ty(res, gs)?),
-            )),
+            ("Fn", [args, res]) => {
+                let result = ty(res, gs)?;
+                let args = args.list()?;
+                let mut inputs = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    let input = if i + 1 == args.len() {
+                        control::formal(arg, gs)?
+                    } else {
+                        ty(arg, gs)?
+                    };
+                    if let Type::Cont(_, answer) = &input {
+                        same(arg, answer, &result)?;
+                    }
+                    inputs.push(input);
+                }
+                Ok(Type::Fn(inputs, Box::new(result)))
+            }
             _ => Err(t.front("malformed data type")),
         },
     }
@@ -184,7 +202,7 @@ fn params(t: &Tree, gs: &[(String, bool)], shared: bool) -> Result<Vec<Param>> {
         ps.push(Param {
             id: ps.len(),
             name: n,
-            ty: ty(k, gs)?,
+            ty: control::formal(k, gs)?,
             mode: m,
         })
     }
@@ -387,6 +405,7 @@ fn check_trees(trees: &[Tree]) -> Result<Ready> {
                 let gs = bounds(gs)?;
                 let ps = params(ps, &gs, true)?;
                 let result = ty(r, &gs)?;
+                control::signature(t, &ps, &result)?;
                 sigs.functions.insert(
                     n.clone(),
                     Signature {
@@ -424,6 +443,7 @@ struct Checker<'a> {
     functions: &'a mut BTreeMap<String, Function>,
     gs: Bounds,
     next: Id,
+    control_uses: usize,
     flow: Vec<Flow>,
     loans: Loans,
 }
@@ -444,6 +464,7 @@ fn check_function(
         functions,
         gs: signature.generics.clone(),
         next: signature.params.len(),
+        control_uses: 0,
         flow: vec![],
         loans: Loans::new(),
     };
@@ -460,6 +481,13 @@ fn check_function(
     }
     let body = c.expr(b, &env)?;
     same(b, &body.ty, &signature.result)?;
+    if let Some(k) = signature
+        .params
+        .last()
+        .filter(|p| matches!(p.ty, Type::Cont(..)))
+    {
+        control::check_tail(&body, k.id, c.control_uses)?;
+    }
     flow::check(&c.flow, &c.loans)?;
     Ok(Function {
         signature,
@@ -488,6 +516,11 @@ impl Checker<'_> {
         match &t.node {
             Node::Atom(n) => {
                 if let Some(Binding::Owner(id, k, m)) = env.get(n) {
+                    if matches!(k, Type::Cont(..)) {
+                        return Err(t.bad(
+                            "a continuation may only be resumed or forwarded in tail position",
+                        ));
+                    }
                     Ok((root(*id), k.clone(), *m))
                 } else {
                     Err(t.front(format!("unknown owner {n}")))
@@ -530,6 +563,15 @@ impl Checker<'_> {
         let v = self.expr(t, e)?;
         same(t, &v.ty, k)?;
         Ok(v)
+    }
+    fn owned_actual(&mut self, t: &Tree, env: &Env, ty: &Type) -> Result<Expr> {
+        if matches!(ty, Type::Cont(..)) {
+            let operand = self.control_actual(t, env)?;
+            same(t, &operand.ty, ty)?;
+            Ok(operand)
+        } else {
+            self.expected(t, env, ty)
+        }
     }
     fn branch(&mut self, t: &Tree, env: &Env) -> Result<(Expr, Vec<Flow>)> {
         let pos = self.flow.len();
@@ -758,73 +800,28 @@ impl Checker<'_> {
                                 let vs = args
                                     .iter()
                                     .zip(ps)
-                                    .map(|(a, k)| self.expected(a, env, k))
+                                    .map(|(a, k)| self.owned_actual(a, env, k))
                                     .collect::<Result<_>>()?;
                                 (*r.clone(), ExprNode::Invoke(Box::new(f), vs))
                             } else {
                                 return Err(t.bad("expected function value"));
                             }
                         }
-                        ("lambda", [ps, r, b]) => {
-                            let ps = params(ps, &[], false)?;
-                            let r = ty(r, &[])?;
-                            let k = Type::Fn(
-                                ps.iter().map(|p| p.ty.clone()).collect(),
-                                Box::new(r.clone()),
-                            );
-                            let free = domain::captures(self.sigs, &ps, b, env)?;
-                            let mut captures = Vec::with_capacity(free.len());
-                            for n in free {
-                                match &env[&n] {
-                                    Binding::Owner(id, ty, false) if ty.ground() => {
-                                        captures.push((*id, n, ty.clone()));
-                                    }
-                                    _ => return Err(t.front("closures capture only immutable, owned bindings of ground type")),
-                                }
-                            }
-                            captures.sort_by_key(|(id, _, _)| *id);
-                            let mut saved = Vec::with_capacity(captures.len());
-                            let mut lifted = Vec::with_capacity(captures.len() + ps.len());
-                            for (outer, name, ty) in captures {
-                                let place = root(outer);
-                                let copy = ty.copyable(&self.gs);
-                                self.emit(t, Event::Value(place.clone(), ty.clone(), copy));
-                                saved.push(Expr {
-                                    statement_offsets: vec![],
-                                    offset: t.start,
-                                    ty: ty.clone(),
-                                    node: ExprNode::Place(place, copy),
-                                });
-                                lifted.push(Param {
-                                    id: lifted.len(),
-                                    name,
-                                    ty,
-                                    mode: Mode::Owned,
-                                });
-                            }
-                            for mut p in ps {
-                                p.id = lifted.len();
-                                lifted.push(p);
-                            }
-                            let f = check_function(
-                                self.sigs,
-                                self.functions,
-                                Signature {
-                                    generics: vec![],
-                                    params: lifted,
-                                    result: r,
-                                },
-                                b,
-                            )?;
-                            let label = format!("#lambda{}", self.functions.len());
-                            self.functions.insert(label.clone(), f);
-                            let node = if saved.is_empty() {
-                                ExprNode::Function(label, vec![])
-                            } else {
-                                ExprNode::Closure(label, saved)
+                        ("lambda", [ps, r, b]) => self.literal_function(t, ps, r, b, env, false)?,
+                        ("resume", [k, arg]) => {
+                            let key = self.take_continuation(k, env)?;
+                            let Type::Cont(input, result) = &key.ty else {
+                                unreachable!()
                             };
-                            (k, node)
+                            let value = self.expected(arg, env, input)?;
+                            (
+                                *result.clone(),
+                                ExprNode::Invoke(Box::new(key), vec![value]),
+                            )
                         }
+                        ("cont", _) => return Err(t.bad(
+                            "construct a continuation directly as the final argument of a CPS call",
+                        )),
                         (op @ ("match-ref" | "match-datum"), [scrut, arms @ ..]) => {
                             self.match_expr(t, env, op == "match-ref", scrut, arms)?
                         }
@@ -840,6 +837,94 @@ impl Checker<'_> {
             statement_offsets,
             node,
         })
+    }
+    fn literal_function(
+        &mut self,
+        t: &Tree,
+        ps: &Tree,
+        r: &Tree,
+        b: &Tree,
+        env: &Env,
+        control: bool,
+    ) -> Result<(Type, ExprNode)> {
+        let ps = params(ps, &[], false)?;
+        let r = ty(r, &[])?;
+        let k = if control {
+            let [p] = ps.as_slice() else {
+                return Err(t.bad("a continuation takes one immutable owned argument"));
+            };
+            if p.mode != Mode::Owned || matches!(p.ty, Type::Cont(..)) {
+                return Err(t.bad("a continuation takes one immutable owned argument"));
+            }
+            Type::Cont(Box::new(p.ty.clone()), Box::new(r.clone()))
+        } else {
+            control::signature(t, &ps, &r)?;
+            Type::Fn(
+                ps.iter().map(|p| p.ty.clone()).collect(),
+                Box::new(r.clone()),
+            )
+        };
+        let free = domain::captures(self.sigs, &ps, b, env)?;
+        let mut captures = Vec::with_capacity(free.len());
+        for n in free {
+            match &env[&n] {
+                Binding::Owner(_, Type::Cont(..), _) => {
+                    return Err(t.bad(
+                        "a closure cannot capture a continuation; tail-forward its owner instead",
+                    ));
+                }
+                Binding::Owner(id, ty, false) if ty.ground() => {
+                    captures.push((*id, n, ty.clone()));
+                }
+                _ => {
+                    return Err(
+                        t.front("closures capture only immutable, owned bindings of ground type")
+                    )
+                }
+            }
+        }
+        captures.sort_by_key(|(id, _, _)| *id);
+        let mut saved = Vec::with_capacity(captures.len());
+        let mut lifted = Vec::with_capacity(captures.len() + ps.len());
+        for (outer, name, ty) in captures {
+            let place = root(outer);
+            let copy = ty.copyable(&self.gs);
+            self.emit(t, Event::Value(place.clone(), ty.clone(), copy));
+            saved.push(Expr {
+                statement_offsets: vec![],
+                offset: t.start,
+                ty: ty.clone(),
+                node: ExprNode::Place(place, copy),
+            });
+            lifted.push(Param {
+                id: lifted.len(),
+                name,
+                ty,
+                mode: Mode::Owned,
+            });
+        }
+        for mut p in ps {
+            p.id = lifted.len();
+            lifted.push(p);
+        }
+        let f = check_function(
+            self.sigs,
+            self.functions,
+            Signature {
+                generics: vec![],
+                params: lifted,
+                result: r,
+            },
+            b,
+        )?;
+        let label = format!("#lambda{}", self.functions.len());
+        self.functions.insert(label.clone(), f);
+        let node = if saved.is_empty() && !control {
+            ExprNode::Function(label, vec![])
+        } else {
+            ExprNode::Closure(label, saved)
+        };
+        Ok((k, node))
     }
     fn value_place(&mut self, t: &Tree, env: &Env) -> Result<(Type, ExprNode)> {
         let (p, k, _) = self.place(t, env)?;
@@ -886,7 +971,7 @@ impl Checker<'_> {
                     pins.push(g);
                     Actual::Reborrow(id)
                 }
-                (None, Mode::Owned | Mode::Mut) => Actual::Owned(self.expected(a, env, &k)?),
+                (None, Mode::Owned | Mode::Mut) => Actual::Owned(self.owned_actual(a, env, &k)?),
                 (Some((_, xs)), _) if xs.len() != 1 => {
                     return Err(a.front("malformed argument marker"))
                 }

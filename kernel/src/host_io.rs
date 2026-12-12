@@ -5,8 +5,17 @@ use std::io::{self, BufRead, Write};
 use std::process::Command;
 use std::{env, fs};
 
+/// Observable control transfers, ordered with the host's I/O operations.
+/// IDs are allocated afresh from zero for each top-level invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlEvent {
+    Create(u64),
+    Resume(u64),
+}
+
 /// One invocation may be connected to process I/O or to an embedding host.
 pub trait HostIo {
+    fn control_event(&mut self, _event: ControlEvent) {}
     /// Set after evaluating operands, immediately before dispatch to the host.
     fn set_request_site(&mut self, _offset: usize) {}
     fn replace_copy(&mut self, _source: &str, _destination: &str) -> io::Result<()> {

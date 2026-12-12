@@ -1,0 +1,94 @@
+;; The cases specify operations on live compiler output. @/ names belong
+;; to a private directory, so no sample program writes into the checkout.
+(import "../lib.risp" command run equal contains rustc capture)
+(import "std/test" expect)
+(import "util.risp" after rows append-args length-is replace-all)
+(export io-artifacts)
+
+(def row-claim () ((row (List String)) (bound Bool)) (Result Unit)
+  (begin
+    (let want (list-get-or row 1 ""))
+    (let args (after row 2))
+    (let both (append-args (list String "effects") (list-map args (lambda ((s String)) String s))))
+    (let-ok inferred (command "target/debug/risp" (list-map both (lambda ((s String)) String s))))
+    (let-ok lean (command ".lake/build/bin/ioCheck" both))
+    (let-ok same-row (equal (string-trim lean) (string-concat want "")))
+    (let-ok checked (equal (string-trim inferred) (string-concat want "")))
+    (if bound
+      (begin
+        (let query (list-push (append-args (list String "row") args) want))
+        (let-ok proof (command ".lake/build/bin/ioCheck" query))
+        (equal proof "verified\n"))
+      (ok (unit)))))
+
+(def corrupt () ((file String) (old String) (changed String)) (Result Unit)
+  (begin
+    (let-ok pristine (try-read-file (string-concat file ".original")))
+    (let pieces (string-split pristine old))
+    (let-ok once (length-is (list-len pieces) 2))
+    (let-ok different (expect (if (string-equal old changed) #f #t) "unchanged mutation"))
+    (from-tagged (try-write-file file (string-join pieces changed)))))
+
+(def compile-unit () ((file String) (mode String) (out String)) (Result Unit)
+  (begin
+    (let args (if (string-equal mode "metadata")
+      (list String "--edition=2021" "--crate-type=lib" "--emit=metadata")
+      (list String "--edition=2021")))
+    (let-ok compiled (command (rustc) (append-args args (list String file "-o" out))))
+    (ok (unit))))
+
+(def exercise () ((dir String) (row (List String))) (Result Unit)
+  (begin
+    (let cwd (if (string-equal (list-get-or row 5 "") "scratch") (string-concat dir "") ""))
+    (let exe (list-get-or row 6 ""))
+    (let input (list-get-or row 2 ""))
+    (let-ok child (capture cwd exe (after (list-map row (lambda ((s String)) String s)) 7) (bytes-from-utf8 input)))
+    (let streams (field child 1))
+    (let-ok status (equal (format-u32 (field child 0)) (list-get-or row 1 "")))
+    (let-ok stdout (bytes-to-utf8 (field streams 0)))
+    (let-ok stderr (bytes-to-utf8 (field streams 1)))
+    (let-ok out (equal stdout (list-get-or row 3 "")))
+    (equal stderr (list-get-or row 4 ""))))
+
+(def refused () ((reason String) (program String) (argv (List String))) (Result Unit)
+  (begin
+    (let-ok child (run program argv))
+    (let-ok status (length-is (field child 0) 1))
+    (let message (field (field child 1) 1))
+    ;; Invalid portable arguments must fail before artifact comparison.
+    (if (string-equal reason "!differs")
+      (expect (if (string-contains message "differs") #f #t) "artifact checked before arguments")
+      (contains message reason))))
+
+(def instruction () ((dir String) (fields (List String))) (Result Unit)
+  (begin
+    (let root (string-concat dir "/"))
+    (let row (list-map fields (lambda ((s String)) String (replace-all s "@/" root))))
+    (let tag (list-get-or row 0 ""))
+    (let a (list-get-or row 1 ""))
+    (let b (list-get-or row 2 ""))
+    (let c (list-get-or row 3 ""))
+    (if (string-equal tag "emit")
+      (begin
+        (let-ok generated (command "target/debug/risp" (after row 2)))
+        (let-ok pristine (try-write-file (string-concat a ".original") (string-concat generated "")))
+        (from-tagged (try-write-file a generated)))
+    (if (string-equal tag "mutate") (corrupt a b c)
+    (if (string-equal tag "write") (from-tagged (try-write-file a b))
+    (if (string-equal tag "read") (begin (let-ok bytes (try-read-file a)) (equal bytes b))
+    (if (string-equal tag "compile") (compile-unit a b c)
+    (if (string-equal tag "pass")
+      (begin (let-ok text (command b (after row 3))) (equal text a))
+    (if (string-equal tag "reject") (refused a b (after row 3))
+    (if (string-equal tag "execute") (exercise dir row)
+    (if (string-equal tag "row") (row-claim row #t)
+    (if (string-equal tag "effects") (row-claim row #f)
+    (if (string-equal tag "lean")
+      (begin (let-ok proof (command "lake" (list String "env" "lean" "--run" a))) (ok (unit)))
+      (err Unit (string-concat "unknown artifact operation " tag)))))))))))))))
+
+(def io-artifacts () ((dir String)) (Result Unit)
+  (begin
+    (let-ok checked (rows "io.jsonl" 664
+      (lambda ((row (List String))) (Result Unit) (instruction dir row))))
+    (ok (print "Validated 102 generated I/O and CPS artifacts, 130 effect rows and 50 mutations."))))

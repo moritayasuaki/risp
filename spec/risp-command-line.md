@@ -7,6 +7,7 @@ This binding makes the §19 host constructors and result classes usable from a s
 ```text
 risp FILE [ARG]...
 risp run FILE -- [ARG]...
+risp tasks [ARG]...
 risp emit-script FILE
 risp build FILE [-o EXECUTABLE]
 risp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG]...
@@ -17,9 +18,17 @@ Restricted scripts and their native executables require caller-supplied grants f
 
 Each invocation forwards raw UTF-8 arguments to the public `main`. It may take zero arguments, a fixed sequence of strings, or one `(List String)`. A `Unit` result exits with status zero. A `U32` result returns its low eight bits as the status. A `(Result Unit)` or `(Result U32)` uses its successful payload as above. A failure writes its diagnostic and LF to stderr and exits 1. `emit-script` produces standalone Rust that reads argv at runtime. A leading `#!/usr/bin/env risp` is accepted. Use `risp run FILE NAME` for a named portable call. [Script types, imports and examples](scripting.md)
 
+## Project tasks
+
+`risp tasks [ARG]...` invokes the public `main` of `./tasks.risp` with the supplied arguments and returns its script exit status. The CLI looks only in the current directory. Missing files fail immediately. Only use this shorthand in a trusted project. The file runs with normal script access even when given `--help` or `--dry-run`. The project defines the meaning of those flags.
+
+In this repository, use `cargo tasks list` to bootstrap from source. The [development graph](../tasks.risp) supports `build`, `test`, `check-dev`, `--dry-run` and [other tasks](../examples/task-runner/README.md#develop-risp).
+
 ## Source preparation
 
 Use `risp prove PROGRAM CONTRACT.lf` to check a separate proof file against the program's public functions. A successful run prints the theorem names. `risp prove --json PROGRAM CONTRACT.lf` reports them in a `theorems` array or emits a versioned diagnostic and exits nonzero. Both inputs are filenames. [Prove an arithmetic property](risp-kernel-spec.md#prove-a-function-property-for-every-word) · [Prove what a returned writer does](risp-kernel-spec.md#prove-what-a-returned-writer-does)
+
+`risp control-certificate FILE` emits the resolved program's continuation-use certificate as a Lean file. Build `ContUse` with Lake and run `lake env lean` on that file to independently check each CPS function's normal exits. [Control rules](risp-host-io.md#linear-continuations) · [Independent checker](../compiler/lean/ContUse.lean)
 
 Run `risp test` to discover public test functions in the project’s `tests/` directory. To select a file or directory explicitly, use `risp test PATH`. [Writing and running script tests](script-tests.md)
 

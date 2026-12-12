@@ -57,7 +57,7 @@ impl Ready {
             return Err(interface("wrong host call arity"));
         }
         for ((_, bounded), k) in s.generics.iter().zip(types) {
-            if !k.ground() || (*bounded && !k.copyable(&[])) {
+            if !k.ground() || k.contains_continuation() || (*bounded && !k.copyable(&[])) {
                 return Err(interface("invalid ground type argument or Copy bound"));
             }
         }
@@ -66,7 +66,7 @@ impl Ready {
             return Err(interface("nonportable result"));
         }
         for (p, v) in s.params.iter().zip(args) {
-            if !valid(v, &p.ty.substitute(&s.generics, types)) {
+            if p.ty.contains_continuation() || !valid(v, &p.ty.substitute(&s.generics, types)) {
                 return Err(interface("invalid host argument"));
             }
         }
@@ -257,7 +257,7 @@ enum Task<'a> {
     Choose(&'a Expr, &'a Expr, Height),
     Call(&'a str, Height),
     Invoke(usize, Height),
-    Close(&'a str, usize),
+    Close(&'a str, usize, bool),
     StartList(ListOp, Height),
     AfterList(Box<ListWalk>, Option<Value>, Height),
     StartLoop(Id, &'a Expr, Height),
@@ -278,6 +278,7 @@ struct Machine<'a, 't, 'h> {
     host: &'h mut dyn HostIo,
     trace: Option<&'t mut Vec<TraceEvent>>,
     activations: usize,
+    next_continuation: u64,
     module: &'a Ready,
     frames: Vec<Frame>,
     store: BTreeMap<usize, Value>,
@@ -300,6 +301,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
             trace,
             host,
             activations: 0,
+            next_continuation: 0,
             frames: vec![Frame::default()],
             store: BTreeMap::new(),
             next: 0,
@@ -695,7 +697,11 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                         ExprNode::Literal(v) => self.put(v.clone()),
                         ExprNode::Function(n, _) => self.put(Value::Function(n.clone())),
                         ExprNode::Closure(n, saved) => {
-                            self.tasks.push(Task::Close(n, saved.len()));
+                            self.tasks.push(Task::Close(
+                                n,
+                                saved.len(),
+                                matches!(e.ty, Type::Cont(..)),
+                            ));
                             for cell in saved.iter().rev() {
                                 self.tasks.push(Task::Expr(cell, h));
                             }
@@ -1071,13 +1077,22 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                     self.record(&a, at, "exchange", None)?;
                     self.tasks.push(Task::Clean(vec![old], Some((a, at))))
                 }
-                Task::Close(name, count) => {
+                Task::Close(name, count, control) => {
                     let mut saved = Vec::with_capacity(count);
                     for _ in 0..count {
                         saved.push(self.value()?);
                     }
                     saved.reverse();
-                    self.put(Value::Closure(name.to_owned(), saved.into()))
+                    if control {
+                        let id = self.next_continuation;
+                        self.next_continuation = id
+                            .checked_add(1)
+                            .ok_or_else(|| fault("continuation identifier exhausted"))?;
+                        self.host.control_event(ControlEvent::Create(id));
+                        self.put(Value::Continuation(id, name.to_owned(), saved))
+                    } else {
+                        self.put(Value::Closure(name.to_owned(), saved.into()))
+                    }
                 }
                 Task::Call(n, h) => self.call(n, h)?,
                 Task::Invoke(arity, h) => {
@@ -1088,6 +1103,12 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                         .ok_or_else(|| fault("missing callee"))?;
                     let n = match self.operands.remove(at) {
                         Arg::Val(Value::Function(n)) => n,
+                        Arg::Val(Value::Continuation(id, n, saved)) => {
+                            self.host.control_event(ControlEvent::Resume(id));
+                            self.operands
+                                .splice(at..at, saved.into_iter().map(Arg::Val));
+                            n
+                        }
                         Arg::Val(Value::Closure(n, saved)) => {
                             self.operands
                                 .splice(at..at, saved.iter().cloned().map(Arg::Val));
@@ -1161,6 +1182,7 @@ fn tag(v: &Value) -> &'static str {
         Value::Json(_) => "Json",
         Value::Bytes(_) => "Bytes",
         Value::Function(_) | Value::Closure(..) => "Fn",
+        Value::Continuation(..) => "Cont",
     }
 }
 fn datum_tag(d: &Datum) -> &'static str {

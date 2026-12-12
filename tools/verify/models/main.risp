@@ -1,0 +1,16 @@
+;; The workspace builds Rust and Lean before this gate. The global audit
+;; covers the lookup and ownership theorems in the same Lake build.
+(import "../lib.risp" command)
+(import "smt.risp" verify-smt)
+(import "fuel.risp" verify-fuel)
+(import "owner.risp" verify-owners)
+(import "lookup.risp" verify-lookup)
+(export main)
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok audited (command "lake" (list String "env" "lean" "tools/verify/models/Theorems.lean")))
+    (let-ok smt (verify-smt))
+    (let-ok fuel (verify-fuel))
+    (let-ok ownership (verify-owners))
+    (verify-lookup)))

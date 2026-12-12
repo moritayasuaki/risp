@@ -147,6 +147,8 @@ A reader error, an unresolved symbol in executable code, or storing a loan insid
 
 ### 4. Types, places, and typing judgments
 
+The executable language also supports a unary control parameter `(Cont A R)` for explicit continuation-passing style. The checker tracks its resolved binder across normal branches and tail calls. The introduction form is `(cont ((x A)) R body)` and its consuming transfer is `(resume k value)`. In `(invoke f k)`, a function of type `(Fn ((Cont A R)) R)` takes ownership of the same `k`. Additional data arguments to `f` precede the continuation. [Typing, effects and examples](risp-host-io.md#linear-continuations)
+
 `Σ` maps each global to its declared signature. `Δ` records type variables and their bounds. `Γ` maps each owner to its data type and its binding mutability. `H` maps each reference name to its mode, referent type, protecting loan identity, static footprint and target description (§5.1). A direct borrow uses its own identity. Several names can describe read-only descendants protected by that same loan. Types are equal by structural equality, with bound variables compared up to renaming. Ground symbols compare by their exact ASCII spelling. Ordinary type parameters are implicitly `Sized`.
 
 The least predicate `CopyΔ` holds for `Unit`, `Bool`, `U32`, `Symbol`, every `Fn` type, an `A` declared with `Copy`, and a `Pair` whose two component types satisfy the predicate. `Datum` is affine. Even a variable holding `(quote ())` moves when evaluated by value. The copyability of function pointers is independent of their parameter and result types. Explicit type substitution is simultaneous and capture-avoiding. [Rust Reference, special types and traits](https://doc.rust-lang.org/reference/special-types-and-traits.html) · [Rust Reference, generic bounds](https://doc.rust-lang.org/reference/trait-bounds.html)
@@ -474,9 +476,9 @@ This staged `inc(7)` returns 8 at minimum fuel 4. Its private helper has the raw
 
 ##### Proof obligations
 
-For any fixed finite successful ordered derivation tree `D`, bounded traversal succeeds exactly when `h(D) ≤ k`. Hence raising a sufficient bound preserves traversal success. The companion program `fuel-proof/check.py` checks the tree and child-list cases of a simultaneous structural induction with Z3. It also checks monotonicity and boundary witnesses. Two mutations produce counterexamples when subtracting the first child’s cost from its next sibling’s fuel or passing the parent’s full fuel to a child. These results cover arbitrary finite tree sizes.
+For any fixed finite successful ordered derivation tree `D`, bounded traversal succeeds exactly when `h(D) ≤ k`. Hence raising a sufficient bound preserves traversal success. The companion program `tools/verify/models/smt.risp` checks the tree and child-list cases of a simultaneous structural induction with Z3. It also checks monotonicity and boundary witnesses. Two mutations produce counterexamples when subtracting the first child’s cost from its next sibling’s fuel or passing the parent’s full fuel to a child. These results cover arbitrary finite tree sizes.
 
-`fuel-proof/Replay.lean` proves that bounded evaluation succeeds exactly when a charged derivation fits the written height. `kernel/lean/CoreReplay.lean` instantiates these rules for the ordinary evaluator in `ownership/CoreMachine.lean`. The store, operands, call frames, view-local initializers and token cleanup all flow through that evaluator. For any complete post-state, `execution_iff_replay` relates a finite ordinary execution in both directions to a successful replay with sufficient physical budget and height. `exact_height` gives the threshold for a fixed successful derivation. `replay_word_runs` relates an accepted public word replay to a returning invocation of the host driver. The Rust and Lean implementations are compared on the same residual source by `conformance/core_execution.py`.
+`fuel-proof/Replay.lean` proves that bounded evaluation succeeds exactly when a charged derivation fits the written height. `kernel/lean/CoreReplay.lean` instantiates these rules for the ordinary evaluator in `ownership/CoreMachine.lean`. The store, operands, call frames, view-local initializers and token cleanup all flow through that evaluator. For any complete post-state, `execution_iff_replay` relates a finite ordinary execution in both directions to a successful replay with sufficient physical budget and height. `exact_height` gives the threshold for a fixed successful derivation. `replay_word_runs` relates an accepted public word replay to a returning invocation of the host driver. The Rust and Lean implementations are compared on the same residual source by `tools/verify/artifact/machine.risp`.
 
 <a id="s10"></a>
 
@@ -664,6 +666,8 @@ The corresponding test in Rust is `let r = first_ref(&p); put(&mut p.1, 21u32); 
 <a id="s11"></a>
 
 ### 11. Type soundness and runtime safety
+
+**Lean coverage.** [The mechanized theorem](../kernel/lean/TypeSoundness.lean) proves value type safety at arbitrary call depths and resource safety on all abstract control paths for the ordinary core. The discussion below also concerns physical ownership, suspended frames and cleanup in the §7 machine. Its full simulation remains open. [Worked examples and proof guide](type-system.md) · [Verification record](verification.md#ordinary-core-type-soundness)
 
 **Core safety theorem.** Let `P ∈ D₀` have a derivation `⊢L P`. Choose a checked ordinary entry function and a ground substitution satisfying its declared bounds. Supply closed owned values of the instantiated payload types and, for shared formals, shared access to live, initialized, externally protected roots of the indicated types. [Interpreter §19](risp-interpreter-spec.md#s19) constructs such a state from portable inputs. Under §7, every finite prefix of the call respects the memory and borrowing properties below. Every nonfinal reachable configuration can take a step. If the call returns `v`, then `v` has the instantiated result type. The theorem permits infinite recursion. It concerns the sequential abstract machine with fresh unbounded storage, finite data trees and wrapping word arithmetic.
 
@@ -916,7 +920,7 @@ The choice of evaluation order and phase fixes each scalar calculation, branch, 
 
 The compiler specification gives the test images for written templates and their executable residual. [Staged compiler comparisons](risp-compiler-spec.md#staged-comparisons)
 
-The Lean module `lean/Staging.lean` models typed generators after phase resolution and slot extraction. Its evaluator is total by structural recursion and finite iteration. A final package contains its signature, body and captured definitions. The linking theorem preserves any compositional source judgment whose slot-call rule depends on the written call signature and ordered actuals. Run `lake build Staging` followed by `python3 -B conformance/check_staging.py` to check public maps and residuals, evaluate the source generators independently, and compare the resulting recursive packages after renaming private slots. Pass `--file FILE` to compare an additional staged input. Connecting the entire Rust front end and all concrete ownership judgments to this Lean model remains a separate proof obligation.
+The Lean module `lean/Staging.lean` models typed generators after phase resolution and slot extraction. Its evaluator is total by structural recursion and finite iteration. A final package contains its signature, body and captured definitions. The linking theorem preserves any compositional source judgment whose slot-call rule depends on the written call signature and ordered actuals. Run `cargo tasks verify-artifacts` to check public maps and residuals, evaluate the source generators independently, and compare the resulting recursive packages after renaming private slots. Pass `--file FILE` to compare an additional staged input. Connecting the entire Rust front end and all concrete ownership judgments to this Lean model remains a separate proof obligation.
 
 <a id="s17"></a>
 
@@ -1294,6 +1298,25 @@ For every path, creating the callback issues exactly one `eprint` request with t
 
 The factory must be public and monomorphic, with one immutable owned `String` parameter and result `(Fn (String) Unit)`. The proof rule recognizes a literal stderr log followed by a returned lambda that captures the parameter and directly writes its own string argument there. Renaming either parameter preserves the proof. Swapping path and text, substituting a constant path or logging again at invocation invalidates it. Changing the log literal alone preserves the claim. The host still decides whether each request succeeds. [Host semantics](risp-host-io.md#capturing-a-factory-argument)
 
+#### Specify the destination and contents of a write
+
+`(WritesFile (write-target f) destination contents)` states which single text-write request calling `f` makes, or which request invoking its returned callback makes. The theorem applies to every choice of string arguments. Write the expected destination and contents in a separate LF file and use `(by-write f)` to check both against the resolved function.
+
+```lisp
+(lf
+  (theorem writer-destination-and-text
+    (WritesFile (write-target writer) (arg 0) (arg 1))
+    (by-write writer)))
+```
+
+The expressions `(arg n)`, `(str "literal")` and `(cat a b)` denote a zero-based argument, a string literal and string concatenation. Direct writers number their parameters in declaration order. For a factory, number **all** factory parameters first, then the callback parameters, regardless of which parameters the closure captures. A callback with the same parameter name as an outer binding refers to its own argument under ordinary lexical scoping.
+
+The target's public signature determines which call performs the write. `WritesFile` specifies the two operands of that request. For the original `writer`, retain the `LogsThenWritesCaptured` theorem as well if exactly one stderr request during creation is part of the specification.
+
+For example, `note-writer` takes a directory and a prefix and returns a callback taking a name and text. Its contract specifies the destination as `(cat (arg 0) (cat (str "/") (arg 2)))` and the contents as `(cat (arg 1) (arg 3))`. With factory inputs `"notes"` and `"> "`, a call with `"todo.txt"` and `"buy tea"` requests a write of `"> buy tea"` to `"notes/todo.txt"`. Check it and the direct writer with `risp prove lf/file-write.risp lf/file-write.lf`. [Functions](../lf/file-write.risp) · [Contracts](../lf/file-write.lf)
+
+The current proof method accepts public monomorphic functions with immutable owned string parameters. A direct writer returns `Unit` from one `write-file`. A factory returns a string-parameter lambda with the same write body and may issue one literal `eprint` before returning it. Each write operand can use parameters, literals and nested `string-concat`. Within the write body, a `begin` block can name intermediate strings with immutable `let` bindings. The checker expands these local names and compares the resulting expressions, including concatenation order and grouping. The expansion limit is 4096 nodes per expression, counting each argument reference, literal and concatenation as one node. Helper calls, conditional writes and multiple writes are outside this method. The host decides whether the request succeeds. For a factory, a failed creation produces no callback.
+
 #### Declarations and checking
 
 An `(lf decl*)` block can appear anywhere among the top-level forms. All blocks in one file share an ordered proof signature. Reserve the LF grammar words and built-in names inside blocks. Rule and theorem names have their own namespace, distinct from executable globals. A declaration can refer to earlier LF declarations and the built-in signature. Its name must be fresh. A binder scopes over its body and uses capture-avoiding substitution. The symbol `type` is the kind of LF types. LF term binders range over inhabitants of such types.
@@ -1306,7 +1329,10 @@ t,u  ::= x | c | n | (lam x t) | (app t u) | (the A t)
        | (core f) | (by-run f n k) | (by-affine f)
        | (file-writer f) | (by-write-file f)
        | (writer-factory f) | (by-writer-factory f)
+       | (write-target f) | (by-write f) | (arg t) | (str "literal") | (cat t u)
 ```
+
+`arg`, `str` and `cat` select constructors in the head position of a list. They remain available as LF variable names in atom position.
 
 Here `F` ranges over family constants including the built-ins, and `n,k` are §2 numerals. A family declaration introduces a fresh opaque family of the well-formed kind `K`. Applying a family consumes one Π binder per index, checking the index and substituting it in the remaining kind until `type` is reached. A rule introduces an object-logic assumption of well-formed type `A`. After opening its leading Π binders, the result must have a user-declared family as its head. A theorem checks its body against a well-formed `A` and then introduces a transparent definition. A derivation using user rules is relative to those rules. Interpreting a new judgment as a fact about Risp also requires a sound interpretation of each of its rules. This use of types to represent judgments follows LF. [Harper, Honsell and Plotkin, *A Framework for Defining Logics*](https://www.lfcs.inf.ed.ac.uk/reports/87/ECS-LFCS-87-23/)
 
@@ -1320,6 +1346,8 @@ Here `F` ranges over family constants including the built-ins, and `n,k` are §2
 Variables and constants synthesize their declared types. To check a term that synthesizes a type, compare the synthesized and expected types by definitional equality. Normalize checked terms by beta reduction, unfolding earlier theorems and erasing annotations. Compare the resulting forms up to renaming of bound variables. Word numerals compare by their §2 values. LF variables are freely reusable in proofs. Executable ownership and staging obligations are checked on the program by §§3–6 and 13.
 
 #### Evidence about the emitted core
+
+The protected family `WritesFile : Πf:WriteTarget. Πp:WriteExpr. Πt:WriteExpr. type` relates the checked target to the specified destination and contents. The checker derives both expressions from the implementation before comparing the resulting type with the LF claim. LF conversion also permits previously proved, transparent `WriteExpr` definitions in either position.
 
 The protected family `LogsThenWritesCaptured : Πf:WriterFactory. type` relates the callback returned by `f` to the path passed to that particular call. The term `(writer-factory f)` identifies the checked public function. `(by-writer-factory f)` establishes the claim by inspecting both the factory and the body of its returned closure.
 
@@ -1348,4 +1376,4 @@ The return theorem assumes a model interpreting dependent products, the three re
 
 For affine reflection, Lean reconstructs a typed expression from the ordinary definition. Whenever the reflected rule supplies `WordAffine (core f) a b`, its certificate proves termination of the public machine call and its result `a*n+b` for every word `n`. The executable LF checker implements the same reflection on its own prepared expression. Differential tests compare their verdicts on real source files. [Reflection and soundness](../lf/LFAffine.lean)
 
-Run `lake build LFAffine LFWriteContract LFWriterFactory CoreEvidence`, `cargo build --locked --offline` and `python3 -B conformance/check_lf.py` from the repository root to repeat the independent Lean comparison. The conformance runner reads actual LF blocks, obtains the ordinary or staged residual and public map from the Rust implementation, and checks the same declarations against the corresponding scalar or I/O semantics in Lean. Its fixtures cover quantified theorems, dependent family indices, transparent expansion, β conversion, protected rules, affine reflection, exact file-write requests, returned writer callbacks and failed replay. [Conformance runner](../conformance/check_lf.py)
+Run `cargo tasks verify-artifacts` from the repository root to repeat the independent Lean comparison. The conformance runner reads actual LF blocks, obtains the ordinary or staged residual and public map from the Rust implementation, and checks the same declarations against the corresponding scalar or I/O semantics in Lean. Its fixtures cover quantified theorems, dependent family indices, transparent expansion, β conversion, protected rules, affine reflection, indexed file-write requests, returned writer callbacks and failed replay. [Conformance runner](../tools/verify/artifact/lf.risp)

@@ -58,7 +58,7 @@
     (let-ok dest (try-temp-file))
     (let stored "stop-session|clear-interactions|start-session")
     (let out (string-concat stored "\ninner\n"))
-    (let warning "雪.risp * — Risp\n")
+    (let warning "雪.risp * — risp\n")
     (let failure (string-concat warning "requested failure\n"))
     (let-ok seed-ok (observe (string-concat seed "") (list String (string-concat joined ""))
       (string-concat dest "") "ok" 7 (string-concat out "") (string-concat warning "") (string-concat stored "")))

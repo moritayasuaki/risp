@@ -1,0 +1,15 @@
+(import "../lib.risp" with-scratch)
+(import "support.risp" setup probe)
+(import "registry.risp" registry)
+(export main)
+
+(def loopback () ((dir String)) (Result Unit)
+  (begin
+    (let-ok root (setup (string-concat dir "")))
+    (let-ok prepared (probe (string-concat dir "") (list String "serve" (string-concat dir "")
+          "target/debug/risp" "tools/verify/os/live.risp" "services" (string-concat root "")
+          (string-concat dir ""))))
+    (let-ok checked (registry root dir #t))
+    (ok (print "Local HTTP clients and registry passed."))))
+
+(def main () () (Result Unit) (with-scratch (fn-val loopback)))

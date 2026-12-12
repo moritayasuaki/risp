@@ -1,0 +1,142 @@
+(import "../lib.risp" command reject equal blocks)
+(import "std/test" expect)
+(import "height.risp" measure exhausted)
+(import "sexpr.risp" items)
+(export verify-fuel)
+
+(def claim () ((name String) (arg String) (result String) (k U32)) String
+  (string-join (list String "(lf (theorem point (Returns (core " (string-concat name "") ") "
+    (string-concat arg "") " " result ") (by-run " name " " arg " " (format-u32 k) ")))") ""))
+
+(def replay () ((file String) (theorem String) (reason String)) (Result Unit)
+  (begin
+    (let-ok contract (try-temp-file))
+    (let-ok saved (try-write-file (string-concat contract "") theorem))
+    (let argv (list String "prove" file contract))
+    (if (string-equal reason "")
+      (begin (let-ok output (command "target/debug/risp" argv)) (equal output "Proved (point)\n"))
+      (reject "target/debug/risp" argv reason))))
+
+(def bounds () ((file String) (name String) (arg String) (result String) (k U32) (limit U32)) (Result Unit)
+  (if (i64-lt (u32-to-i64 k) (u32-to-i64 (add limit 4)))
+    (begin
+      (let theorem (claim (string-concat name "") (string-concat arg "") (string-concat result "") k))
+      (let reason (if (i64-lt (u32-to-i64 k) (u32-to-i64 limit)) "exhausted written derivation height" ""))
+      (let-ok checked (replay (string-concat file "") theorem reason))
+      (bounds file name arg result (add k 1) limit))
+    (begin
+      (let-ok value (from-checked (parse-u32 result) "bad replay result"))
+      (replay file (claim name arg (format-u32 (add value 1)) limit) "LF type mismatch"))))
+
+(def check-height () ((source String) (name String) (arg String) (result String)
+                      (cleanup String) (k U32) (cost U32)) (Result Unit)
+  (if (i64-gt (u32-to-i64 k) (u32-to-i64 (add cost 3))) (ok (unit))
+    (begin
+      (let measured (if (i64-lt (u32-to-i64 k) (u32-to-i64 cost))
+        (exhausted (string-concat source "") (string-concat name "") (string-concat arg "") k)
+        (measure (string-concat source "") (string-concat name "") (string-concat arg "")
+                 (string-concat result "") (format-u32 cost) (string-concat cleanup "") k)))
+      (let-ok exact (match-result measured (ok _v (ok (unit)))
+        (err e (err Unit (string-join (list String (string-concat name "") " at height " (format-u32 k) ": " e) "")))))
+      (check-height source name arg result cleanup (add k 1) cost))))
+
+(def vector () ((source String) (file String) (name String) (arg String)
+                (result String) (height String) (cleanup String)) (Result Unit)
+  (begin
+    (let-ok cost (from-checked (parse-u32 height) "bad replay height"))
+    (let-ok valid (expect (i64-le (u32-to-i64 cost) +32) "unexpectedly large replay height"))
+    (let-ok exact (check-height source (string-concat name "") (string-concat arg "")
+                                (string-concat result "") cleanup 0 cost))
+    (bounds file name arg result 0 cost)))
+
+(def published () ((source String) (spec String)) (Result Unit)
+  (begin
+    (let-ok file (try-temp-file))
+    (let-ok saved (try-write-file (string-concat file "") (string-concat source "")))
+    (let pattern "`([a-z-]+)\\(([0-9]+)\\)` \\| ([0-9]+) \\| ([0-9]+) \\|")
+    (let-ok rows (regex-find-all (string-concat pattern "") spec))
+    (let-ok count (equal (format-u32 (list-len rows)) "11"))
+    (list-fold rows (ok (unit))
+      (lambda ((prior (Result Unit)) (row String)) (Result Unit)
+        (begin
+          (let-ok previous prior)
+          (let-ok fields (regex-find pattern row))
+          (vector source file (list-get-or fields 1 "") (list-get-or fields 2 "")
+             (list-get-or fields 3 "") (list-get-or fields 4 "") ""))))))
+
+(def extra () () (Result Unit)
+  (begin
+    (let file "fuel/extra.risp")
+    (let-ok source (try-read-file (string-concat file "")))
+    (let-ok json (try-read-file "fuel/extra.json"))
+    (let-ok document (json-parse json))
+    (let-ok rows (from-checked (json-as-array document) "bad fuel vector array"))
+    (let names (list-map rows (lambda ((row Json)) String
+      (begin
+        (let fields (json-as-array row))
+        (let name (json-as-string (list-get-or (field fields 1) 0 (json-null))))
+        (field name 1)))))
+    (let-ok coverage (equal (string-join names " ") (string-concat
+      "balanced empty-block nested-block order drop-nil drop-eight scope-exit swap-before-read "
+      "field-read reborrowed call-lambda lazy-branch drop-once drop-nested")))
+    (let divergent-source (string-concat source ""))
+    (let-ok checked (list-fold rows (ok (unit))
+      (lambda ((prior (Result Unit)) (row Json)) (Result Unit)
+        (begin
+          (let-ok previous prior)
+          (let-ok fields (from-checked (json-as-array row) "expected replay vector"))
+          (let-ok width (equal (format-u32 (list-len fields)) "4"))
+          (let-ok name (from-checked (json-as-string (list-get-or fields 0 (json-null))) "expected name"))
+          (let cleanup (if (string-equal name "drop-nil") "1" (if (string-equal name "drop-eight") "17"
+            (if (string-equal name "swap-before-read") "3" (if (string-equal name "scope-exit") "17" "")))))
+          (vector source "fuel/extra.risp" name (json-stringify (list-get-or fields 1 (json-null)))
+            (json-stringify (list-get-or fields 2 (json-null)))
+            (json-stringify (list-get-or fields 3 (json-null))) cleanup)))))
+    (list-fold (list U32 0 1 2 4 8 16) (ok (unit))
+      (lambda ((prior (Result Unit)) (fuel U32)) (Result Unit)
+        (begin (let-ok previous prior)
+          (let-ok divergent (exhausted divergent-source "forever" "7" fuel))
+          (replay file (claim "forever" "7" "7" fuel) "exhausted written derivation height"))))))
+
+(def drops () ((n U32) (text String)) String
+  (if (is-zero n) text (drops (add n 4294967295) (string-concat text " (drop (quote ()))"))))
+
+(def sequence-length () ((n U32)) (Result Unit)
+  (begin
+    (let body (drops n ""))
+    (let source (string-concat "(def flat () ((x U32)) U32 (begin" (string-concat body " x))")))
+    (let-ok file (try-temp-file))
+    (let-ok saved (try-write-file (string-concat file "") (string-concat source "")))
+    (vector source file "flat" "7" "7" (if (is-zero n) "3" "4") (format-u32 n))))
+
+;; Recover the quoted helper and supply its public wrapper independently
+;; of the staging implementation used by the LF checker.
+(def staged-example () ((source String)) (Result Unit)
+  (begin
+    (let module (items (string-concat source "")))
+    (let emit (items (list-get-or module 3 "")))
+    (let code (items (list-get-or emit 4 "")))
+    (let params (list-get-or code 1 ""))
+    (let body (list-get-or code 3 ""))
+    (let var (list-get-or (items (list-get-or (items (string-concat params "")) 0 "")) 0 ""))
+    (let shape (string-join (list String
+      "staged 1 ( base ) ( emit inc ( U32 ) U32 ( code ( (" var "U32 ) ) U32" (string-concat body "") ") )") " "))
+    (let-ok valid (equal (string-join module " ") shape))
+    (let residual (string-join (list String "(def helper ()" params "U32" body
+                         ") (def inc () ((x U32)) U32 (helper x))") " "))
+    (let-ok file (try-temp-file))
+    (let-ok saved (try-write-file (string-concat file "") source))
+    (vector residual file "inc" "7" "8" "4" "")))
+
+(def verify-fuel () () (Result Unit)
+  (begin
+    (let-ok spec (try-read-file "risp-replay-fuel.md"))
+    (let programs (blocks (string-concat spec "") "lisp"))
+    (let-ok count (equal (format-u32 (list-len programs)) "2"))
+    (let-ok ordinary (published (list-get-or programs 0 "") spec))
+    (let-ok staged (staged-example (list-get-or programs 1 "")))
+    (let-ok more (extra))
+    (let-ok lengths (list-fold (list U32 0 1 2 32 128) (ok (unit))
+      (lambda ((prior (Result Unit)) (n U32)) (Result Unit)
+        (begin (let-ok previous prior) (sequence-length n)))))
+    (ok (print "Fuel verified 11 published rows, a staged wrapper, 14 extra vectors and 5 sibling counts including false LF conclusions."))))

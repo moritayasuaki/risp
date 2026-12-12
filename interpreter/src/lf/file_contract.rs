@@ -6,9 +6,8 @@ use risp_kernel::{
 };
 use std::rc::Rc;
 
-fn string_inputs(sig: &Signature, count: usize) -> bool {
+pub(super) fn string_inputs(sig: &Signature) -> bool {
     sig.generics.is_empty()
-        && sig.params.len() == count
         && sig
             .params
             .iter()
@@ -22,7 +21,10 @@ fn whole_owner(arg: &Expr, binder: usize) -> bool {
 /// Both the direct writer and the private lifted target must use the same
 /// primitive and both whole, resolved input owners in their declared order.
 fn writes_arguments(def: &Function) -> bool {
-    if !string_inputs(&def.signature, 2) || def.signature.result != Type::Unit {
+    if !string_inputs(&def.signature)
+        || def.signature.params.len() != 2
+        || def.signature.result != Type::Unit
+    {
         return false;
     }
     let ExprNode::Primitive(op, args) = &def.body.node else {
@@ -33,7 +35,7 @@ fn writes_arguments(def: &Function) -> bool {
         && whole_owner(text, def.signature.params[1].id))
 }
 
-fn result_after_log(body: &Expr) -> Option<&Expr> {
+pub(super) fn result_after_log(body: &Expr) -> Option<&Expr> {
     let ExprNode::Block(stmts, result) = &body.node else {
         return None;
     };
@@ -71,7 +73,11 @@ impl Proof<'_> {
         let sig = &def.signature;
         match op {
             "file-writer" | "by-write-file" => {
-                if !public || !string_inputs(sig, 2) || sig.result != Type::Unit {
+                if !public
+                    || !string_inputs(sig)
+                    || sig.params.len() != 2
+                    || sig.result != Type::Unit
+                {
                     return Err(error(Kind::StaticError, f, "file-writer requires a public, monomorphic (String, String) to Unit function with immutable owned parameters"));
                 }
                 let id = Rc::new(Form::FileWriter(n.to_owned()));
@@ -88,7 +94,8 @@ impl Proof<'_> {
             }
             "writer-factory" | "by-writer-factory" => {
                 if !public
-                    || !string_inputs(sig, 1)
+                    || !string_inputs(sig)
+                    || sig.params.len() != 1
                     || !matches!(&sig.result, Type::Fn(params, ret) if params.as_slice() == [Type::String] && **ret == Type::Unit)
                 {
                     return Err(error(Kind::StaticError, f, "writer-factory requires a public, monomorphic function with one immutable owned String parameter returning (Fn (String) Unit)"));

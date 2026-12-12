@@ -1,0 +1,149 @@
+;; Re-read the linked profile after its module checker accepts it. Translate
+;; the same definitions to Lean, to core risp (a Bool/U32 pair encodes Lookup),
+;; and to C11. Each arm extends the lexical slot stack independently.
+(import "sexpr.risp" items after index-of)
+(export translate)
+
+(def spelling () ((lang String) (module-name String) (name String)) String
+  (begin
+    (let owner (if (string-equal name "search") "catalog" module-name))
+    (if (string-equal lang "lean") (string-join (list String "«" owner "." name "»") "")
+      (string-join (list String owner "_" (string-join (string-split name "-") "_")) ""))))
+
+(def ty () ((lang String) (name String)) String
+  (if (string-equal lang "lean")
+    (if (string-equal name "U32") "UInt32" (if (string-equal name "Lookup") "Result"
+      (if (string-equal name "Symbol") "String" name)))
+    (if (string-equal name "Lookup") "(Pair Bool U32)" name)))
+
+(def slot () ((lang String) (index U32)) String
+  (if (string-equal lang "c") (string-concat "x[" (string-concat (format-u32 index) "]"))
+    (string-concat (if (string-equal lang "lean") "_x" "v") (format-u32 index))))
+
+(def selection () ((lang String) (module-name String) (scope String) (padding String)
+                   (subject String) (arms (List String)) (variant Bool)) String
+  (begin
+    (let lean (string-equal lang "lean"))
+    (let c (string-equal lang "c"))
+    (let start (list-len (string-split scope " ")))
+    (let scrutinee (render (string-concat lang "") (string-concat module-name "")
+      (string-concat scope "") (string-concat padding "") subject))
+    (let temp (if c (string-concat "m[" (string-concat (format-u32 start) "]"))
+                    (string-concat "t" (format-u32 start))))
+    (let-mut cases (list String))
+    (for-each arm arms
+      (begin
+        (let fields (items arm))
+        (let tag (list-get-or fields 0 ""))
+        (let names (if (string-equal tag "nil") (list String)
+                      (items (list-get-or fields 1 ""))))
+        (let-mut local (string-concat scope ""))
+        (let-mut binders (list String))
+        (let-mut pos 0)
+        (for-each name names
+          (begin
+            (assign-root local (string-join (list String local name) " "))
+            (let id (slot (string-concat lang "") (add start pos)))
+            (assign-root binders (list-push binders (if c
+              (string-join (list String id "=" (string-concat temp "") ".fields[" (format-u32 pos) "],") "") id)))
+            (assign-root pos (add pos 1))
+            (unit)))
+        (let body (render (string-concat lang "") (string-concat module-name "") local
+          (string-concat padding "  ") (list-get-or fields 2 (list-get-or fields 1 ""))))
+        (let pattern (if (is-zero pos) "" (string-concat " " (string-join binders " "))))
+        (let branch
+          (if lean (string-join (list String "\n" (string-concat padding "") "| ." tag pattern " => " body) "")
+          (if c (string-join (list String (string-concat temp "") ".tag==" (format-u32 (list-len cases))
+                     " ? (" pattern body ") : ") "")
+          (if variant
+            (if (is-zero pos) body (string-join (list String "(begin (let" pattern
+                 " U32 (field " (string-concat temp "") " 1)) " body ")") ""))
+            (if (is-zero pos) (string-join (list String " (" tag " " body ")") "")
+              (string-join (list String " (" tag " (" pattern ") " body ")") ""))))))
+        (assign-root cases (list-push cases branch))
+        (unit)))
+    (if lean (string-join (list String "(match " scrutinee " with" (string-join cases "") ")") "")
+    (if c (string-join (list String "(" temp "=" scrutinee "," (string-join cases "") "invalid())") "")
+    (if variant (string-join (list String "(begin (let " (string-concat temp "") " " scrutinee ") (if (field "
+                   temp " 0) " (list-get-or cases 1 "") " " (list-get-or cases 0 "") "))") "")
+      (string-join (list String "(match-datum " scrutinee (string-join cases "") ")") ""))))))
+
+(def render () ((lang String) (module-name String) (scope String) (padding String) (source String)) String
+  (begin
+    (let parts (items (string-concat source "")))
+    (let op (list-get-or parts 0 ""))
+    (let variant (string-equal op "case"))
+    (let c (string-equal lang "c"))
+    (let lean (string-equal lang "lean"))
+    (if (string-equal op "") (slot lang (index-of (string-split scope " ") source))
+    (if (if variant #t (string-equal op "match-datum"))
+      (begin
+        (let subject (list-get-or parts (if variant 2 1) ""))
+        (selection lang module-name scope padding subject (after parts (if variant 3 2)) variant))
+      (begin
+        (let call (spelling (string-concat lang "") (string-concat module-name "") (string-concat op "")))
+        (let ctor (string-equal op "make"))
+        (let tag (list-get-or parts 2 ""))
+        (let args (list-map (after parts (if ctor 3 1))
+          (lambda ((arg String)) String (render lang module-name scope padding arg))))
+        (let a (list-get-or args 0 ""))
+        (let b (list-get-or args 1 ""))
+        (let d (list-get-or args 2 ""))
+        (if ctor
+          (if (string-equal tag "missing") (if lean "(Result.missing)" (if c "missing()" "(pair #f 0)"))
+            (if lean (string-concat "(Result.found " (string-concat a ")"))
+              (if c (string-concat "found(" (string-concat a ")"))
+                (string-concat "(pair #t " (string-concat a ")")))))
+        (if (string-equal op "if")
+          (if c (string-join (list String "(" a ".scalar ? " b " : " d ")") "")
+            (string-join (list String "(if " a (if lean " then " " ") b (if lean " else " " ") d ")") ""))
+        (if (string-equal op "symbol-equal")
+          (if c (string-join (list String "boolean(strcmp(" a ".symbol," b ".symbol)==0)") "")
+            (if lean (string-join (list String "(" a " == " b ")") "")
+                     (string-join (list String "(symbol-equal " a " " b ")") "")))
+          (if c (string-join (list String call "(" (string-join args ",") ")") "")
+                (string-join (list String "(" call " " (string-join args " ") ")") ""))))))))))
+
+(def definition () ((lang String) (module-name String) (parts (List String))) String
+  (begin
+    (let name (spelling (string-concat lang "") (string-concat module-name "") (list-get-or parts 1 "")))
+    (let result (ty (string-concat lang "") (list-get-or parts 4 "")))
+    (let-mut env (list String))
+    (let-mut params (list String))
+    (let-mut initial (list String))
+    (for-each param (items (list-get-or parts 3 ""))
+      (begin
+        (let pair-fields (items param))
+        (let index (list-len env))
+        (let id (slot (string-concat lang "") index))
+        (let var (string-concat "v" (format-u32 index)))
+        (let type-name (ty (string-concat lang "") (list-get-or pair-fields 1 "")))
+        (assign-root env (list-push env (list-get-or pair-fields 0 "")))
+        (assign-root initial (list-push initial (string-concat var "")))
+        (assign-root params (list-push params
+          (if (string-equal lang "c") (string-concat "Val " var)
+            (string-join (list String "(" id (if (string-equal lang "lean") " : " " ") type-name ")") ""))))
+        (unit)))
+    (let body (render (string-concat lang "") module-name (string-join env " ") "  " (list-get-or parts 5 "")))
+    (if (string-equal lang "lean")
+      (string-join (list String "def " name " " (string-join params " ") " : " result " :=\n  " body) "")
+    (if (string-equal lang "c")
+      (string-join (list String "static Val " name "(" (string-join params ",") ") {\n"
+        "  Val x[16]={" (string-join initial ",") "}, m[16];\n  return " body ";\n}") "")
+      (string-join (list String "(def " name " () (" (string-join params " ") ") " result " " body ")") "")))))
+
+(def translate () ((lang String) (source String)) String
+  (begin
+    (let module-parts (items source))
+    (let module-name (list-get-or module-parts 1 ""))
+    (let-mut definitions (list String))
+    (for-each declaration (after module-parts 2)
+      (begin
+        (let parts (items declaration))
+        (if (string-equal (list-get-or parts 0 "") "def")
+          (begin
+            (assign-root definitions (list-push definitions
+              (definition (string-concat lang "") (string-concat module-name "") parts)))
+            (unit))
+          (unit))))
+    (string-join definitions "\n\n")))

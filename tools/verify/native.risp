@@ -1,0 +1,221 @@
+;; Compare source typing with rustc metadata and every portable return with
+;; the interpreter, compiled binary and Lean observations of the residual.
+(import "lib.risp" run command reject equal contains blocks rustc with-scratch)
+(import "std/test" expect)
+(export main)
+
+(def append () ((head (List String)) (tail (List String))) (List String)
+  (list-fold tail head (lambda ((xs (List String)) (x String)) (List String) (list-push xs x))))
+
+(def checker () () String ".lake/build/bin/CompilerCheck")
+
+(def metadata () ((dir String) (src String) (expected String)) (Result Unit)
+  (begin
+    (let source (path-join dir "case.risp"))
+    (let image (path-join dir "case.rs"))
+    (let-ok wrote (try-write-file (string-concat source "") src))
+    (let-ok verdict (run "target/debug/risp" (list String "check" (string-concat source ""))))
+    (let errtext (field (field verdict 1) 1))
+    (let actual (if (is-zero (field verdict 0)) "accept"
+      (if (string-contains errtext "FrontError") "scope"
+        (if (string-contains errtext "StaticError") "reject" "inconclusive"))))
+    (let-ok agrees (equal actual (string-concat expected "")))
+    (let args (list String "metadata" source))
+    (if (string-equal expected "scope") (reject "target/debug/risp" args "FrontError")
+      (begin
+        (let-ok rust (command "target/debug/risp" args))
+        (let-ok saved (try-write-file (string-concat image "") rust))
+        (let-ok build (run (rustc) (list String "--edition=2024" "--crate-type=lib" "--emit=metadata"
+          "--error-format=json" "--crate-name=risp_image" "-Awarnings" image "-o" (path-join dir "image.rmeta"))))
+        (let diagnostic (field (field build 1) 1))
+        (let-ok code (regex-find-all "\"code\":\"E[0-9]{4}\"" (string-concat diagnostic "")))
+        (if (is-zero (field build 0)) (equal "accept" expected)
+          (if (is-zero (list-len code)) (err Unit diagnostic) (equal "reject" expected)))))))
+
+(def predict () ((path String) (dir String) (args (List String)) (kind String) (raw String)) (Result Unit)
+  (if (string-equal kind "") (ok (unit))
+    (begin
+      (let image (path-join dir "image.rs"))
+      (let-ok rust (command "target/debug/risp" (list String "emit" (string-concat path ""))))
+      (let-ok wrote (try-write-file (string-concat image "") rust))
+      (let base (list String (string-concat kind "") path image))
+      (let argv (if (string-equal kind "calls")
+        (list String (list-get-or args 0 "") "--depth" "64" (list-get-or args 1 "")) args))
+      (let-ok prediction (command (checker) (append base argv)))
+      (equal prediction raw))))
+
+(def portable () ((dir String) (src String) (args (List String)) (expected String) (kind String)
+                  (negative Bool)) (Result Unit)
+  (begin
+    (let path (path-join dir "call.risp"))
+    (let file (path-join dir "call.rs"))
+    (let exe (path-join dir "call"))
+    (let residual (path-join dir "residual.risp"))
+    (let observed (path-join dir "stdout"))
+    (let-ok wrote (try-write-file (string-concat path "") src))
+    (let-ok result (command "target/debug/risp" (append (list String "run" (string-concat path ""))
+      (list-map args (lambda ((x String)) String x)))))
+    (let-ok interpreted (equal (string-trim result) (string-concat expected "")))
+    (let-ok rust (command "target/debug/risp" (append (list String "emit" (string-concat path ""))
+      (list-map args (lambda ((x String)) String x)))))
+    (let-ok saved (try-write-file (string-concat file "") rust))
+    (let-ok linked (command (rustc) (list String "--edition=2024" "-Awarnings" file "-o" (string-concat exe ""))))
+    (let-ok raw (command exe (list String)))
+    (let-ok native (equal (string-trim raw) expected))
+    (let-ok core (command "target/debug/risp" (list String "residual" (string-concat path ""))))
+    (let-ok lowered (try-write-file (string-concat residual "") core))
+    (let-ok stored (try-write-file (string-concat observed "") (string-concat raw "")))
+    (let check (append (list String "return" residual (string-concat observed ""))
+                (list-map args (lambda ((x String)) String x))))
+    (let-ok approved (command (checker) (list-map check (lambda ((x String)) String x))))
+    (let-ok predicted (predict path dir args kind (string-concat raw "")))
+    (if negative
+      (begin
+        (let-ok shortened (try-write-file (string-concat observed "") (string-trim raw)))
+        (let-ok framing (reject (checker) (list-map check (lambda ((x String)) String x)) "compiled output differs"))
+        (let-ok changed (try-write-file observed "(word 4294967294)\n"))
+        (let-ok value (reject (checker) (list-map check (lambda ((x String)) String x)) "compiled output differs"))
+        (reject (checker) (append check (list String "--steps" "0")) "Limit(runtime)"))
+      (ok (unit)))))
+
+(def expected-value () ((text String)) String
+  (if (string-equal text "(quote (splice () Bool missing))")
+    "(datum (cons (sym splice) (cons nil (cons (sym Bool) (cons (sym missing) nil)))))"
+    (if (if (string-equal text "#t") #t (string-equal text "#f"))
+      (string-concat "(boolean " (string-concat text ")"))
+      (string-concat "(word " (string-concat text ")")))))
+
+(def specification () ((dir String)) (Result Unit)
+  (begin
+    (let-ok source (try-read-file "spec/risp-kernel-spec.md"))
+    (let-ok counts (list-fold (blocks source "lisp") (ok (pair 0 0))
+      (lambda ((prior (Result (Pair U32 U32))) (src String)) (Result (Pair U32 U32))
+        (begin
+          (let-ok n prior)
+          (let header (list-get-or (string-split src "\n") 0 ""))
+          (let tag (list-get-or (string-split header "  ") 0 ""))
+          (let accept (if (string-equal tag ";; accept") #t (string-equal tag ";; staged-accept")))
+          (let deny (if (string-equal tag ";; reject") #t (string-equal tag ";; staged-reject")))
+          (let scope (string-equal tag ";; stage-scope-error"))
+          (if (if accept #t (if deny #t scope))
+            (begin
+              (let-ok checked (metadata (string-concat dir "") (string-concat src "")
+                (if accept "accept" (if deny "reject" "scope"))))
+              (let value (list-get-or (string-split header "  result ") 1 ""))
+              (let-ok called (if accept (portable dir src (list String "run") (expected-value value) ""
+                                    (is-zero (field n 1))) (ok (unit))))
+              (ok (pair (add (field n 0) 1) (add (field n 1) (if accept 1 0)))))
+            (ok n))))))
+    (expect (if (i64-ge (u32-to-i64 (field counts 0)) +31)
+             (i64-ge (u32-to-i64 (field counts 1)) +14) #f) "missing kernel examples")))
+
+(def damage () ((dir String) (path String) (before String) (after String)) (Result Unit)
+  (begin
+    (let image (path-join dir "image.rs"))
+    (let-ok rust (command "target/debug/risp" (list String "emit" (string-concat path ""))))
+    (let parts (string-split rust before))
+    (let-ok single (expect (i64-equal (u32-to-i64 (list-len parts)) +2) before))
+    (let-ok saved (try-write-file (string-concat image "") rust))
+    (let-ok checked (command (checker) (if (string-equal path "compiler/examples/calls.risp")
+      (list String "calls" (string-concat path "") (string-concat image "") "select-step" "--depth" "64" "(word 4)")
+      (list String "module" (string-concat path "") (string-concat image "")))))
+    (let-ok altered (try-write-file (string-concat image "") (string-join parts after)))
+    (reject (checker) (if (string-equal path "compiler/examples/calls.risp")
+      (list String "calls" path image "select-step" "--depth" "32" "(word 4)")
+      (list String "module" path image)) "differs from the verified translation")))
+
+(def interface-case () ((dir String) (path String) (op String) (args (List String)) (reason String))
+    (Result Unit)
+  (begin
+    (let image (path-join dir "image.rs"))
+    (let-ok rust (command "target/debug/risp" (list String "emit" (string-concat path ""))))
+    (let-ok saved (try-write-file (string-concat image "") rust))
+    (reject (checker) (append (list String op path image) args) reason)))
+
+(def verify () ((dir String)) (Result Unit)
+  (begin
+    (let-ok spec (specification (string-concat dir "")))
+    (let-ok a (metadata (string-concat dir "") (read-file "ownership/last-use.risp") "accept"))
+    (let-ok b (metadata (string-concat dir "") (read-file "ownership/write-before-read.risp") "reject"))
+    (let-ok staged0 (metadata (string-concat dir "")
+      "(staged 1 (base) (emit run () U32 (code () U32 (invoke (lambda () U32 (splice () U32 (lift U32 42)))))))" "accept"))
+    (let-ok staged1 (metadata (string-concat dir "")
+      "(staged 1 (base) (emit run () U32 (code () U32 (invoke (lambda () U32 (splice () U32 (lift Bool #t)))))))" "reject"))
+    (let-ok staged2 (metadata (string-concat dir "")
+      "(staged 1 (base) (emit run () U32 (code () U32 (splice (Unit) U32 (code ((u Unit)) U32 1)))))" "reject"))
+    (let-ok staged3 (metadata (string-concat dir "")
+      "(staged 1 (base) (emit run () U32 (code () U32 (splice () U32 (code ((u Unit)) U32 1)))))" "reject"))
+    (let-ok corrupt0 (damage (string-concat dir "") "compiler/examples/scalars.risp"
+      "a.wrapping_add(b)" "a.wrapping_sub(b)"))
+    (let-ok corrupt1 (damage (string-concat dir "") "compiler/examples/scalars.risp"
+      "add32(x0, x1)" "add32(x1, x1)"))
+    (let-ok corrupt2 (damage (string-concat dir "") "compiler/examples/scalars.risp"
+      "is_zero(x0)" "is_zero(x1)"))
+    (let-ok corrupt3 (damage (string-concat dir "") "compiler/examples/construct.risp"
+      "Dat::Num(7u32)" "Dat::Num(8u32)"))
+    (let-ok corrupt4 (damage (string-concat dir "") "stdlib/core.risp"
+      "g1(&*x5)" "g1(&*x4)"))
+    (let-ok corrupt5 (damage (string-concat dir "") "stdlib/core.risp"
+      "make_cons(Dat::Sym(x0), Dat::Nil)" "make_cons(Dat::Nil, Dat::Sym(x0))"))
+    (let-ok corrupt6 (damage (string-concat dir "") "compiler/examples/calls.risp"
+      "tmp2: fn(u32) -> u32 = g1" "tmp2: fn(u32) -> u32 = g0"))
+    (let-ok bad0 (interface-case (string-concat dir "") "compiler/examples/scalars.risp" "predict"
+      (list String "enabled" "(word 0)") "InterfaceError"))
+    (let-ok bad1 (interface-case (string-concat dir "") "compiler/examples/scalars.risp" "predict"
+      (list String "score" "(word 0)") "InterfaceError"))
+    (let-ok bad2 (interface-case (string-concat dir "") "compiler/examples/scalars.risp" "predict"
+      (list String "hidden") "InterfaceError"))
+    (let-ok bad3 (interface-case (string-concat dir "") "compiler/examples/construct.risp" "predict"
+      (list String "packet" "(word 7)" "(word 9)" "(boolean #f)") "InterfaceError"))
+    (let-ok bad4 (interface-case (string-concat dir "") "compiler/examples/calls.risp" "calls"
+      (list String "select-step" "--depth" "1" "(word 4)") "Limit(target-depth)"))
+    (let-ok bad5 (interface-case (string-concat dir "") "compiler/examples/calls.risp" "calls"
+      (list String "spin" "--depth" "100" "(word 4)") "Limit(target-depth)"))
+    (let-ok bad6 (interface-case (string-concat dir "") "compiler/examples/calls.risp" "calls"
+      (list String "select-step" "--depth" "32" "(boolean #t)") "InterfaceError"))
+    (let-ok loop (reject "target/debug/risp" (list String "run" "compiler/examples/calls.risp" "spin" "--steps" "100" "(word 4)") "Limit(runtime)"))
+    (let-ok plain (command "target/debug/risp" (list String "emit" "examples/increment.risp")))
+    (let path (path-join dir "increment.rs"))
+    (let-ok saved (try-write-file (string-concat path "") plain))
+    (let-ok checked (command (checker) (list String "module" "examples/increment.risp" path)))
+    (let-ok lf-inc (portable (string-concat dir "") (read-file "lf/return-proof.risp")
+      (list String "inc" "(word 41)") "(word 42)" "" #f))
+    (let-ok host-symbol (portable (string-concat dir "") (read-file "stdlib/core.risp")
+      (list String "singleton-symbol" "(symbol outside-program)") "(datum (cons (sym outside-program) nil))" "" #f))
+    (let-ok improper-spine (portable (string-concat dir "") (read-file "stdlib/core.risp")
+      (list String "spine" "(datum (cons (num 9) (sym tail)))") "(word 1)" "" #f))
+    (let-ok instantiation (portable (string-concat dir "") "(def dup ((T Copy)) ((x T)) (Pair T T) (pair x x))"
+      (list String "dup" "--type" "U32" "(word 4294967295)") "(pair (word 4294967295) (word 4294967295))" "" #f))
+    (let-ok host-wrap (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "score" "(word 4294967295)" "(word 1)" "(symbol high)") "(word 0)" "predict" #f))
+    (let-ok host-bonus (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "score" "(word 0)" "(word 17)" "(symbol high)") "(word 17)" "predict" #f))
+    (let-ok host-other (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "score" "(word 9)" "(word 3)" "(symbol outside)") "(word 0)" "predict" #f))
+    (let-ok host-mutable (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "enabled" "(boolean #f)") "(boolean #f)" "predict" #f))
+    (let-ok host-unit (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "ack" "unit") "unit" "predict" #f))
+    (let-ok host-empty (portable (string-concat dir "") (read-file "compiler/examples/scalars.risp")
+      (list String "empty") "(word 7)" "predict" #f))
+    (let-ok increment (portable (string-concat dir "") (read-file "examples/increment.risp")
+      (list String "inc" "(word 4294967295)") "(word 0)" "predict" #f))
+    (let-ok generated-inc (portable (string-concat dir "") (read-file "examples/generated-inc.risp")
+      (list String "inc" "(word 41)") "(word 42)" "" #f))
+    (let-ok owned-packet (portable (string-concat dir "") (read-file "compiler/examples/construct.risp")
+      (list String "packet" "(symbol external)" "(word 4294967295)" "(boolean #t)") "(datum (cons (sym external) (cons (num 0) (cons (bool #t) (cons (sym tail) (cons (num 7) nil))))))" "predict" #f))
+    (let-ok owned-plain (portable (string-concat dir "") (read-file "compiler/examples/construct.risp")
+      (list String "packet" "(symbol fresh)" "(word 9)" "(boolean #f)") "(datum (cons (sym fresh) (cons (num 9) (cons (bool #f) (cons (sym tail) (cons (num 7) nil))))))" "predict" #f))
+    (let-ok owned-empty (portable (string-concat dir "") (read-file "compiler/examples/construct.risp")
+      (list String "empty-tree") "(datum nil)" "predict" #f))
+    (let-ok mutual-zero (portable (string-concat dir "") (read-file "compiler/examples/calls.risp")
+      (list String "select-step" "(word 0)") "(word 1)" "calls" #f))
+    (let-ok mutual-nonzero (portable (string-concat dir "") (read-file "compiler/examples/calls.risp")
+      (list String "select-step" "(word 4)") "(word 0)" "calls" #f))
+    (let-ok nested-dispatch (portable (string-concat dir "") (read-file "compiler/examples/calls.risp")
+      (list String "nested" "(word 3)") "(word 3)" "calls" #f))
+    (let-ok library-tag (portable (string-concat dir "") (read-file "stdlib/core.risp")
+      (list String "is-cons" "(datum (cons (num 2) (sym tail)))") "(boolean #t)" "" #f))
+    (ok (print "Source and Rust metadata, portable calls, Lean predictions and mutation controls passed."))))
+
+(def main () () (Result Unit) (with-scratch (fn-val verify)))

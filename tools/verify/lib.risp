@@ -1,0 +1,113 @@
+;; Shared operations for the release checks. Only use cleanup on a directory
+;; freshly reserved by scratch. Never traverse a symlink during cleanup.
+(import "std/test" expect)
+(export run command reject equal contains scratch cleanup with-scratch rustc blocks solve capture capture-as)
+
+(def rustc () () String
+  (begin (let value (env-get "RUSTC")) (let tool (field value 1)) (if (string-equal tool "") "rustc" tool)))
+
+(def equal () ((actual String) (expected String)) (Result Unit)
+  (if (string-equal actual expected) (ok (unit))
+    (err Unit (string-join (list String "expected " expected ", got " actual) ""))))
+
+(def contains () ((text String) (part String)) (Result Unit)
+  (if (string-contains text part) (ok (unit))
+    (err Unit (string-join (list String "missing " part " in " text) ""))))
+
+(def run () ((program String) (args (List String))) (Result (Pair U32 (Pair String String)))
+  (from-tagged (try-run-process-with program args "" (map-empty String) 600000)))
+
+(def command () ((program String) (args (List String))) (Result String)
+  (begin
+    (let description (string-concat program (string-concat " " (string-join args " "))))
+    (let-ok child (run program args))
+    (let streams (field child 1))
+    (if (is-zero (field child 0)) (ok (field streams 0))
+      (err String (string-join (list String description " exited " (format-u32 (field child 0))
+        "\n" (field streams 0) (field streams 1)) "")))))
+
+(def reject () ((program String) (args (List String)) (reason String)) (Result Unit)
+  (begin
+    (let description (string-concat program (string-concat " " (string-join args " "))))
+    (let-ok child (run program args))
+    (if (is-zero (field child 0)) (err Unit (string-concat "unexpected success: " description))
+      (contains (field (field child 1) 1) reason))))
+
+(def scratch () () (Result String)
+  (begin
+    (let-ok reservation (try-temp-file))
+    (let dir (string-concat reservation ".verify"))
+    (let-ok made (try-make-dir (string-concat dir "")))
+    (ok dir)))
+
+(def remove-entry () ((path String)) (Result Unit)
+  (begin
+    (let-ok info (try-file-info (string-concat path "")))
+    (if (string-equal (field info 0) "directory")
+      (begin
+        (let-ok entries (try-list-dir (string-concat path "")))
+        (let parent (string-concat path ""))
+        (let-ok children (list-fold entries (ok (unit))
+          (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+            (begin (let-ok checked prior) (remove-entry (path-join parent name))))))
+        (from-tagged (try-remove-dir path)))
+      (from-tagged (try-remove-file path)))))
+
+(def cleanup () ((dir String)) (Result Unit)
+  (begin
+    (let-ok reserved (regex-test "^[0-9]+\\.verify$" (path-name dir)))
+    (let-ok private (regex-test "^risp-temp-[a-f0-9]+$" (path-name (path-parent dir))))
+    (if (if reserved private #f) (remove-entry dir)
+      (err Unit (string-concat "not a verification scratch directory: " dir)))))
+
+(def with-scratch () ((use (Fn (String) (Result Unit)))) (Result Unit)
+  (begin
+    (let-ok dir (scratch))
+    (let result (invoke use (string-concat dir "")))
+    (let cleaned (cleanup dir))
+    (let-ok passed result)
+    cleaned))
+
+(def blocks () ((source String) (language String)) (List String)
+  (begin
+    (let marker (string-join (list String "\n```" language "\n") ""))
+    (let-mut first #t)
+    (let-mut rows (list String))
+    (for-each part (string-split (string-concat "\n" source) marker)
+      (if first (begin (assign-root first #f) (unit))
+        (begin
+          (let body (list-get-or (string-split part "\n```") 0 ""))
+          (assign-root rows (list-push rows (string-concat body "\n")))
+          (unit))))
+    rows))
+
+(def solve () ((source String)) (Result (List String))
+  (begin
+    (let-ok file (try-temp-file))
+    (let-ok wrote (try-write-file (string-concat file "") source))
+    (let-ok output (command "z3" (list String "-smt2" file)))
+    (from-tagged (regex-find-all "\\S+" output))))
+
+;; The native fixture gives us all three byte streams and non-UTF8 argv.
+(def capture-as () ((mode String) (cwd String) (program String) (args (List String)) (input Bytes))
+    (Result (Pair U32 (Pair Bytes Bytes)))
+  (begin
+    (let-ok src (try-temp-file))
+    (let-ok out (try-temp-file))
+    (let-ok diagnostic (try-temp-file))
+    (let-ok wrote (try-write-file-bytes (string-concat src "") input))
+    (let argv (list-fold args (list String mode (string-concat src "") (string-concat out "")
+                                  (string-concat diagnostic "") cwd program)
+      (lambda ((xs (List String)) (arg String)) (List String) (list-push xs arg))))
+    (let-ok status (command "target/verify-host" argv))
+    (let-ok code (from-checked (parse-u32 (string-trim status)) "invalid child status"))
+    (let-ok stdout (try-read-file-bytes (string-concat out "")))
+    (let-ok stderr (try-read-file-bytes (string-concat diagnostic "")))
+    (let-ok a (try-remove-file src))
+    (let-ok b (try-remove-file out))
+    (let-ok c (try-remove-file diagnostic))
+    (ok (pair code (pair stdout stderr)))))
+
+(def capture () ((cwd String) (program String) (args (List String)) (input Bytes))
+    (Result (Pair U32 (Pair Bytes Bytes)))
+  (capture-as "capture" cwd program args input))

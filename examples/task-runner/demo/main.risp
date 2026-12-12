@@ -1,0 +1,10 @@
+(import "count.risp" report)
+(export main)
+
+(def main () ((args (List String))) (Result Unit)
+  (if (i64-equal (u32-to-i64 (list-len args)) +1)
+    (begin
+      (let-ok text (try-read-file (list-get-or args 0 "")))
+      (let-ok summary (report text))
+      (ok (print summary)))
+    (err Unit "usage: wordcount FILE")))

@@ -1,0 +1,161 @@
+(import "../lib.risp" run equal command contains blocks)
+(import "std/test" expect)
+(import "util.risp" starts inspect-block cat rows length-is lean-check replace-all replace-one append-args first-word)
+(export typing)
+
+(def positive () () (List String)
+  (begin
+    (let kernel (blocks (read-file "spec/risp-kernel-spec.md") "lisp"))
+    (let ordinary (list-filter kernel (lambda ((src String)) Bool (starts src ";; accept"))))
+    (let staged (list-filter kernel (lambda ((src String)) Bool
+      (if (string-contains src "emit inc ") (starts src "(staged") #f))))
+    (let interpreter (blocks (read-file "spec/risp-interpreter-spec.md") "lisp"))
+    (append-args ordinary (append-args (list String
+      (inspect-block (list-map interpreter (lambda ((s String)) String s)) "(def is-cons ")
+      (read-file "ownership/last-use.risp") (read-file "fuel/extra.risp")
+      (list-get-or (blocks (read-file "risp-replay-fuel.md") "lisp") 0 "")
+      (inspect-block interpreter "(staged 1")) staged))))
+
+(def negative () () (List String)
+  (begin
+    (let kernel (blocks (read-file "spec/risp-kernel-spec.md") "lisp"))
+    (let rejected (list-filter kernel (lambda ((src String)) Bool (starts src ";; reject"))))
+    (let interpreter (blocks (read-file "spec/risp-interpreter-spec.md") "lisp"))
+    (let examples (list-filter interpreter (lambda ((src String)) Bool
+      (if (starts (string-concat src "") "(def before ") #t (starts src "(def bad-child ")))))
+    (let base (inspect-block interpreter "(def is-cons "))
+    (let bad (list-map examples (lambda ((s String)) String (string-concat base s))))
+    (append-args rejected (append-args bad (list String
+      (read-file "ownership/write-before-read.risp")
+      "(def bad () () U32 unknown)" "(def bad () () Unit (drop 0))"
+      "(def bad () () (Fn () U32) (lambda () U32 wrong))" "(quote x!)" "(")))))
+
+(def observe () ((program String) (args (List String))) (Result String)
+  (begin
+    (let-ok child (run program args))
+    (let streams (field child 1))
+    (ok (if (is-zero (field child 0)) (string-trim (field streams 0))
+          (first-word (field streams 1))))))
+
+(def compare-preparation () ((file String) (src String) (wanted Bool)) (Result String)
+  (begin
+    (let-ok wrote (try-write-file (string-concat file "") (string-concat src "")))
+    (let-ok certificate (if wanted
+      (command "target/debug/risp" (list String "certificate" (string-concat file ""))) (ok "")))
+    (let-ok staged (if (starts src "(staged")
+      (begin
+        (let-ok ordinary (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+        (from-tagged (try-write-file (string-concat file "") ordinary))) (ok (unit))))
+    (let-ok rust (observe "target/debug/risp" (list String "check" (string-concat file ""))))
+    (let-ok lean (observe ".lake/build/bin/coreCheck" (list String file)))
+    (let-ok verdict (expect (if (starts (string-concat rust "") "Ready ") wanted (if wanted #f #t))
+      (string-concat "unexpected core result " rust)))
+    (let-ok same (equal rust lean))
+    (ok certificate)))
+
+(def damaged () ((file String) (texts (List String)) (before String) (after String)) (Result Unit)
+  (begin
+    (let key (string-concat before ""))
+    (let matches (list-filter texts (lambda ((s String)) Bool (string-contains s key))))
+    (let-ok corrupted (replace-one (list-get-or matches 0 "") before after))
+    (let-ok rejected (lean-check file corrupted #f))
+    (contains rejected "error:")))
+
+(def check-certs () ((file String) (certs (List String))) (Result Unit)
+  (begin
+    (let-mut id 0)
+    (let-mut examples (list String "import CoreTyping\n"))
+    (for-each text (list-map certs (lambda ((s String)) String s))
+      (begin
+        (let body (replace-all text "import CoreTyping\n" ""))
+        (let name (string-concat "Risp.Fixture" (format-u32 id)))
+        (assign-root examples (list-push examples (replace-all body "Risp.Certificate" name)))
+        (assign-root id (add id 1))
+        (unit)))
+    (let-ok lean (lean-check (string-concat file "") (string-join examples "\n") #t))
+    (let-ok count (length-is (list-len (string-split lean "depends on axioms")) (add 1 id)))
+    (let-ok clean (expect (if (string-contains lean "sorryAx") #f #t) "admitted core theorem"))
+    (let changes (list (Pair String String)
+      (pair "(.load 1)" "(.load 0)")
+      (pair "(.owner ⟨2, []⟩ true)" "(.owner ⟨2, []⟩ false)")
+      (pair "(.value .word) []" "(.value .bool) []")
+      (pair "(.setRoot 0)" "(.setRoot 2)")
+      (pair "(.reborrow " "(.load ")))
+    (list-fold changes (ok (unit))
+      (lambda ((prior (Result Unit)) (change (Pair String String))) (Result Unit)
+        (begin
+          (let-ok already prior)
+          (damaged file certs (field change 0) (field change 1)))))))
+
+;; A same-typed binder collision must fail because of freshness.
+(def collision () ((file String) (src String)) (Result Unit)
+  (begin
+    (let-ok wrote (try-write-file (string-concat src "") "(def test () ((arg U32)) U32 (begin (let hold U32 1) arg))"))
+    (let-ok cert (command "target/debug/risp" (list String "certificate" src)))
+    (let-ok count (length-is (list-len (string-split cert ".bind 1 false")) 2))
+    (let prefix (list-get-or (string-split cert "theorem typed") 0 ""))
+    (let-ok stale (replace-one prefix ".bind 1 false" ".bind 0 false"))
+    (let-ok proof (lean-check file (cat (list String stale
+      "\nexample : image.defs.all (fun d => accepted image.program d.sig d.body) = true := by decide\n"
+      "example : image.valid = false := by decide\nend Risp.Certificate\n")) #t))
+    (ok (unit))))
+
+(def control () ((file String) (src String) (before String) (edits (List String))) (Result Unit)
+  (begin
+    (let-ok cert (command "target/debug/risp" (list String "control-certificate" src)))
+    (let-ok lean (lean-check (string-concat file "") (string-concat cert "") #t))
+    (list-fold edits (ok (unit))
+      (lambda ((prior (Result Unit)) (edit String)) (Result Unit)
+        (begin
+          (let-ok done prior)
+          (damaged file (list String cert) before edit))))))
+
+(def control-case () ((file String) (src String) (fields (List String))) (Result Unit)
+  (begin
+    (let wanted (string-equal (list-get-or fields 0 "") "yes"))
+    (let literal (list-get-or fields 1 ""))
+    (let text (if (string-contains literal ".risp") (read-file literal) literal))
+    (let-ok wrote (try-write-file (string-concat src "") (string-concat text "")))
+    (let-ok response (run "target/debug/risp" (list String "check" src)))
+    (let-ok valid (expect (if (is-zero (field response 0)) wanted (if wanted #f #t))
+      (string-concat "unexpected continuation verdict " text)))
+    (from-tagged (try-append-file file (cat (list String
+      "#guard (Risp.ContFront.prepare " (json-stringify (json-string text)) ".toUTF8).isOk == "
+      (if wanted "true" "false") "\n"))))))
+
+(def typing () ((dir String)) (Result Unit)
+  (begin
+    (let positives (positive))
+    (let negatives (negative))
+    (let-ok n (length-is (list-len positives) 14))
+    (let-ok m (length-is (list-len negatives) 19))
+    (let src (path-join dir "module.risp"))
+    (let-ok certs (list-fold positives (ok (list String))
+      (lambda ((prior (Result (List String))) (code String)) (Result (List String))
+        (begin
+          (let-ok done prior)
+          (let-ok cert (compare-preparation src code #t))
+          (ok (list-push done cert))))))
+    (let bad (path-join dir "negative.risp"))
+    (let-ok errors (list-fold negatives (ok (unit))
+      (lambda ((prior (Result Unit)) (code String)) (Result Unit)
+        (begin
+          (let-ok done prior)
+          (let-ok rejected (compare-preparation bad code #f))
+          (ok (unit))))))
+    (let file (path-join dir "Types.lean"))
+    (let-ok core (check-certs (string-concat file "") certs))
+    (let-ok binder (collision (string-concat file "") (path-join dir "binder.risp")))
+    (let-ok resumes (control (string-concat file "") "examples/continuation-io.risp"
+      "(.resume (.move 0) .atom)" (list String ".atom" "(.resume (.move 1) .atom)"
+      "(.bundle (.resume (.move 0) .atom) (.resume (.move 0) .atom))")))
+    (let-ok transfer (control (string-concat file "") "examples/continuation-forward.risp"
+      "(.invokeCps (.access 3) (.move 1))" (list String ".atom" "(.invokeCps (.access 3) (.move 0))"
+      "(.invokeCps (.bundle (.access 1) (.access 3)) (.move 1))")))
+    (let cases (path-join dir "Control.lean"))
+    (let-ok init (try-write-file (string-concat cases "") "import ContFront\n"))
+    (let path (string-concat cases ""))
+    (let-ok checked (rows "control.jsonl" 54
+      (lambda ((row (List String))) (Result Unit) (control-case cases (path-join dir "control.risp") row))))
+    (let-ok verified (command "lake" (list String "env" "lean" path)))
+    (ok (print "Lean and Rust checked 33 core modules, 54 continuation cases and 12 certificate corruptions."))))

@@ -5,13 +5,13 @@
 
 ;; Each vocabulary is an ASCII space-delimited set of complete source tokens.
 (def editor-keywords () () String
-  "def view import export let let-ok if begin lambda invoke fn-val drop match staged lf")
+  "def view import export let let-ok let-mut if begin lambda invoke cont resume fn-val inst drop match match-datum match-ref match-result borrow share reborrow load write-ref assign-root replace-place staged lf theorem")
 
 (def editor-types () () String
-  "Unit Bool U32 I64 F64 String Bytes Datum Pair List Result Fn Json")
+  "Unit Bool U32 I64 F64 Date Symbol String Bytes Datum Pair List Map Result Fn Cont Json Copy")
 
 (def editor-title () ((name String) (dirty Bool)) String
-  (string-concat name (if dirty " * — Risp" " — Risp")))
+  (string-concat name (if dirty " * — risp" " — risp")))
 
 (def editor-send () ((text String)) String
   (string-concat text "\n"))
@@ -28,7 +28,28 @@
   (if enabled (list-push requests command) requests))
 
 (def after-document () ((requests (List String))) (List String)
-  (list-push (list-push (list-push requests "clear-interactions") "refresh-title") "status-ready"))
+  (list-push (list-push (list-push (list-push requests "clear-interactions")
+                                  "refresh-title") "status-ready") "open-review"))
+
+;; Permission belongs to one Run request. Confirmation precedes every
+;; destructive step so declining leaves the current session untouched.
+(def run-requests () ((full Bool) (running Bool)) (List String)
+  (begin
+    (let confirmed (append-if (list String) full "confirm-access"))
+    (let stopped (append-if confirmed running "stop-session"))
+    (list-push (list-push stopped "clear-interactions")
+               (if full "start-full-session" "start-session"))))
+
+(def review-event () ((action String)) (List String)
+  (if (string-equal action "check") (list String "start-review")
+  (if (string-equal action "hide-review") (list String "hide-review")
+  (if (string-equal action "changed") (list String "refresh-review" "refresh-title")
+  (if (string-equal action "back") (list String "go-back")
+  (if (string-contains action " ") (list String)
+  (if (string-contains " modules stages definition explain dom blocks ellipsis indent math category hands "
+                       (string-concat " " (string-concat action " ")))
+      (list String "inspect")
+      (list String))))))))
 
 (def session-event () ((action String) (running Bool) (input-open Bool)) (List String)
   (begin
@@ -37,16 +58,15 @@
         (append-if (list String) accepting "send-input")
     (if (string-equal action "eof")
         (if accepting (list String "close-input" "status-input-closed") (list String))
-    (if (string-equal action "run")
-        (begin (let previous (append-if (list String) running "stop-session"))
-               (list-push (list-push previous "clear-interactions") "start-session"))
+    (if (string-equal action "run") (run-requests #f running)
+    (if (string-equal action "run-full") (run-requests #t running)
     (if (string-equal action "stop")
         (if running (list String "stop-session" "status-stopped") (list String))
     (if (string-equal action "started") (list String "status-running" "focus-input")
     (if (string-equal action "stopped") (list String "status-stopped")
     (if (string-equal action "exited") (list String "status-ended")
     (if (string-equal action "failed") (list String "status-failed")
-        (list String)))))))))))
+        (review-event action))))))))))))
 
 (def editor-action () ((action String) (dirty Bool) (running Bool) (input-open Bool)) (List String)
   (if (string-equal action "new")
@@ -66,5 +86,4 @@
   (if (string-equal action "save") (list String "save-document")
   (if (string-equal action "save-as") (list String "save-document-as")
   (if (string-equal action "saved") (list String "refresh-title")
-  (if (string-equal action "changed") (list String "refresh-title")
-      (session-event action running input-open))))))))))
+      (session-event action running input-open)))))))))

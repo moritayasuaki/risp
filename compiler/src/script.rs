@@ -120,6 +120,7 @@ fn emit_entry(m: &Ready, sites: Option<&[SourceSite]>) -> Result<String> {
         source.push_str("    let options = risp_grants::Invocation::parse(args)?;\n    let args = options.args;\n");
     } else if emitter.host_io {
         append_process_host(&mut source, m, "main");
+        emitter.start_control(&mut source);
     }
     let actuals = match shape {
         Arguments::Strings => vec!["args".to_string()],
@@ -157,7 +158,9 @@ fn emit_entry(m: &Ready, sites: Option<&[SourceSite]>) -> Result<String> {
     let call = emitter.call(&emitter.item("main", &[])?, actuals);
     let result = &m.functions()["main"].signature.result;
     if sites.is_some() {
-        source.push_str("    let mut restricted = restricted_host::RestrictedHost::with_once(&options.reads, &options.writes, &options.write_once, options.stderr)?;\n    let host = &mut restricted;\n    let result = (|| -> std::io::Result<Result<u8, String>> {\n");
+        source.push_str("    let mut restricted = restricted_host::RestrictedHost::with_once(&options.reads, &options.writes, &options.write_once, options.stderr)?;\n    let host = &mut restricted;\n");
+        emitter.start_control(&mut source);
+        source.push_str("    let result = (|| -> std::io::Result<Result<u8, String>> {\n");
         match result {
             Type::Outcome(inner) => {
                 let status = if **inner == Type::U32 { "n as u8" } else { "0" };

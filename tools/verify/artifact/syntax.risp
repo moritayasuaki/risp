@@ -1,0 +1,46 @@
+;; Generate Lean syntax trees and template slots from source forms.
+(import "util.risp" starts cat after)
+(import "forms.risp" children quote-lean)
+(export par tree signature types template cons-list last-item)
+
+(def par () ((items (List String))) String
+  (cat (list String "( " (string-join items " ") " )")))
+
+(def last-item () ((items (List String))) String
+  (list-get-or items (add (list-len items) 4294967295) ""))
+
+(def types () ((params String)) String
+  (par (list-map (children params) (lambda ((p String)) String (last-item (children p))))))
+
+(def tree () ((t String)) String
+  (if (starts (string-concat t "") "(")
+    (cat (list String "(Tree.ofList [" (string-join (list-map (children t) (fn-val tree)) ", ") "])"))
+    (cat (list String "(.atom " (quote-lean t) ")"))))
+
+(def signature () ((params String) (ret String)) String
+  (cat (list String "⟨" (tree params) ", " (tree ret) "⟩")))
+
+(def cons-list () ((items (List String)) (end String)) String
+  (begin
+    (let-mut lhs "")
+    (let-mut rhs end)
+    (for-each item items
+      (begin
+        (assign-root lhs (cat (list String lhs "(.cons " item " ")))
+        (assign-root rhs (string-concat rhs ")"))
+        (unit)))
+    (string-concat lhs rhs)))
+
+(def template () ((t String)) String
+  (begin
+    (let parts (children (string-concat t "")))
+    (let op (list-get-or parts 0 ""))
+    (if (string-equal op "splice")
+      (begin
+        (let sig (signature (list-get-or parts 1 "") (list-get-or parts 2 "")))
+        (cat (list String "(.slot " sig " " (template (par (after parts 4))) ")")))
+    (if (string-equal op "$lift")
+      (cat (list String "(.lifted " (tree (list-get-or parts 1 "")) ")"))
+    (if (if (string-equal op "") #t (if (string-equal op "quote") #t (string-equal op "symbol")))
+      (cat (list String "(.literal " (tree t) ")"))
+      (cons-list (list-map parts (fn-val template)) "(.literal .nil)"))))))

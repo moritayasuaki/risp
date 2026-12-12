@@ -111,4 +111,4 @@ The producer binding checks the correspondence between the earlier code type and
 
 The two Rust images give different test observations. A discrepancy can identify a problem with the compatibility translation even when the language-level proof still applies.
 
-Run `cargo build --offline -p risp-interpreter` followed by `python3 -B conformance/compare_rust.py` from the workspace root for the ordinary and staged metadata comparisons. `risp metadata FILE` prints the independent comparison image. `risp emit FILE NAME …` prepares the module and emits the executable wrapper. The comparison runner retains the source, emitted image and rustc diagnostics on a mismatch.
+Run `cargo tasks verify-native` from the workspace root for the ordinary and staged metadata comparisons. `risp metadata FILE` prints the independent comparison image. `risp emit FILE NAME …` prepares the module and emits the executable wrapper. The comparison runner retains the source, emitted image and rustc diagnostics on a mismatch.

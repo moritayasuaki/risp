@@ -1,0 +1,97 @@
+(import "lib.risp" command reject solve blocks equal)
+(import "std/test" expect)
+(export main)
+
+(def mutate () ((source String) (before String) (after String)) (Result String)
+  (begin
+    (let parts (string-split source before))
+    (if (i64-equal (u32-to-i64 (list-len parts)) +2) (ok (string-join parts after))
+      (err String (string-concat "expected one occurrence of " before)))))
+
+(def obligation () ((source String) (before String) (after String) (answers String)) (Result Unit)
+  (begin
+    (let-ok variant (mutate source before after))
+    (let-ok verdicts (solve variant))
+    (equal (string-join verdicts " ") answers)))
+
+(def kernel () () (Result Unit)
+  (begin
+    (let-ok spec (try-read-file "spec/risp-kernel-spec.md"))
+    (let section (list-get-or (string-split spec "### 18. Executable checks") 1 ""))
+    (let checks (blocks (list-get-or (string-split section "### 23.") 0 "") "smt2"))
+    (let-ok count (expect (i64-equal (u32-to-i64 (list-len checks)) +2) "expected two SMT blocks"))
+    (let core (list-get-or checks 0 ""))
+    (let final (list-get-or checks 1 ""))
+    (let-ok one (solve (string-concat core "")))
+    (let-ok two (solve (string-concat final "")))
+    (let-ok a (equal (string-join one " ") "unsat unsat unsat unsat unsat unsat unsat unsat"))
+    (let-ok b (equal (string-join two " ") "unsat unsat unsat unsat"))
+    (let-ok c (obligation (string-concat core "") "(fits (and iL iR)" "(fits (or iL iR)"
+      "unsat unsat sat unsat unsat unsat unsat unsat"))
+    (let-ok d (obligation (string-concat core "") "(=> (and issueA oldB) compatible)" "true"
+      "unsat unsat unsat unsat sat unsat unsat unsat"))
+    (let-ok e (obligation core "(+ (- src m) (+ dst m) rest retired)" "(+ src (+ dst m) rest retired)"
+      "unsat unsat unsat unsat unsat sat unsat unsat"))
+    (let-ok f (obligation (string-concat final "") "(in-at pin false continuationUses)"
+      "(in-at false false continuationUses)" "sat unsat unsat unsat"))
+    (let-ok g (obligation (string-concat final "") "(store heap dest (present nextPayload))"
+      "(store heap dest hole)" "unsat unsat sat unsat"))
+    (let-ok h (obligation final "(ownsOnce rhs 0 (+ work oldRoot))" "(ownsOnce rhs 0 work)"
+      "unsat unsat unsat sat"))
+    (ok (print "Kernel SMT passed 12 obligations and six negative controls."))))
+
+(def edited () ((src String) (before String) (after String) (reason String)) (Result Unit)
+  (begin
+    (let-ok changed (mutate src before after))
+    (let-ok file (try-temp-file))
+    (let-ok saved (try-write-file (string-concat file "") changed))
+    (reject "target/debug/risp" (list String "check" file) reason)))
+
+(def lf-demo () () (Result Unit)
+  (begin
+    (let-ok demo (try-read-file "lf/return-proof.risp"))
+    (let-ok ready (command "target/debug/risp" (list String "check" "lf/return-proof.risp")))
+    (let-ok a (edited (string-concat demo "") "41 42)" "41 43)" "LF type mismatch"))
+    (let-ok b (edited (string-concat demo "") "(app h 41)" "(app h 40)" "LF type mismatch"))
+    (let-ok c (edited (string-concat demo "") "(add x 1)" "(add x 2)" "LF type mismatch"))
+    (let-ok d (edited (string-concat demo "") "(by-run inc 41 32)" "(by-run inc 41 0)" "exhausted"))
+    (let-ok e (edited (string-concat demo "") "(core inc)" "(core 5)" "FrontError"))
+    (let-ok f (edited (string-concat demo "") "(by-run inc 41 32)" "(by-run (add 1 2) 41 32)" "FrontError"))
+    (edited demo "(by-run inc 41 32)" "(by-run missing 41 32)" "FrontError")))
+
+(def replay () ((body String) (input String) (expected U32) (limit I64)) (Result Unit)
+  (list-fold (list I64 -1 +0 +1 +2) (ok (unit))
+    (lambda ((prior (Result Unit)) (change I64)) (Result Unit)
+      (begin
+        (let-ok previous prior)
+        (let wrong (i64-equal change +2))
+        (let result (if wrong (add expected 1) expected))
+        (let bound (format-i64 (if wrong limit (i64-add limit change))))
+        (let text (string-join (list String "(def test-block () ((x U32)) U32 " body ")\n"
+          "(lf (theorem checked-result (Returns (core test-block) " (string-concat input "") " " (format-u32 result)
+          ") (by-run test-block " input " " bound ")))") ""))
+        (let-ok file (try-temp-file))
+        (let-ok wrote (try-write-file (string-concat file "") text))
+        (let args (list String "check" file))
+        (if wrong (reject "target/debug/risp" args "LF type mismatch")
+          (if (i64-equal change -1) (reject "target/debug/risp" args "exhausted")
+            (begin (let-ok checked (command "target/debug/risp" args)) (ok (unit)))))))))
+
+(def repeat () ((text String) (count U32)) String
+  (if (is-zero count) "" (string-concat text (repeat (string-concat text "") (add count 4294967295)))))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok smt (kernel))
+    (let-ok demo (lf-demo))
+    (let-ok widths (list-fold (list U32 1 2 128) (ok (unit))
+      (lambda ((prior (Result Unit)) (width U32)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let-ok drops (replay (string-concat "(begin " (string-concat (repeat "(drop 0) " width) "x)")) "7" 7 +4))
+          (replay (string-join (list String "(begin (let-mut a U32 x) "
+                   (repeat "(assign-root a (add a 1)) " width) "a)") "") "4294967295" (add width 4294967295) +5)))))
+    (let-ok empty (replay "(begin x)" "7" 7 +3))
+    (let-ok nested (replay "(begin (drop 0) (begin (drop 0) x))" "7" 7 +5))
+    (let-ok shadow (replay "(begin (let-mut a U32 x) (drop (begin (assign-root a (add a 1)) (let-mut a U32 99) (assign-root a 3) a)) a)" "7" 8 +7))
+    (ok (print "LF demo, seven rejected edits and nine replay boundaries passed."))))

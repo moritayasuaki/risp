@@ -114,6 +114,44 @@ The factory’s creation row is `(eprint)`. Its invocation row is `(write-file)`
 
 To prove which argument supplies the filename and which supplies the contents, run `risp prove examples/factory-io.risp lf/writer-factory.lf`. Swapping `path` and `text` in the callback preserves both effect rows but makes this proof fail. [LF contract](../lf/writer-factory.lf) · [Lean proof](../lf/LFWriterFactory.lean)
 
+### Linear continuations
+
+A named function or a reusable lambda can receive a final immutable parameter `(k (Cont A R))`. Its result type must be `R`. A caller supplies a fresh unary continuation literal or forwards its own continuation in a tail call. In this example either branch delivers a string to the caller.
+
+```lisp
+(def deliver () ((interrupted Bool) (k (Cont String Unit))) Unit
+  (if interrupted
+      (resume k "interrupted")
+      (resume k (read-line))))
+
+(def main () ((path String)) Unit
+  (deliver #f (cont ((text String)) Unit (write-file path text))))
+```
+
+`resume` evaluates its argument first, records the resumption, and calls the continuation body with its captured values and the argument. In this example a failed read leaves the continuation unresumed. If the callback's file write fails, the resumption has already happened. The interpreter and native target assign fresh identities in allocation order within each entry invocation. Host trace observers can record `Create` and `Resume` alongside I/O. These events produce no output on the script's streams.
+
+Every normal branch must either resume the owned continuation or transfer it as the final argument of a direct or indirect tail call. Tail position extends through the last expression of a block and the result arms of conditionals and matches. A continuation cannot be copied, stored in a pair or list, returned, or captured by a reusable closure. Returning an `err` value counts as normal completion. Use an explicit `match-result` when a tail block's `let-ok` could otherwise return before a resumption. A continuation body can capture ordinary immutable values such as `path`.
+
+The effect row of `deliver` is `(read-line (row 1))`. The type of `k` separately checks how many times control can be transferred. The [worked example](../examples/continuation-io.risp) also polls for a signal and forwards its continuation to a helper.
+
+An ordinary `Fn` may be passed to another function, returned by a factory, and invoked repeatedly while the caller owns a `Cont`. An indirect call evaluates its callee first, then its arguments from left to right. In `(resume k (invoke f text))`, all I/O and resumptions performed by `f` precede the resumption of `k`. If `f` fails, the outer resumption never happens. [Higher-order example](../examples/continuation-callbacks.risp)
+
+```lisp
+(def relay () ((f (Fn ((Cont Unit Unit)) Unit)) (k (Cont Unit Unit))) Unit
+  (invoke f k))
+```
+
+Here `f` is reusable. Each call to it takes ownership of its final argument. Forwarding `k` preserves its identity and emits no control event. The selected function can resume `k` or forward it again. The inferred row for `relay` is `((row 0) (row 1))`, allowing effects of both `f` and the continuation body. In the runnable example, a signal selects a named stdin reader or a closure that captures a file path. Both deliver text to the same waiting writer, and `main` has the row `(read-line read-file write-file signal-pending)`. [Runnable example](../examples/continuation-forward.risp)
+
+The payload and the answer may also be independent type parameters. This definition is checked once under two unbounded parameters.
+
+```lisp
+(def relay ((A) (R)) ((f (Fn ((Cont A R)) R)) (k (Cont A R))) R
+  (invoke f k))
+```
+
+`A` is the value passed to `resume`. The waiting callback produces the answer `R`. Use `((inst relay String U32) reader k)` for a direct call or `(fn-val relay U32 String)` to obtain a function value at another instance. In a generic caller, its own type parameters can appear in those positions. A type parameter with a `Copy` bound may be used more than once. A bare `Cont` is an owned parameter and cannot be substituted for an ordinary data type variable. [Generic relay](../examples/continuation-poly-relay.risp) · [Runnable example](../examples/polymorphic-cps.risp)
+
 ### Specializing a single callback
 
 In the signal example, `destination` returns either a file writer or a lambda that prints. Its own row is empty. In the specialization example, two callers pass known destinations to the same `send-line` definition. [Signal example](../examples/callback-io.risp) · [Specialization example](../examples/callback-rows.risp)

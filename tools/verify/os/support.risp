@@ -1,0 +1,93 @@
+(import "../lib.risp" command rustc equal contains)
+(export both setup probe argv runner check-call effects build emit metadata child expect-file absent json-field)
+
+(def argv () ((left (List String)) (right (List String))) (List String)
+  (list-fold right left (lambda ((row (List String)) (s String)) (List String) (list-push row s))))
+
+(def setup () ((dir String)) (Result String)
+  (begin
+    (let-ok root (command "/bin/pwd" (list String "-P")))
+    (let-ok compiled (command (rustc) (list String "--edition=2021" "tools/verify/os/probe.rs"
+      "-o" (path-join dir "probe"))))
+    (ok (string-trim root))))
+
+(def probe () ((dir String) (args (List String))) (Result String)
+  (command (path-join dir "probe") args))
+
+(def child () ((cmd (List String)) (cwd String) (vars (Map String)) (ms U32) (code U32))
+    (Result (Pair String String))
+  (begin
+    (let description (string-join cmd " "))
+    (let program (list-get-or cmd 0 ""))
+    (let-mut args (list String))
+    (let-mut first #t)
+    (for-each arg cmd
+      (if first (begin (assign-root first #f) (unit))
+        (begin (assign-root args (list-push args arg)) (unit))))
+    (let-ok process (try-run-process-with program args cwd vars ms))
+    (let actual (field process 0))
+    (let streams (field process 1))
+    (if (i64-equal (u32-to-i64 actual) (u32-to-i64 code)) (ok streams)
+      (err (Pair String String) (string-join (list String description " expected status "
+        (format-u32 code) ", got " (format-u32 actual) "\n" (field streams 0) (field streams 1)) "")))))
+
+(def runner () ((prefix (List String)) (cwd String) (vars (Map String)))
+    (Fn ((List String) U32) (Result (Pair String String)))
+  (lambda ((args (List String)) (code U32)) (Result (Pair String String))
+    (child (argv prefix args) cwd vars 90000 code)))
+
+(def check-call () ((prefix (List String)) (cwd String) (vars (Map String)))
+    (Fn ((List String) String String) (Result Unit))
+  (lambda ((args (List String)) (out String) (reason String)) (Result Unit)
+    (begin
+      (let code (if (string-equal reason "") 0 1))
+      (let-ok streams (child (argv prefix args) cwd vars 90000 code))
+      (let-ok stdout (equal (field streams 0) out))
+      (if (is-zero code) (equal (field streams 1) "") (contains (field streams 1) reason)))))
+
+(def effects () ((src String) (name String) (row String)) (Result Unit)
+  (begin (let-ok actual (command "target/debug/risp" (list String "effects" src name)))
+    (equal (string-trim actual) row)))
+
+(def build () ((src String) (exe String)) (Result Unit)
+  (begin (let-ok done (command "target/debug/risp" (list String "build" src "-o" exe))) (ok (unit))))
+
+(def emit () ((src String) (exe String) (lib Bool)) (Result Unit)
+  (begin
+    (let rs (path-join (path-parent exe) "generated.rs"))
+    (let-ok code (command "target/debug/risp" (list String (if lib "metadata" "emit-script") src)))
+    (let-ok saved (try-write-file (string-concat rs "") code))
+    (let-ok compiled (command (rustc) (list String "--edition=2024" "-Awarnings"
+      (if lib "--crate-type=lib" "--crate-type=bin") rs "-o" exe)))
+    (ok (unit))))
+
+(def metadata () ((src String) (dir String)) (Result Unit)
+  (emit src (path-join dir "lib.rlib") #t))
+
+(def expect-file () ((path String) (text String)) (Result Unit)
+  (begin (let-ok content (try-read-file path)) (equal content text)))
+
+(def absent () ((path String)) (Result Unit)
+  (begin (let-ok info (try-file-info path)) (equal (field info 0) "missing")))
+
+(def json-field () ((doc Json) (key String) (expected String)) (Result Unit)
+  (begin
+    (let-ok value (from-checked (json-get doc key) (string-concat "missing field " key)))
+    (let-ok wanted (json-parse expected))
+    (equal (json-stringify value) (json-stringify wanted))))
+
+;; Build once. Give each execution mode its own clean working directory.
+(def both () ((root String) (dir String) (source String)
+             (check (Fn (String String String (List String)) (Result Unit)))) (Result Unit)
+  (begin
+    (let binary (path-join dir "compiled"))
+    (let interpreted (path-join dir (string-concat (path-name source) "-interpreted")))
+    (let native (path-join dir (string-concat (path-name source) "-native")))
+    (let-ok made (try-make-dir (string-concat interpreted "")))
+    (let-ok made2 (try-make-dir (string-concat native "")))
+    (let-ok compiled (child
+      (list String "target/debug/risp" "build" (string-concat source "") "-o" (string-concat binary ""))
+      "" (map-put (map-empty String) "RISP_REGISTRY" (path-join dir "absent-registry")) 90000 0))
+    (let-ok tested (invoke check (string-concat root "") (string-concat dir "") interpreted
+        (list String (path-join root "target/debug/risp") (path-join root source))))
+    (invoke check root dir native (list String binary))))

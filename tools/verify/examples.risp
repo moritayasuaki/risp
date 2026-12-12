@@ -1,0 +1,14 @@
+;; Build the normalization-heavy proof examples separately, before the
+;; default Lake graph, to bound peak memory on a cold build.
+(import "lib.risp" command)
+(export main)
+
+(def main () () (Result Unit)
+  (list-fold (list String "IOForEach" "LogFilter" "FactoryIO" "CallbackIO" "IOExamples"
+                          "ContinuationIO" "ContinuationForward" "ContinuationPoly" "LFFileWriteExample")
+    (ok (unit))
+    (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+      (begin
+        (let-ok previous prior)
+        (let-ok built (command "lake" (list String "build" (string-concat name ""))))
+        (ok (print (string-concat "Checked " name)))))))

@@ -1,0 +1,18 @@
+(export count-matches report)
+
+(def count-matches () ((pattern String) (text String)) (Result U32)
+  (begin
+    (let-ok matches (regex-find-all pattern text))
+    (ok (list-len matches))))
+
+(def report () ((text String)) (Result String)
+  (begin
+    ;; Count LF-terminated lines and any nonempty final fragment.
+    (let-ok lines (count-matches "[^\n]*\n|[^\n]+" (string-concat text "")))
+    ;; A word is a maximal run between ASCII whitespace characters.
+    (let-ok words (count-matches "\\S+" (string-concat text "")))
+    (let bytes (bytes-len (bytes-from-utf8 text)))
+    (ok (string-join (list String
+          "lines " (format-u32 lines)
+          "  words " (format-u32 words)
+          "  bytes " (format-i64 bytes)) ""))))

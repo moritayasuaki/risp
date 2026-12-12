@@ -1,0 +1,47 @@
+;; Read the immediate children of a checked parenthesized form. These
+;; fixture profiles use symbols and numeric atoms, with no string literals.
+(export items after index-of)
+(def items () ((source String)) (List String)
+  (begin
+    (let raw (regex-find-all "[()]|[^()\\s]+" source))
+    (let tokens (field (field raw 1) 0))
+    (let-mut result (list String))
+    (let-mut part (list String))
+    (let-mut depth +0)
+    (for-each token tokens
+      (begin
+        (let opens (string-equal token "("))
+        (let closes (string-equal token ")"))
+        (let nested (if closes (i64-gt depth +1) (i64-ge depth +1)))
+        (let put (if nested (begin (assign-root part (list-push part token)) (unit)) (unit)))
+        (assign-root depth (i64-add depth (if opens +1 (if closes -1 +0))))
+        (if (if nested (i64-equal depth +1) #f)
+          (begin
+            (assign-root result (list-push result (string-join part " ")))
+            (assign-root part (list String))
+            (unit))
+          (unit))))
+    result))
+
+(def after () ((items-in (List String)) (skip U32)) (List String)
+  (begin
+    (let-mut index 0)
+    (let-mut tail (list String))
+    (for-each item items-in
+      (begin
+        (let keep (if (i64-ge (u32-to-i64 index) (u32-to-i64 skip))
+          (begin (assign-root tail (list-push tail item)) (unit)) (unit)))
+        (assign-root index (add index 1))
+        (unit)))
+    tail))
+
+(def index-of () ((names (List String)) (key String)) U32
+  (begin
+    (let-mut index 0)
+    (let-mut found (list-len names))
+    (for-each name names
+      (begin
+        (let same (if (string-equal name key) (begin (assign-root found index) (unit)) (unit)))
+        (assign-root index (add index 1))
+        (unit)))
+    found))

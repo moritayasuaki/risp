@@ -1,0 +1,17 @@
+(def deliver () ((text String) (k (Cont String String))) String
+  (resume k text))
+
+(def prefixer () ((prefix String)) (Fn (String) String)
+  (begin
+    (eprint "opening")
+    (lambda ((text String)) String
+      (deliver text (cont ((line String)) String (string-concat prefix line))))))
+
+(def send-two () ((factory (Fn (String) (Fn (String) String))) (k (Cont String Unit))) Unit
+  (begin
+    (let format (Fn (String) String) (invoke factory "> "))
+    (print (invoke format (read-line)))
+    (resume k (invoke format (read-line)))))
+
+(def main () ((path String)) Unit
+  (send-two (fn-val prefixer) (cont ((line String)) Unit (write-file path line))))

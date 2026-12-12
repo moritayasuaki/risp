@@ -4,20 +4,30 @@ risp is a scripting language for people who want to review what AI-generated cod
 
 Draft 0.9 supports explicit ownership and borrowing, typed staged generation, and a logical framework (LF) for writing machine-checked proofs. [Kernel specification](spec/risp-kernel-spec.md) · [Command-line reference](spec/risp-command-line.md)
 
+Read [How risp checks a program](spec/type-system.md) for worked examples of copying, moves, loans, effect rows and linear control. Run `lake build TypeSoundness` to check the ordinary core's Lean proofs for typed results and safe resource paths. The guide explains which parts of the runtime have separate proofs.
+
 ## Try the desktop editor
 
-If risp is installed with desktop support, run `risp edit`. To try it from a fresh checkout, install FLTK 1.4+ (`brew install fltk` on macOS), Rust with Cargo, and a C++17 compiler. From the repository root, run:
+If risp is installed with desktop support, run `risp edit`. For a fresh checkout, install FLTK 1.4+ (`brew install fltk` on macOS), Rust with Cargo, and a C++17 compiler. On a Mac, `cargo tasks editor-app` creates a local `target/risp.app` you can double-click. You can also launch the editor from the repository root.
 
 ```sh
 cargo run --locked --offline -p risp-interpreter --features desktop-editor -- edit
 ```
 
-The **Definitions** pane opens with the function below and a call to `(hello)`. Click **Run** (⌘R on Mac, Ctrl+R on Linux) to print the greeting. In **Interactions**, enter `:effects (hello)` to see `(print)`. Change the greeting in **Definitions** and run it again to see your edit take effect. [Editor walkthrough](spec/tooling.md#use-the-graphical-editor)
+The **Definitions** pane opens with the function below and a call to `(hello)`. The inspector automatically shows possible effects, top-level effects, imports and signatures for the unsaved text. **Check** refreshes it immediately. Click **Run** (⌘R on Mac, Ctrl+R on Linux) to print the greeting. In **Interactions**, enter `:effects (hello)` to see `(print)`. Change the greeting in **Definitions** and run it again to see your edit take effect. [Editor walkthrough](spec/tooling.md#use-the-graphical-editor)
 
 ```lisp
 (def hello () () Unit
   (print "Hello, world!"))
 ```
+
+Place the cursor on the call to `hello` and press **F12** to jump to its definition. Use **Navigate → Back** to return or **Shift+F1** for an explanation. Choose a read-only projection from **View**, including a DOM tree, blocks, ellipsis, indentation, math, a category diagram and card hands. Open [generated-inc.risp](examples/generated-inc.risp) and choose **View → Staged code** to compare the generated packages with the residual definitions.
+
+**Run** starts an OS-sandboxed session with console I/O, embedded standard modules, a 5-second CPU budget and a 256 MiB memory budget. The inspector uses its own restricted worker. If the OS cannot apply the restrictions, the worker stops. [Platform support and limits](spec/tooling.md#restricted-workers)
+
+Use **Run → Run with Full Access…** only for trusted code that needs other resources. The confirmation covers that session and its interactions. The next ordinary Run is restricted again. [Access rules and save conflicts](spec/tooling.md#review-and-run-a-draft) · [Executable behavior scenarios](interpreter/editor/workspace.feature)
+
+Run `cargo tasks check-editor-proofs` for the Lean proofs, axiom audit and checks against the actual controller and worker policies. Run `cargo tasks check-editor` for the native behavior tests without opening a window. [What the proofs guarantee](spec/verification.md#restricted-run) · [How to add a scenario](spec/tooling.md#develop-the-editor-with-bdd)
 
 Run `cargo run --quiet --offline -p risp-interpreter -- run examples/hello-world.risp hello` to print the greeting directly. The runtime also supports stderr, line input, UTF-8 files and cooperative interrupt and shutdown handling. For monomorphic higher-order I/O programs, Lean checks the emitted Rust and proves that the interpreter and compiled target issue the same ordered requests. Inferred effect rows can depend on callback parameters. For a factory, `risp effects FILE NAME` reports the effects of obtaining the callback, and `--stage 1` reports the effects of invoking it. A returned lambda can keep an immutable argument such as the caller’s file path. [Strings and host I/O](spec/risp-host-io.md)
 
@@ -34,7 +44,13 @@ risp prove examples/factory-io.risp lf/writer-factory.lf # Proved (writer-logs-t
 
 The first effect row describes creating the callback. The second describes invoking it. The LF contract also checks **whose path and whose text** the callback uses. Swapping the arguments in `(write-file path text)` leaves both rows unchanged and makes the proof fail. A reviewer can keep the contract fixed across revisions. Tools can read the results of both `check` and `prove` as JSON. [Writer source](examples/factory-io.risp) · [Contract](lf/writer-factory.lf)
 
+For your own writer, specify the expected destination and contents with `WritesFile`. Both can use arguments, string literals and concatenation. The same `by-write` rule checks direct writes and writes made by a returned callback. Run `risp prove lf/file-write.risp lf/file-write.lf` to try both. [Worked contracts](lf/file-write.lf) · [Syntax and scope](spec/risp-kernel-spec.md#specify-the-destination-and-contents-of-a-write)
+
 Open `risp edit examples/factory-io.risp` in the desktop editor. Click **Run** to load the definitions, then enter `:effects (writer "notes.txt")` in **Interactions** to inspect creation without touching the file. For example-based tests, write test functions in risp and run `risp test`. The separate experimental structured editor can also show what type or proof belongs at an unfinished expression and which names are in scope there. [Desktop walkthrough](spec/tooling.md#use-the-graphical-editor) · [Script tests](spec/script-tests.md) · [Structured editing](draft/README.md#opening-a-draft)
+
+For a function that must pass control onward exactly once when it returns normally, use a `Cont` parameter. A tail call such as `(invoke f k)` can transfer the same continuation to a reader chosen at runtime. Lean proves that the interpreter and compiled model agree on which continuation resumes, what it receives, and what I/O happens before and after. [Try the forwarding example](examples/README.md#forward-a-continuation-to-a-selected-reader) · [Proofs and scope](spec/verification.md#linear-cps-control)
+
+A relay can be generic over both the value it delivers and the answer its callback returns. The same definition can pass a string to a file writer that returns a count, then pass that count to a callback that returns a status string. [Try the polymorphic relay](examples/README.md#use-one-relay-with-two-answer-types)
 
 ## Check a generator before it runs
 
@@ -62,6 +78,8 @@ The two streams contain `ERROR disk full` and `1`, respectively. The inferred ef
 
 To back up a tree of log files, run `target/debug/risp examples/backup-files.risp 'logs/**/*.log' backup`. Risp can also rename files or directory trees and remove files or empty directories. [Backup example](examples/backup-files.risp) · [Filesystem operations](spec/risp-host-io.md#filesystem-behavior)
 
+Try the [task runner and builder](examples/task-runner/README.md) with `cargo tasks task-runner` and `target/risp-tasks run`. Risp plans the dependencies, checks the source, shows effects, runs tests and builds a native word counter. On macOS, `cargo tasks task-app` builds a desktop window for both risp development and the word counter. Tasks run with full local access.
+
 | To do this | Try this |
 | --- | --- |
 | Calculate with signed integers, binary64 floats or Gregorian dates | `risp examples/shift-date.risp 2024-03-01 -1` prints `2024-02-29`. [Numbers and dates](spec/numbers-dates.md) |
@@ -79,21 +97,37 @@ For a recent-file backup, run `risp examples/backup.risp --since 24h --dry-run '
 
 For everyday development, install Rust and Cargo with edition 2024 support, Lean 4.32.1 with Lake, a native C toolchain, libcurl, and SQLite. To build the graphical editor, add FLTK 1.4+ and a C++17 compiler. The checkout builds offline once the tools are installed. [Desktop installation](spec/tooling.md#use-the-graphical-editor)
 
+Start in the checkout root. `cargo tasks` builds the local interpreter and runs [tasks.risp](tasks.risp). This works without Make or an installed copy of risp. A current `risp` on your path also accepts `risp tasks` directly.
+
 ```sh
-make check-dev
+cargo tasks list
+target/debug/risp tasks --dry-run test
+target/debug/risp tasks check-dev
 target/debug/risp run ownership/last-use.risp last-use
 target/debug/risp run lf/return-proof.risp inc '(word 41)'
 ```
 
-The two calls print `(word 3)` and `(word 42)`. Running `target/debug/risp check ownership/write-before-read.risp` exits with `StaticError` because the later read keeps the shared borrow live across the write.
+The last two calls print `(word 3)` and `(word 42)`. Running `target/debug/risp check ownership/write-before-read.risp` exits with `StaticError` because the later read keeps the shared borrow live across the write.
 
-`make check-dev` builds the interpreter and uses Risp to run the workspace tests, the Risp editor and library tests, the Lean proof build, and a comparison of Lean and Risp string handling. For just the executable, run `cargo build --locked --offline -p risp-interpreter`. The full release check, `make check`, additionally uses Python 3.10+ and Z3 for the legacy checkers. [Development script](tools/dev-check.risp)
+Use `risp tasks build` for the Rust workspace and Lean proofs, `risp tasks test` for the Rust and risp suites, or `risp tasks test-risp` for a shorter loop. `check-dev` combines the tests, native runner scenarios, proofs and Lean comparisons. [Task guide](examples/task-runner/README.md#develop-risp) · [Build definitions](tasks.risp)
+
+### Run the full check from a fresh clone
+
+Install the [release tools](tools/verify/README.md#tools), including the Z3 executable, gzip and base64. The verification drivers run in risp without Python or Make.
+
+```sh
+git clone https://github.com/moritayasuaki/risp.git
+cd risp
+cargo tasks check
+```
+
+If you already have a current risp, use `risp tasks check` in place of the last command. Both commands build the checkout, run the tests, check the proofs and compare two generations of the self-hosted compiler. The first run can spend several minutes on the Lean examples. The runner builds the largest proofs one at a time to limit memory use. [Verification guide](tools/verify/README.md) · [Clean build measurements](spec/verification.md#verification-with-risp-on-12-december-2026)
 
 The [worked examples](examples/README.md) take a function from an editor hole to an interpreted result and a verified Safe Rust translation.
 
 ## Bootstrap risp with risp
 
-Run `make bootstrap` to build the core compiler written in risp. It compiles its own source twice. The build checks that the two generations produce byte-identical Rust source and native executables, then compares programs built by the final compiler with the interpreter. The resulting compiler is `target/bootstrap/stage3/rispc`. [Bootstrap guide and hello world example](bootstrap/README.md)
+Run `cargo tasks bootstrap` to build the core compiler written in risp. It compiles its own source twice. The build checks that the two generations produce byte-identical Rust source and native executables, then compares programs built by the final compiler with the interpreter. The resulting compiler is `target/bootstrap/stage3/rispc`. [Bootstrap guide and hello world example](bootstrap/README.md)
 
 ## Specifications and implementations
 
@@ -111,6 +145,6 @@ Ordinary scripts can import the standard definitions with `(import "std/core")`.
 
 ## Verification
 
-`cargo test --locked --offline --workspace` exercises the Rust implementation. `lake build` elaborates the Lean libraries and builds the proof tools. `make check` also exercises the Python examples, Z3 obligations and negative controls, editor integration, Lean certificates, damaged traces, and compiled native calls. See the [verification record](spec/verification.md) for the commands, versions and scope of the results.
+`cargo test --locked --offline --workspace` exercises the Rust implementation. `lake build` elaborates the Lean libraries and builds the proof tools. `cargo tasks check` also exercises the executable examples, Z3 obligations and negative controls, editor integration, Lean certificates, damaged traces, and compiled native calls. See the [verification record](spec/verification.md) for the commands, versions and scope of the results.
 
 The reader accepts UTF-8 inside string literals and ASCII elsewhere. Punctuation such as `?` and `!` is valid in strings and comments and rejected in identifier spellings, including quoted symbols. Editor holes live in revisioned trees. Staging checks unselected written branches and preserves the public map through generation. Proof replay measures derivation height, and a bounded host invocation counts runtime steps through cleanup. These distinctions are part of the published Draft 0.9 semantics.

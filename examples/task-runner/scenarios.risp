@@ -1,0 +1,138 @@
+;; Invoke from the checkout with a compiled runner, a risp executable and optionally an empty scratch directory.
+(import "std/test" expect)
+(export main)
+
+(def execute () ((program String) (args (List String)) (success Bool)) (Result String)
+  (begin
+    (let-ok child (try-run-process-with program args "" (map-empty String) 180000))
+    (let streams (field child 1))
+    (let status (field child 0))
+    (let-ok checked (expect (if (is-zero status) success (if success #f #t))
+      (string-join (list String "unexpected status " (format-u32 status) "\n"
+                        (string-concat (field streams 0) "") (field streams 1)) "")))
+    (ok (field streams 0))))
+
+;; Read the first cell of each plan row or the first two cells of an event.
+(def sequence-of () ((text String) (events Bool)) (Result String)
+  (begin
+    (let-ok labels (list-fold (string-split (string-trim text) "\n") (ok (list String))
+      (lambda ((prior (Result (List String))) (line String)) (Result (List String))
+        (begin
+          (let-ok names prior)
+          (let-ok doc (json-parse line))
+          (let-ok row (from-checked (json-as-array doc) "expected JSON array"))
+          (let-ok first (from-checked (json-as-string (list-get-or row 0 (json-null))) "expected label"))
+          (let-ok second (from-checked (json-as-string (list-get-or row 1 (json-null))) "expected command or task"))
+          (ok (list-push names (if events (string-concat first (string-concat "/" second)) first)))))))
+    (ok (string-join labels " "))))
+
+(def preview () ((runner String) (risp String) (out String)) (Result Unit)
+  (begin
+    ;; Planning must work without a toolchain and without creating the output directory.
+    (let-ok plan (execute (string-concat runner "")
+      (list String "--dry-run" "--risp" "no-such-risp" "--out-dir" (string-concat out "") "run") #t))
+    (let-ok interpreted (execute risp
+      (list String "examples/task-runner/main.risp" "--dry-run" "--risp" "no-such-risp"
+                   "--out-dir" (string-concat out "") "run") #t))
+    (let-ok same (expect (string-equal plan interpreted) "interpreted and native plans differ"))
+    (let-ok names (sequence-of (string-concat plan "") #f))
+    (let-ok order (expect (string-equal names "check effects test build run")
+                          (string-concat "unexpected plan\n" plan)))
+    (let-ok spawn (execute (string-concat runner "")
+      (list String "--events" "--risp" (path-join out "missing") "run") #f))
+    (let-ok failure (sequence-of spawn #t))
+    (let-ok failed (expect (string-equal failure "start/check failed/check") "missing tool did not stop check"))
+    (let-ok invalid (execute runner (list String "--events" "--out-dir" (string-concat out "") "unknown") #f))
+    (let-ok stopped (expect (string-equal invalid "") "unknown task launched work"))
+    (let-ok info (try-file-info out))
+    (expect (string-equal (field info 0) "missing") "preview or unknown task created output")))
+
+;; Both forms of the runner must invoke the checkout's programs directly.
+(def release-check () ((runner String) (risp String) (name String)) (Result Unit)
+  (begin
+    (let-ok source (execute risp (list String "tasks" "--dry-run" (string-concat name "")) #t))
+    (let-ok native (execute runner (list String "--workspace" "--dry-run" name) #t))
+    (let-ok matched (expect (string-equal source native) "release plans differ"))
+    (let plan (string-concat native ""))
+    (list-fold (list String "python" ".py\"" ".venv/" "\"make\"" "\"gmake\"") (ok (unit))
+      (lambda ((prior (Result Unit)) (tool String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (if (string-contains plan tool) #f #t) (string-concat "unexpected build dependency " tool)))))))
+
+;; Compare both front ends without recursively running the checkout's tests.
+(def workspace-check () ((runner String) (risp String)) (Result Unit)
+  (begin
+    (let-ok source (execute risp (list String "tasks" "--dry-run" "check-dev") #t))
+    (let-ok native (execute (string-concat runner "") (list String "--workspace" "--dry-run" "check-dev") #t))
+    (let-ok matched (expect (string-equal source native) "workspace plans differ"))
+    (let-ok steps (sequence-of (string-concat native "") #f))
+    (let-ok order (expect (string-equal steps (string-concat
+      "build-rust test-rust test-scripts test-tasks task-runner check-task-runner "
+      "proof-examples proof-backup proof-writer proof-stdlib proofs editor-safety editor-launch type-soundness string-cases")) steps))
+    (let-ok independent (expect (if (string-contains native "\"make\"") #f
+      (if (string-contains native "python") #f #t)) "unexpected development dependency"))
+    ;; Hide Cargo from the native runner to fail the first step deterministically.
+    (let-ok child (try-run-process-with runner (list String "--workspace" "--events" "test") ""
+      (map-put (map-empty String) "PATH" "/dev/null") 30000))
+    (let-ok nonzero (expect (if (is-zero (field child 0)) #f #t) "missing Cargo succeeded"))
+    (let-ok trace (sequence-of (field (field child 1) 0) #t))
+    (expect (string-equal trace "start/build-rust failed/build-rust") trace)))
+
+(def scenarios () ((runner String) (risp String) (scratch String)) (Result Unit)
+  (begin
+    (let-ok release (release-check (string-concat runner "") (string-concat risp "") "check"))
+    (let-ok http (release-check (string-concat runner "") (string-concat risp "") "check-http"))
+    (let-ok workspace (workspace-check (string-concat runner "") (string-concat risp "")))
+    (let out (path-join scratch "build output"))
+    (let input (path-join scratch "notes & data.txt"))
+    (let summary "lines 2  words 3  bytes 12")
+    (let-ok dry (preview (string-concat runner "") (string-concat risp "") (string-concat out "")))
+    (let-ok wrote (try-write-file (string-concat input "") "one\ntwo cats"))
+    (let-ok events (execute (string-concat runner "") (list String "--events"
+      "--risp" (string-concat risp "") "--out-dir" (string-concat out "")
+      "--input" (string-concat input "") "run") #t))
+    (let-ok ran (expect (string-contains events summary) (string-concat "missing program output\n" events)))
+    (let-ok trace (sequence-of events #t))
+    (let-ok once (expect (string-equal trace
+      "start/check done/check start/effects done/effects start/test done/test start/build done/build start/run done/run")
+      (string-concat "unexpected task sequence " trace)))
+
+    ;; A path that resolves to the build output must fail before the first command.
+    (let-ok conflict (execute (string-concat runner "") (list String "--events" "--risp" (string-concat risp "")
+      "--out-dir" (string-concat out "") "--input" (path-join out "./wordcount") "run") #f))
+    (let-ok safe (expect (string-equal conflict "") "runner launched work with overlapping input and output"))
+
+    ;; A failed test must leave the previous binary untouched and never launch it.
+    (let tests (path-join scratch "tests"))
+    (let-ok dir (try-make-dir (string-concat tests "")))
+    (let-ok source (try-write-file (path-join scratch "main.risp") "(def main () () Unit (print \"blocked\"))\n"))
+    (let-ok test (try-write-file (path-join tests "failure.risp") "(def test-block () () Bool #f)\n"))
+    (let-ok failed (execute runner (list String "--events" "--risp" risp
+      "--out-dir" (string-concat out "") "--input" (string-concat input "") "--project" scratch "run") #f))
+    (let-ok failure (sequence-of failed #t))
+    (let-ok blocked (expect (string-equal failure
+      "start/check done/check start/effects done/effects start/test failed/test")
+      (string-concat "expected to stop at test failure, got " failure)))
+    (let-ok result (execute (path-join out "wordcount") (list String input) #t))
+    (let-ok saved (expect (string-equal result (string-concat summary "\n")) "previous binary was replaced"))
+    (ok (print "Task runner scenarios passed."))))
+
+;; Use the host's private temporary directory. Clean only our own known names,
+;; including after a failed assertion. The host removes the reservation itself.
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let runner (list-get-or args 0 "target/risp-tasks"))
+    (let risp (list-get-or args 1 "target/debug/risp"))
+    (let scratch (list-get-or args 2 ""))
+    (if (string-equal scratch "")
+      (begin
+        (let-ok file (try-temp-file))
+        (let dir (path-parent file))
+        (let result (scenarios runner risp (string-concat dir "")))
+        (for-each name (list String "build output/wordcount" "notes & data.txt" "tests/failure.risp" "main.risp")
+          (begin (let removed (try-remove-file (path-join dir name))) (unit)))
+        (let build (try-remove-dir (path-join dir "build output")))
+        (let tests (try-remove-dir (path-join dir "tests")))
+        result)
+      (scenarios runner risp scratch))))

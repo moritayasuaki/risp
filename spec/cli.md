@@ -54,7 +54,7 @@ Both backup commands print `today.log`. The first only previews the selection. T
 
 `cli-parse` returns `(Result (Pair (Map String) (List String)))`. The parser accepts both `--name value` and `--name=value` and permits options before or after positionals. The last occurrence of a repeated option supplies its value. An empty string is a value. Numeric arguments such as `-2` may follow a value-taking option. Use `--name=--literal` for a value that resembles an option, and `--` to pass the remaining tokens as positionals. A single `-` is a positional. Unknown options, invalid values, missing arguments and extra positionals produce a diagnostic.
 
-The parser reserves `-h` and `--help`. Encountering either while reading options selects help, skips the rest of the arguments and bypasses positional arity checks. `cli-help` generates usage, argument descriptions and defaults without writing to a stream. [Module](../stdlib/cli.risp) · [Interpreter and executable checks](../conformance/daily_cli.py)
+The parser reserves `-h` and `--help`. Encountering either while reading options selects help, skips the rest of the arguments and bypasses positional arity checks. `cli-help` generates usage, argument descriptions and defaults without writing to a stream. [Module](../stdlib/cli.risp) · [Interpreter and executable checks](../tools/verify/os/cli.risp)
 
 ## Backup behavior
 

@@ -1,0 +1,13 @@
+;; Recorded HTTP transport for raw rustc output. Capture argv without invoking a shell.
+(def main () ((args (List String))) U32
+  (begin
+    (let path (env-get "RISP_CURL_ARGS"))
+    (let url (string-join args "\n"))
+    (write-file (field path 1) (string-concat url ""))
+    (if (string-contains url "/failure") (begin (eprint "connection refused") 1)
+      (begin
+        (print "sample🌍")
+        (eprint (string-concat
+          (if (string-contains (string-join args "\n") "--head\n") "418 HEAD\n" "418 POST\n")
+          "{\"x-example\":[\"one\",\"two\"]}"))
+        0))))

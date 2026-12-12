@@ -50,7 +50,7 @@ rustc --edition=2024 /tmp/increment.rs -o /tmp/increment
 .lake/build/bin/CompilerCheck return examples/increment.risp /tmp/increment.out inc '(word 4294967295)'
 ```
 
-The output file contains `(word 0)` followed by a newline. The checker prints `verified`. The return validator can use `--steps N` to set the source execution budget. An exhausted budget gives `Limit(runtime)`. A successful check establishes one portable result for the supplied input. `python3 -B conformance/native.py --verified` also checks the generated staged example, the standard library and generic calls, and detects mutations to helpers, expression operands and observed output. [Proofs](lean/CompilerProof.lean) · [Validator](lean/CompilerCheck.lean)
+The output file contains `(word 0)` followed by a newline. The checker prints `verified`. The return validator can use `--steps N` to set the source execution budget. An exhausted budget gives `Limit(runtime)`. A successful check establishes one portable result for the supplied input. `risp tasks verify-native` also checks the generated staged example, the standard library and generic calls, and detects mutations to helpers, expression operands and observed output. [Proofs](lean/CompilerProof.lean) · [Validator](lean/CompilerCheck.lean)
 
 
 ## Programs with strings and I/O

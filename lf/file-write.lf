@@ -1,0 +1,12 @@
+(lf
+  (theorem save-note-law
+    (WritesFile (write-target save-note)
+      (cat (arg 1) (cat (str "/") (arg 2)))
+      (cat (str "note: ") (arg 0)))
+    (by-write save-note))
+
+  (theorem note-writer-law
+    (WritesFile (write-target note-writer)
+      (cat (arg 0) (cat (str "/") (arg 2)))
+      (cat (arg 1) (arg 3)))
+    (by-write note-writer)))

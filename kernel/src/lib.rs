@@ -1,8 +1,9 @@
 //! Preparation and invocation of ordinary Risp core modules (Kernel §§2–7).
 pub mod binary;
-pub mod diagnostic_wire;
 mod byte_ops;
 mod certificate;
+mod control_certificate;
+pub mod diagnostic_wire;
 mod everyday_io;
 mod library_ops;
 mod process_pipeline;
@@ -40,7 +41,7 @@ mod runtime;
 pub use check::{binding_name, prepare, prepare_trees};
 pub use effect_scheme::EffectScheme;
 pub use effects::HostEffect;
-pub use host_io::{HostIo, ProcessHost};
+pub use host_io::{ControlEvent, HostIo, ProcessHost};
 pub use read::{identifier, read, read_portable, string_literal, word_literal, Node, Tree};
 pub use restricted_host::RestrictedHost;
 
@@ -129,6 +130,7 @@ pub enum Type {
     Map(Box<Type>), // String keys in lexical order
     Pair(Box<Type>, Box<Type>),
     Fn(Vec<Type>, Box<Type>),
+    Cont(Box<Type>, Box<Type>),
     Var(String),
 }
 fn host_signature(name: &str) -> Option<(Vec<Type>, Type)> {
@@ -192,11 +194,26 @@ pub fn is_host_primitive(name: &str) -> bool {
 }
 
 impl Type {
+    pub(crate) fn takes_continuation(&self) -> bool {
+        matches!(self, Self::Fn(args, _) if matches!(args.last(), Some(Self::Cont(..))))
+    }
+
+    pub fn contains_continuation(&self) -> bool {
+        match self {
+            Self::Cont(..) => true,
+            Self::List(t) | Self::Map(t) | Self::Outcome(t) => t.contains_continuation(),
+            Self::Pair(a, b) => a.contains_continuation() || b.contains_continuation(),
+            Self::Fn(ps, r) => {
+                ps.iter().any(Self::contains_continuation) || r.contains_continuation()
+            }
+            _ => false,
+        }
+    }
     pub fn contains_outcome(&self) -> bool {
         match self {
             Self::Outcome(_) => true,
             Self::List(t) | Self::Map(t) => t.contains_outcome(),
-            Self::Pair(a, b) => a.contains_outcome() || b.contains_outcome(),
+            Self::Pair(a, b) | Self::Cont(a, b) => a.contains_outcome() || b.contains_outcome(),
             Self::Fn(args, r) => r.contains_outcome() || args.iter().any(Self::contains_outcome),
             _ => false,
         }
@@ -205,7 +222,9 @@ impl Type {
         match self {
             Self::I64 | Self::F64 | Self::Date => true,
             Self::List(t) | Self::Map(t) | Self::Outcome(t) => t.contains_numeric_extension(),
-            Self::Pair(a, b) => a.contains_numeric_extension() || b.contains_numeric_extension(),
+            Self::Pair(a, b) | Self::Cont(a, b) => {
+                a.contains_numeric_extension() || b.contains_numeric_extension()
+            }
             Self::Fn(ps, r) => {
                 r.contains_numeric_extension() || ps.iter().any(Self::contains_numeric_extension)
             }
@@ -217,7 +236,7 @@ impl Type {
         match self {
             Self::Json => true,
             Self::List(x) | Self::Map(x) | Self::Outcome(x) => x.contains_json(),
-            Self::Pair(a, b) => a.contains_json() || b.contains_json(),
+            Self::Pair(a, b) | Self::Cont(a, b) => a.contains_json() || b.contains_json(),
             Self::Fn(args, r) => r.contains_json() || args.iter().any(Type::contains_json),
             _ => false,
         }
@@ -227,6 +246,7 @@ impl Type {
         match self {
             Self::Var(n) => bounds.iter().any(|(k, b)| k == n && *b),
             Self::Datum
+            | Self::Cont(..)
             | Self::String
             | Self::Json
             | Self::Bytes
@@ -239,7 +259,7 @@ impl Type {
     }
     pub fn portable(&self) -> bool {
         match self {
-            Self::Var(_) | Self::Fn(..) => false,
+            Self::Var(_) | Self::Fn(..) | Self::Cont(..) => false,
             Self::List(t) | Self::Map(t) | Self::Outcome(t) => t.portable(),
             Self::Pair(a, b) => a.portable() && b.portable(),
             _ => true,
@@ -249,7 +269,7 @@ impl Type {
         match self {
             Self::Var(_) => false,
             Self::List(t) | Self::Map(t) | Self::Outcome(t) => t.ground(),
-            Self::Pair(a, b) => a.ground() && b.ground(),
+            Self::Pair(a, b) | Self::Cont(a, b) => a.ground() && b.ground(),
             Self::Fn(args, r) => args.iter().all(Type::ground) && r.ground(),
             _ => true,
         }
@@ -268,6 +288,10 @@ impl Type {
             Self::Pair(a, b) => Self::Pair(
                 Box::new(a.substitute(vars, args)),
                 Box::new(b.substitute(vars, args)),
+            ),
+            Self::Cont(a, r) => Self::Cont(
+                Box::new(a.substitute(vars, args)),
+                Box::new(r.substitute(vars, args)),
             ),
             Self::Fn(ps, r) => Self::Fn(
                 ps.iter().map(|t| t.substitute(vars, args)).collect(),
@@ -306,6 +330,8 @@ pub enum Value {
     Function(String),
     #[doc(hidden)]
     Closure(String, std::sync::Arc<[Value]>),
+    #[doc(hidden)]
+    Continuation(u64, String, Vec<Value>),
     #[doc(hidden)]
     Moved,
 }
@@ -463,6 +489,11 @@ impl Ready {
     /// Whether function values in this module need an environment.
     pub fn uses_closures(&self) -> bool {
         self.effects.closures
+    }
+
+    /// Whether the module uses linear continuations and needs fresh dynamic IDs.
+    pub fn uses_continuations(&self) -> bool {
+        self.effects.continuations
     }
     /// Whether this module uses features outside the core typing certificate.
     pub fn uses_host_extension(&self) -> bool {

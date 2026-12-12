@@ -1,0 +1,10 @@
+(def save-note () ((text String) (directory String) (name String)) Unit
+  (write-file (string-concat directory (string-concat "/" name))
+              (string-concat "note: " text)))
+
+(def note-writer () ((directory String) (prefix String)) (Fn (String String) Unit)
+  (begin
+    (eprint "opening")
+    (lambda ((name String) (text String)) Unit
+      (write-file (string-concat directory (string-concat "/" name))
+                  (string-concat prefix text)))))

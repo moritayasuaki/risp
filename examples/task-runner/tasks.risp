@@ -1,0 +1,19 @@
+(export tasks)
+
+;; A row pairs (name, prerequisites...) with (executable, literal arguments).
+;; The same declarations drive the list, preview and both ways of running.
+(def tasks () ((risp String) (root String) (binary String) (input String))
+    (List (Pair (List String) (Pair String (List String))))
+  (begin
+    (let source (path-join root "main.risp"))
+    (list (Pair (List String) (Pair String (List String)))
+      (pair (list String "check")
+            (pair (string-concat risp "") (list String "check" (string-concat source ""))))
+      (pair (list String "effects" "check")
+            (pair (string-concat risp "") (list String "effects" (string-concat source "") "main")))
+      (pair (list String "test" "check")
+            (pair (string-concat risp "") (list String "test" (path-join root "tests"))))
+      (pair (list String "build" "effects" "test")
+            (pair risp (list String "build" source "-o" (string-concat binary ""))))
+      (pair (list String "run" "build")
+            (pair binary (list String input))))))

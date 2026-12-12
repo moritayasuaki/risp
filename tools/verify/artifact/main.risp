@@ -1,0 +1,18 @@
+;; Run the artifact comparisons from the checkout after cargo and lake build.
+(import "../lib.risp" with-scratch)
+(import "io.risp" io-artifacts)
+(import "ownership.risp" ownership)
+(import "typing.risp" typing)
+(import "machine.risp" machine)
+(import "lf.risp" contracts)
+(import "staging.risp" staging)
+(export main)
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok graphs (with-scratch (fn-val ownership)))
+    (let-ok types (with-scratch (fn-val typing)))
+    (let-ok calls (with-scratch (fn-val machine)))
+    (let-ok laws (with-scratch (fn-val contracts)))
+    (let-ok generators (with-scratch (fn-val staging)))
+    (with-scratch (fn-val io-artifacts))))

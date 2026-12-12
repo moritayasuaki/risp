@@ -1,0 +1,15 @@
+(def deliver ((A) (R)) ((x A) (k (Cont A R))) R (resume k x))
+
+(def forward ((T) (U)) ((x T) (k (Cont T U))) U
+  (invoke (fn-val deliver T U) x k))
+
+(def twice ((X Copy) (Y)) ((x X) (k (Cont (Pair X X) Y))) Y
+  ((inst forward (Pair X X) Y) (pair x x) k))
+
+(def log-line () ((text String)) Unit (eprint text))
+
+(def main () () Unit
+  ((inst twice (Fn (String) Unit) Unit) (fn-val log-line)
+    (cont ((p (Pair (Fn (String) Unit) (Fn (String) Unit)))) Unit
+      (begin (drop (invoke (field p 0) "first"))
+             (invoke (field p 1) "second")))))

@@ -1,0 +1,199 @@
+;; Independent oracle for the closed unary examples in the replay specification.
+;; Evaluate bottom-up. A judgment costs one plus the largest of its child costs.
+;; The LF checker independently enforces the requested bound from the top down.
+(import "sexpr.risp" items after)
+(import "../lib.risp" equal)
+(export measure exhausted)
+
+(def word () ((text String)) U32
+  (begin (let number (parse-u32 text)) (field number 1)))
+
+(def larger () ((a U32) (b U32)) U32
+  (if (i64-gt (u32-to-i64 a) (u32-to-i64 b)) a b))
+
+(def finish () ((value String) (height U32) (env (Map String))) (Map String)
+  (map-put (map-put env "$value" value) "$height" (format-u32 height)))
+
+(def bad () ((reason String) (env (Map String))) (Map String)
+  (finish "error" 0 (map-put env "$error" reason)))
+
+;; A quoted list has a nil tail and a cons for each element. The fixtures
+;; only discard quoted trees, so the oracle can retain their exact sizes.
+(def tree-size () ((source String)) U32
+  (list-fold (items source) 1
+    (lambda ((size U32) (item String)) U32 (add size (add 1 (tree-size item))))))
+
+(def owned () ((value String)) U32
+  (if (string-contains value "quoted:")
+    (word (list-get-or (string-split value ":") 1 "0")) 0))
+
+(def release () ((value String) (env (Map String))) (Map String)
+  (begin
+    (let count (word (map-get-or env "$cleaned" "0")))
+    (map-put env "$cleaned" (format-u32 (add count (owned value))))))
+
+(def block () ((env (Map String)) (children (List String)) (fuel U32)) (Map String)
+  (begin
+    (let-mut state env)
+    (let-mut peak 0)
+    (for-each expr children
+      (begin
+        (assign-root state (judge state expr fuel))
+        (assign-root peak (larger peak (word (map-get-or state "$height" "0"))))
+        (unit)))
+    (map-put state "$height" (format-u32 (add 1 peak)))))
+
+(def choose-arm () ((op String) (parts (List String)) (env (Map String)) (fuel U32)) (Map String)
+  (begin
+    (let test (list-get-or parts 1 ""))
+    (let borrowed (string-equal op "match-ref"))
+    (let state (if borrowed (finish (map-get-or env test "") 0 env) (judge env test fuel)))
+    (let value (map-get-or state "$value" ""))
+    (let depth (word (map-get-or state "$height" "0")))
+    (let shape (items (string-concat value "")))
+    (let tag (list-get-or shape 0 ""))
+    (let-mut body "")
+    (let-mut bindings state)
+    (let selected (if (string-equal op "if")
+      (begin
+        (assign-root body (list-get-or parts (if (string-equal value "#t") 2 3) ""))
+        (unit))
+      (for-each arm (after parts 2)
+        (begin
+          (let fields (items arm))
+          (if (string-equal (list-get-or fields 0 "") tag)
+            (begin
+              (let names (items (list-get-or fields 1 "")))
+              (let-mut n 1)
+              (for-each name names
+                (begin
+                  (assign-root bindings (map-put bindings name (list-get-or shape n "")))
+                  (assign-root n (add n 1))
+                  (unit)))
+              (assign-root body (list-get-or fields 2 (list-get-or fields 1 "")))
+              (unit))
+            (unit))))))
+    (let out (judge bindings body fuel))
+    (finish (map-get-or out "$value" "") (add 1 (larger depth (word (map-get-or out "$height" "0")))) out)))
+
+(def binary () ((op String) (a String) (b String) (env (Map String)) (fuel U32)) (Map String)
+  (begin
+    (let first (judge env a fuel))
+    (let left (map-get-or first "$value" ""))
+    (let depth (word (map-get-or first "$height" "0")))
+    (let second (judge first b fuel))
+    (let right (map-get-or second "$value" ""))
+    (let result (if (string-equal op "add") (format-u32 (add (word left) (word right)))
+      (string-join (list String "(" op " " left " " right ")") "")))
+    (finish result (add 1 (larger depth (word (map-get-or second "$height" "0")))) second)))
+
+(def update () ((op String) (a String) (expr String) (env (Map String)) (fuel U32)) (Map String)
+  (begin
+    (let state (judge env expr fuel))
+    (let value (map-get-or state "$value" ""))
+    (let depth (add 1 (word (map-get-or state "$height" "0"))))
+    (if (string-equal op "drop") (finish "" depth (release value state))
+    (if (string-equal op "is-zero") (finish (if (string-equal value "0") "#t" "#f") depth state)
+    (if (string-equal op "u32->datum") (finish (string-concat "(num " (string-concat value ")")) depth state)
+    (if (string-equal op "replace-place")
+      (begin
+        (let place (items a))
+        (let key (list-get-or place 1 ""))
+        (let old (items (map-get-or state key "")))
+        (let replaced (string-join (list String "(pair " (list-get-or old 1 "") " " value ")") ""))
+        (finish "" depth (map-put state key replaced)))
+      (begin
+        (let key (if (string-equal op "write-ref") (map-get-or state a "") a))
+        (let old (map-get-or state key ""))
+        (finish "" depth (map-put (release old state) key value)))))))))
+
+(def apply-body () ((function String) (arg String) (env (Map String)) (fuel U32)) (Map String)
+  (begin
+    (let code (items function))
+    (let literal (string-equal (list-get-or code 0 "") "lambda"))
+    (let params (items (list-get-or code (if literal 1 3) "")))
+    (let param (items (list-get-or params 0 "")))
+    (let name (list-get-or param (if (i64-equal (u32-to-i64 (list-len param)) +3) 1 0) ""))
+    (let body (list-get-or code (if literal 3 5) ""))
+    (let actual (judge env arg fuel))
+    (let depth (word (map-get-or actual "$height" "0")))
+    (let value (map-get-or actual "$value" ""))
+    (let out (judge (map-put actual name value) body fuel))
+    (finish (map-get-or out "$value" "") (add 1 (larger depth (word (map-get-or out "$height" "0")))) out)))
+
+(def borrow-view () ((env (Map String)) (name String) (mode String) (base String) (fuel U32)) (Map String)
+  (if (string-contains mode "(")
+    (begin
+      (let view-name (list-get-or (items mode) 1 ""))
+      (let code (items (map-get-or env view-name "")))
+      (let params (items (list-get-or code 3 "")))
+      (let formal (list-get-or (items (list-get-or params 0 "")) 0 ""))
+      (let body (judge (map-put env formal base) (list-get-or code 5 "") fuel))
+      (let path (map-get-or body "$value" ""))
+      (finish "" (add 1 (word (map-get-or body "$height" "0"))) (map-put body name path)))
+    (finish "" 1 (map-put env name base))))
+
+(def judge () ((env (Map String)) (expr String) (budget U32)) (Map String)
+  (begin
+    (let fuel (add budget 4294967295))
+    (let parts (items (string-concat expr "")))
+    (let op (list-get-or parts 0 ""))
+    (let a (list-get-or parts 1 ""))
+    (let b (list-get-or parts 2 ""))
+    (let c (list-get-or parts 3 ""))
+    (let d (list-get-or parts 4 ""))
+    (if (is-zero budget) (bad "exhausted" env)
+    (if (string-equal op "") (finish (map-get-or env expr expr) 1 env)
+    (if (string-equal op "begin") (block env (after parts 1) fuel)
+    (if (string-equal op "quote") (finish (string-concat "quoted:" (format-u32 (tree-size a))) 1 env)
+    (if (string-equal op "borrow") (borrow-view env a b c fuel)
+    (if (string-equal op "project") (finish (map-get-or env a "") 1 env)
+    (if (string-equal op "load") (finish (map-get-or env (map-get-or env a "") "") 1 env)
+    (if (string-equal op "field") (finish (list-get-or (items (map-get-or env a "")) (add (word b) 1) "") 1 env)
+    (if (string-equal op "invoke")
+      (begin
+        (let fn (items (string-concat a "")))
+        (let target (if (string-equal (list-get-or fn 0 "") "lambda") a (map-get-or env (list-get-or fn 1 "") "")))
+        (apply-body target b env fuel))
+    (if (string-contains "|share|reborrow|" (string-concat "|" (string-concat op "|"))) (finish (map-get-or env a "") 1 env)
+    (if (string-contains "|match-ref|match-datum|if|" (string-concat "|" (string-concat op "|"))) (choose-arm op parts env fuel)
+    (if (string-contains "|cons|pair|add|" (string-concat "|" (string-concat op "|"))) (binary op a b env fuel)
+    (if (string-contains "|drop|is-zero|u32->datum|" (string-concat "|" (string-concat op "|"))) (update op "" a env fuel)
+    (if (string-contains "|assign-root|write-ref|replace-place|" (string-concat "|" (string-concat op "|"))) (update op a b env fuel)
+    (if (string-contains "|let|let-mut|" (string-concat "|" (string-concat op "|")))
+      (if (string-equal d "") (update op a c env fuel)
+        (begin
+          (let init (judge env c fuel))
+          (let depth (word (map-get-or init "$height" "0")))
+          (let value (map-get-or init "$value" ""))
+          (let out (judge (map-put init a value) d fuel))
+          (finish (map-get-or out "$value" "") (add 1 (larger depth (word (map-get-or out "$height" "0")))) out)))
+    (if (map-has env op) (apply-body (map-get-or env op "") a env fuel)
+      (bad (string-concat "unsupported replay form " op) env)))))))))))))))))))
+
+(def trial () ((source String) (name String) (arg String) (limit U32)) (Map String)
+  (begin
+    (let-mut defs (map-empty String))
+    (for-each form (items (string-concat "(" (string-concat source ")")))
+      (begin
+        (let node (items (string-concat form "")))
+        (assign-root defs (map-put defs (list-get-or node 1 "") form))
+        (unit)))
+    (judge defs (string-join (list String "(" name " " arg ")") "") limit)))
+
+(def exhausted () ((source String) (name String) (arg String) (limit U32)) (Result Unit)
+  (equal (map-get-or (trial source name arg limit) "$error" "") "exhausted"))
+
+(def measure () ((source String) (name String) (arg String) (expected String)
+                 (height String) (cleanup String) (limit U32)) (Result Unit)
+  (begin
+    (let env (trial source name arg limit))
+    (let-ok supported (equal (map-get-or env "$error" "") ""))
+    (let-ok result (equal (map-get-or env "$value" "") expected))
+    (let-ok cost (equal (map-get-or env "$height" "") height))
+    (let-mut total (word (map-get-or env "$cleaned" "0")))
+    (for-each key (map-keys env)
+      (begin
+        (assign-root total (add total (owned (map-get-or env key ""))))
+        (unit)))
+    (if (string-equal cleanup "") (ok (unit)) (equal (format-u32 total) cleanup))))

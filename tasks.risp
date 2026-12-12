@@ -1,0 +1,111 @@
+;; Run from the checkout root with `risp tasks` or `cargo tasks`.
+(import "std/cli" cli-flag cli-checked-option cli-rest cli-parse cli-help)
+(import "examples/task-runner/runner.risp" run-tasks)
+(export main workspace-main workspace-tasks)
+
+(def group () ((header (List String))) (Pair (List String) (Pair String (List String)))
+  (pair header (pair "" (list String))))
+
+(def cargo-step () ((header (List String)) (action String) (args (List String)))
+    (Pair (List String) (Pair String (List String)))
+  (pair header (pair "cargo"
+    (list-fold args (list String action "--locked" "--offline" "--target-dir" "target")
+      (lambda ((argv (List String)) (arg String)) (List String) (list-push argv arg))))))
+
+(def local-step () ((header (List String)) (args (List String)))
+    (Pair (List String) (Pair String (List String)))
+  (pair header (pair "target/debug/risp" args)))
+
+;; The first string in each header is the task. The remaining strings
+;; name prerequisites in execution order. Groups only collect other tasks.
+(def workspace-tasks () () (List (Pair (List String) (Pair String (List String))))
+  (list (Pair (List String) (Pair String (List String)))
+    (group (list String "build" "build-rust" "proofs"))
+    (group (list String "test" "test-rust" "test-risp" "check-task-runner"))
+    (group (list String "check-dev" "test" "proofs" "editor-launch" "type-soundness" "string-cases"))
+    (cargo-step (list String "build-rust") "build" (list String "--workspace"))
+    (cargo-step (list String "test-rust" "build-rust") "test" (list String "--workspace"))
+    (group (list String "test-risp" "test-scripts" "test-tasks"))
+    ;; On a cold build these three reductions can exhaust memory if Lake
+    ;; starts them alongside the other examples. Give each a separate turn.
+    (pair (list String "proofs" "proof-examples" "proof-backup" "proof-writer" "proof-stdlib")
+      (pair "lake" (list String "build")))
+    (pair (list String "proof-backup") (pair "lake" (list String "build" "BackupPolicy")))
+    (pair (list String "proof-writer") (pair "lake" (list String "build" "LFWriterFactory")))
+    (pair (list String "proof-stdlib") (pair "lake" (list String "build" "StdlibMachine")))
+    (group (list String "check-editor" "editor-tests" "editor-scripts"))
+    (group (list String "check-editor-proofs" "editor-safety" "editor-budget" "editor-launch"))
+    (local-step (list String "bootstrap" "build-rust") (list String "tools/tasks/bootstrap.risp"))
+    (local-step (list String "editor-app" "desktop-editor") (list String "tools/tasks/package.risp" "editor"))
+    (local-step (list String "task-app" "task-runner") (list String "tools/tasks/package.risp" "tasks"))
+
+    ;; Build and test this runner too. The native executable includes both projects.
+    (local-step (list String "task-runner" "build-rust")
+      (list String "build" "examples/task-runner/main.risp" "-o" "target/risp-tasks"))
+    (local-step (list String "check-task-runner" "test-tasks" "task-runner")
+      (list String "examples/task-runner/scenarios.risp" "target/risp-tasks" "target/debug/risp"))
+    (local-step (list String "test-tasks" "build-rust")
+      (list String "test" "examples/task-runner/tests" "examples/task-runner/demo/tests" "tools/tasks/tests"))
+    (local-step (list String "test-scripts" "build-rust")
+      (list String "test" "examples/tests" "interpreter/editor/tests" "stdlib/tests" "bootstrap/tests"))
+
+    (cargo-step (list String "desktop-editor") "build"
+      (list String "-p" "risp-interpreter" "--features" "desktop-editor"))
+    (cargo-step (list String "editor-tests" "build-rust") "test"
+      (list String "-p" "risp-interpreter" "--lib" "--test" "editor_*"))
+    (local-step (list String "editor-scripts" "build-rust") (list String "test" "interpreter/editor/tests"))
+    (pair (list String "editor-safety") (pair "lake" (list String "build" "EditorSafety")))
+    (cargo-step (list String "editor-budget" "build-rust") "test"
+      (list String "-p" "risp-interpreter" "--test" "editor_filter" "--test" "editor_budget"))
+    (pair (list String "editor-launch" "build-rust" "editor-safety")
+      (pair "lake" (list String "env" "lean" "--run" "conformance/EditorLaunch.lean")))
+    (pair (list String "type-soundness" "build-rust" "proofs")
+      (pair "lake" (list String "env" "lean" "--run" "conformance/TypeSoundness.lean")))
+    (pair (list String "string-cases" "build-rust" "proofs")
+      (pair "lake" (list String "env" "lean" "--run" "conformance/StringCases.lean")))
+
+    ;; Release checks. Every verification suite is mandatory. Dependencies
+    ;; are shared with check-dev, including a single workspace build and test.
+    (group (list String "check" "setup" "test" "verify-spec" "check-dev"
+      "audit" "verify-native" "verify-streams" "verify-draft" "verify-models"
+      "verify-os" "verify-artifacts" "bootstrap"))
+    (local-step (list String "setup" "build-rust") (list String "tools/tasks/setup.risp"))
+    (local-step (list String "verify-spec" "setup") (list String "tools/verify/spec.risp"))
+    (local-step (list String "proof-examples" "build-rust") (list String "tools/verify/examples.risp"))
+    (local-step (list String "audit" "proofs") (list String "tools/verify/audit.risp"))
+    (pair (list String "verify-host" "build-rust")
+      (pair "rustc" (list String "--edition=2021" "tools/verify/host.rs" "-o" "target/verify-host")))
+    (local-step (list String "verify-native" "build-rust" "proofs") (list String "tools/verify/native.risp"))
+    (local-step (list String "verify-streams" "verify-host" "proofs") (list String "tools/verify/streams.risp"))
+    (local-step (list String "verify-draft" "verify-host" "proofs") (list String "tools/verify/draft.risp"))
+    (local-step (list String "verify-models" "setup" "proofs") (list String "tools/verify/models/main.risp"))
+    (local-step (list String "verify-os" "verify-host" "proofs") (list String "tools/verify/os/main.risp"))
+    (local-step (list String "verify-artifacts" "verify-host" "proofs")
+      (list String "tools/verify/artifact/main.risp"))
+    ;; Only this explicit target opens a loopback listener.
+    (local-step (list String "check-http" "verify-host") (list String "tools/verify/os/http.risp"))))
+
+(def options () () (List (List String))
+  (list (List String)
+    (cli-flag "--dry-run" "Print one JSON array per command without running the plan")
+    (cli-flag "--events" "Emit JSON lines for the desktop app")
+    (cli-checked-option "--timeout-ms" "MS" "1800000" "[1-9][0-9]*" "Deadline per direct child")
+    (cli-rest "TASK" "One target, or list (default)")))
+
+(def workspace-main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok parsed (cli-parse (options) args))
+    (let flags (field parsed 0))
+    (let operands (field parsed 1))
+    (if (map-has flags "--help")
+      (ok (print (cli-help "risp tasks"
+        "Build and test risp from the checkout root. Try build, test, test-risp or check-dev." (options))))
+      (begin
+        (let-ok timeout (from-checked (parse-u32 (map-get-or flags "--timeout-ms" "")) "--timeout-ms exceeds U32"))
+        (let-ok valid (if (i64-gt (u32-to-i64 (list-len operands)) +1)
+                        (err Unit "expected one target") (ok (unit))))
+        (run-tasks (workspace-tasks) (list-get-or operands 0 "list") timeout
+                   (map-has flags "--dry-run") (map-has flags "--events") (map-empty String))))))
+
+(def main () ((args (List String))) (Result Unit)
+  (workspace-main args))

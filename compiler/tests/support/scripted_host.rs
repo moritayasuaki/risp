@@ -46,6 +46,10 @@ impl ScriptedHost {
 }
 
 impl HostIo for ScriptedHost {
+    fn control_event(&mut self, event: ControlEvent) {
+        self.event(format!("{event:?}"), "ok");
+    }
+
     fn print(&mut self, s: &str) -> io::Result<()> {
         self.stdout.extend_from_slice(s.as_bytes());
         self.stdout.push(b'\n');
@@ -67,13 +71,20 @@ impl HostIo for ScriptedHost {
     }
 
     fn read_line(&mut self) -> io::Result<String> {
-        let line = self.input.pop_front().expect("expected scripted input");
+        let Some(line) = self.input.pop_front() else {
+            self.event("read-line".into(), "end of input");
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of input"));
+        };
         self.event("read-line".into(), line.clone());
         Ok(line)
     }
 
     fn read_file(&mut self, path: &str) -> io::Result<String> {
-        let data = String::from_utf8(self.files[path].clone()).expect("source is UTF-8");
+        let Some(bytes) = self.files.get(path) else {
+            self.event(format!("read-file {path:?}"), "file not found");
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+        };
+        let data = String::from_utf8(bytes.clone()).expect("source is UTF-8");
         self.event(format!("read-file {path:?}"), data.clone());
         Ok(data)
     }

@@ -1,0 +1,11 @@
+(import "../lib.risp" with-scratch)
+(import "staging.risp" verify-staged-file staging)
+(export main)
+
+(def main () ((args (List String))) (Result Unit)
+  (if (is-zero (list-len args))
+    (with-scratch (fn-val staging))
+    (if (if (string-equal (list-get-or args 0 "") "--file") (i64-equal (u32-to-i64 (list-len args)) +2) #f)
+      (with-scratch (lambda ((dir String)) (Result Unit)
+        (verify-staged-file dir (list-get-or args 1 ""))))
+      (err Unit "usage: risp tools/verify/artifact/check-staging.risp [--file FILE]"))))

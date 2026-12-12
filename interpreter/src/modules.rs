@@ -299,7 +299,8 @@ fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edit
     match (op, args) {
         ("quote" | "symbol", _) => Ok(()),
         ("inst" | "fn-val" | "via", [n, ..]) => reference(n, scope, root, edits),
-        ("lambda", [_, _, body]) => expression(body, scope, root, edits),
+        ("lambda" | "cont", [_, _, body]) => expression(body, scope, root, edits),
+        ("resume", [_, arg]) => expression(arg, scope, root, edits),
         ("ok" | "err", _) if !scope.contains_key(op) => {
             // Resolve these short constructor names in their own module.
             // A different module may define an ordinary function named ok or err.
@@ -595,6 +596,16 @@ pub(crate) fn load_buffer(path: &Path, input: String) -> Result<LoadedSource> {
     load(SourceId::File(path), input, Imports::All)
 }
 
+/// The path is a diagnostic label only. Never consult the document, a package
+/// manifest or another file while checking restricted, in-memory source.
+pub(crate) fn load_restricted_buffer(path: &Path, input: String) -> Result<LoadedSource> {
+    load(
+        SourceId::File(path.to_owned()),
+        input,
+        Imports::EmbeddedOnly,
+    )
+}
+
 /// Resolve a script read from stdin, interpreting relative paths from the working directory.
 pub fn load_stdin(input: String) -> Result<LoadedSource> {
     load(SourceId::Stdin, input, Imports::All)
@@ -602,4 +613,86 @@ pub fn load_stdin(input: String) -> Result<LoadedSource> {
 
 pub fn load_stdin_bytes(bytes: Vec<u8>) -> Result<LoadedSource> {
     load_stdin(decode(bytes, "<stdin>")?)
+}
+
+/// Read declared edges even if typechecking fails. Never open a project file
+/// to discover dependencies while someone is typing an import.
+pub(crate) fn editor_dependencies(source: &str) -> Result<String> {
+    let mut packages = crate::packages::Resolver::default();
+    let mut todo = vec![(SourceId::Stdin, read(source)?)];
+    let mut seen = BTreeSet::new();
+    let mut lines = Vec::new();
+    while let Some((id, forms)) = todo.pop() {
+        for form in forms {
+            let Ok(("import", [path, names @ ..])) = form.form() else {
+                continue;
+            };
+            let Node::String(name) = &path.node else {
+                continue;
+            };
+            let owner = if id == SourceId::Stdin {
+                "Draft".to_owned()
+            } else {
+                id.label()
+            };
+            let status =
+                match id.resolve(name, Path::new("."), &mut packages, Imports::EmbeddedOnly) {
+                    Ok(child @ SourceId::Standard(_)) => {
+                        if seen.insert(child.clone()) {
+                            let text = child.read(&packages)?;
+                            todo.push((child, read(&text)?));
+                        }
+                        "embedded"
+                    }
+                    _ if name.starts_with("std/") => "unknown",
+                    _ => "blocked",
+                };
+            let selected = if names.is_empty() {
+                "all exports".to_string()
+            } else {
+                names
+                    .iter()
+                    .map(crate::tree::show)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            lines.push(format!(
+                "  {owner} → {} · {status}\n    {selected}",
+                crate::tree::show(path)
+            ));
+        }
+    }
+    Ok(if lines.is_empty() {
+        "Modules  none".to_owned()
+    } else {
+        format!("Modules\n{}", lines.join("\n"))
+    })
+}
+
+/// Return the original source of an exported standard-library declaration.
+/// Restrict lookup at resolution time, before reading or parsing the module.
+pub(crate) fn editor_export(path: &Tree, name: &str) -> Option<String> {
+    let Node::String(path) = &path.node else {
+        return None;
+    };
+    let mut packages = crate::packages::Resolver::default();
+    let base = Path::new(".");
+    let imports = Imports::EmbeddedOnly;
+    let id @ SourceId::Standard(_) = SourceId::Stdin
+        .resolve(path, base, &mut packages, imports)
+        .ok()?
+    else {
+        return None;
+    };
+    let text = id.read(&packages).ok()?;
+    let forms = read(&text).ok()?;
+    let module = Module::parse(id, text, forms, base, &mut packages, imports).ok()?;
+    if !module.exports.contains(name) {
+        return None;
+    }
+    let form = module
+        .forms
+        .iter()
+        .find(|t| matches!(t.form(), Ok(("def"|"view",[n,..])) if n.atom().ok()==Some(name)))?;
+    Some(module.text[form.start..form.end].to_string())
 }

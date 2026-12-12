@@ -119,7 +119,9 @@ impl Type {
         match self {
             Self::List(_) | Self::Map(_) => true,
             Self::Outcome(v) => v.contains_collection(),
-            Self::Pair(a, b) => a.contains_collection() || b.contains_collection(),
+            Self::Pair(a, b) | Self::Cont(a, b) => {
+                a.contains_collection() || b.contains_collection()
+            }
             Self::Fn(ps, r) => r.contains_collection() || ps.iter().any(Self::contains_collection),
             _ => false,
         }
@@ -127,7 +129,7 @@ impl Type {
     fn contains_string(&self) -> bool {
         match self {
             Self::String | Self::Json | Self::Bytes | Self::Outcome(_) => true,
-            Self::Pair(a, b) => a.contains_string() || b.contains_string(),
+            Self::Pair(a, b) | Self::Cont(a, b) => a.contains_string() || b.contains_string(),
             Self::Fn(args, res) => res.contains_string() || args.iter().any(Self::contains_string),
             _ => false,
         }
@@ -142,6 +144,7 @@ struct Body<'a> {
     formats: bool,
     collections: bool,
     closures: bool,
+    continuations: bool,
     io: BTreeSet<HostEffect>,
     indirect: bool,
     calls: BTreeSet<&'a str>,
@@ -165,11 +168,16 @@ impl<'a> Body<'a> {
         }
     }
 
+    fn include_type(&mut self, ty: &Type) {
+        self.continuations |= ty.contains_continuation();
+        self.strings |= ty.contains_string();
+        self.numeric |= ty.contains_numeric_extension();
+        self.formats |= ty.contains_json();
+        self.collections |= ty.contains_collection();
+    }
+
     fn visit(&mut self, expr: &'a Expr) {
-        self.strings |= expr.ty.contains_string();
-        self.numeric |= expr.ty.contains_numeric_extension();
-        self.formats |= expr.ty.contains_json();
-        self.collections |= expr.ty.contains_collection();
+        self.include_type(&expr.ty);
         match &expr.node {
             ExprNode::Primitive(op, args) => {
                 if crate::ListOp::from_name(op).is_some_and(crate::ListOp::has_callback) {
@@ -222,10 +230,9 @@ impl<'a> Body<'a> {
             }
             ExprNode::Call(name, ts, args) => {
                 self.calls.insert(name);
-                self.strings |= ts.iter().any(Type::contains_string);
-                self.numeric |= ts.iter().any(Type::contains_numeric_extension);
-                self.formats |= ts.iter().any(Type::contains_json);
-                self.collections |= ts.iter().any(Type::contains_collection);
+                for ty in ts {
+                    self.include_type(ty);
+                }
                 for arg in args {
                     if let Actual::Owned(value) = arg {
                         self.visit(value);
@@ -241,10 +248,9 @@ impl<'a> Body<'a> {
             }
             ExprNode::Function(name, ts) => {
                 self.pointers.insert(name);
-                self.strings |= ts.iter().any(Type::contains_string);
-                self.numeric |= ts.iter().any(Type::contains_numeric_extension);
-                self.formats |= ts.iter().any(Type::contains_json);
-                self.collections |= ts.iter().any(Type::contains_collection);
+                for ty in ts {
+                    self.include_type(ty);
+                }
             }
             ExprNode::Invoke(f, args) => {
                 self.indirect = true;
@@ -278,6 +284,7 @@ pub(crate) struct Effects {
     pub(crate) formats: bool,
     pub(crate) numeric: bool,
     pub(crate) closures: bool,
+    pub(crate) continuations: bool,
     pub(crate) collections: bool,
     pub(crate) rows: BTreeMap<String, BTreeSet<HostEffect>>,
     pub(crate) callers: BTreeMap<String, Vec<String>>,
@@ -314,6 +321,7 @@ impl Effects {
                 || v.locals.iter().any(|(_, t, _)| t.contains_json())
         });
         let mut closures = false;
+        let mut continuations = false;
         let mut libraries = BTreeSet::new();
         let mut indirect = Vec::new();
         let mut address_users = BTreeMap::<String, Vec<String>>::new();
@@ -342,6 +350,12 @@ impl Effects {
                     .iter()
                     .any(|p| p.ty.contains_collection());
             closures |= body.closures;
+            continuations |= body.continuations
+                || function
+                    .signature
+                    .params
+                    .iter()
+                    .any(|p| p.ty.contains_continuation());
             uses_extension |= body.strings
                 || body.closures
                 || !body.io.is_empty()
@@ -384,10 +398,11 @@ impl Effects {
         }
         Self {
             libraries,
-            uses_extension: uses_extension || collections || formats || numeric,
+            uses_extension: uses_extension || collections || formats || numeric || continuations,
             numeric,
             collections,
             closures,
+            continuations,
             formats,
             rows,
             callers,

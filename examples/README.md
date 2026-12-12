@@ -1,6 +1,6 @@
 # Running the verified examples
 
-Run these commands from the workspace root after `make build`. The headless draft-editor example also uses the Python environment created by `make setup`.
+Run these commands from the workspace root after `cargo tasks build`.
 
 ## Print a greeting
 
@@ -9,6 +9,16 @@ target/debug/risp run examples/hello-world.risp hello
 ```
 
 The function calls `(print "Hello, world!")`. The only stdout output is the greeting and a newline. [Program](hello-world.risp) · [Streams, files and interrupts](../spec/risp-host-io.md)
+
+## Build an app with a task runner written in risp
+
+```sh
+cargo tasks task-runner
+target/risp-tasks --dry-run run
+target/risp-tasks run
+```
+
+The preview lists the exact commands. The run ends with `lines 4  words 30  bytes 166` and leaves a native executable at `target/wordcount`. The runner executes trusted code with full local access. [Desktop app, task definitions and tests](task-runner/README.md)
 
 ## Filter a log or convert a CSV file
 
@@ -87,16 +97,15 @@ The log script appends a timestamp and a message to each line. The retry example
 
 ## Edit a function
 
-The draft contains a function named `inc` with parameter `x : U32` and an expression hole in its body. Use a fresh directory for the edited snapshot.
+The draft contains a function named `inc` with parameter `x : U32` and an expression hole in its body. The [risp driver](../tools/verify/draft.risp) asks the Lean editor to fill the hole with `["add","x","1"]`, checks the new revision and passes the result to the kernel.
 
 ```sh
-workdir=$(mktemp -d)
-.venv/bin/python draft/draft.py inspect examples/edit-increment.json
-.venv/bin/python draft/draft.py give examples/edit-increment.json 0 '["add","x","1"]' "$workdir/filled.json"
-.venv/bin/python draft/draft.py prepare "$workdir/filled.json"
+target/debug/risp tasks verify-host
+target/debug/risp tools/verify/draft.risp increment
+# (def inc () ((x U32)) U32 (add x 1))
 ```
 
-Preparation returns `Ready` with public name `inc`. Lean proves that the editor replacement and serialization produce the exact ordinary source in `increment.risp`. It then proves the result of invoking that program for every word input. The build also compares the distributed JSON with the snapshot used by the theorem. [Editor example proof](EditorExample.lean)
+The driver compares the rendered source byte for byte with [increment.risp](increment.risp). Lean proves that the editor replacement and serialization produce the exact ordinary source in `increment.risp`. It then proves the result of invoking that program for every word input. The build also compares the distributed JSON with the snapshot used by the theorem. [Editor example proof](EditorExample.lean)
 
 ## Interpret and compile
 
@@ -173,3 +182,63 @@ printf '%s\n' 'Hello, world!' | target/debug/risp run "$src" save-line '(string 
 The last command writes the thirteen bytes of `Hello, world!` to `greeting.txt`. The nullary `run` entry uses `saved.txt`. The `prepare-only` entry obtains and discards that writer, logging once and leaving the file untouched.
 
 The proof command prints `Proved (writer-logs-then-writes)`. Try swapping `path` and `text` in a copy of the callback. Both effect rows still match, but the contract rejects the swapped destination. [LF contract](../lf/writer-factory.lf)
+
+## Resume a continuation exactly once
+
+The script below captures the output path in a fresh continuation. With the default signal settings it logs `reading` to stderr, reads one line and writes the line's contents to the path. If the signal poll reports a pending signal, it writes `interrupted` instead. Both branches consume the same continuation. [Source](continuation-io.risp) · [Control typing rules](../spec/risp-host-io.md#linear-continuations)
+
+```sh
+work=$(mktemp -d)
+src=examples/continuation-io.risp
+target/debug/risp check "$src"
+target/debug/risp effects "$src" dispatch
+printf '%s\n' 'hello' | target/debug/risp "$src" "$work/interpreted.txt"
+target/debug/risp build "$src" -o "$work/deliver"
+printf '%s\n' 'hello' | "$work/deliver" "$work/compiled.txt"
+cmp "$work/interpreted.txt" "$work/compiled.txt"
+```
+
+In a copy of the example, change `(resume k "interrupted")` to `(unit)`. Running `risp check` rejects that branch because it could return while its continuation is still owed.
+
+## Call a reusable closure before resuming
+
+`prefixer` captures a prefix and returns a function that prepends it to each line. `send-two` calls that function twice. Each invocation allocates and resumes its own continuation. The first result goes to stdout. The second is supplied to the outer continuation, which writes it to the chosen path. [Source](continuation-callbacks.risp)
+
+```sh
+work=$(mktemp -d)
+src=examples/continuation-callbacks.risp
+printf 'first\nsecond\n' | target/debug/risp "$src" "$work/interpreted.txt"
+target/debug/risp build "$src" -o "$work/send-two"
+printf 'first\nsecond\n' | "$work/send-two" "$work/compiled.txt"
+cmp "$work/interpreted.txt" "$work/compiled.txt"
+cat "$work/compiled.txt"
+```
+
+Each run logs `opening` to stderr, prints `> first`, and writes the bytes of `> second` to the output file. With only one input line, the first print succeeds, the second read reports EOF, and the outer continuation never writes the file. [Proofs and verification commands](../spec/verification.md#linear-cps-control)
+
+## Forward a continuation to a selected reader
+
+`choose` selects a named stdin reader or a closure that captures the source path, depending on a signal poll. Its final expression, `(invoke f k)`, transfers the waiting writer to that reader. On a successful read the writer resumes once and saves the text. With the default signal settings the script reads stdin. [Source](continuation-forward.risp)
+
+```sh
+work=$(mktemp -d)
+src=examples/continuation-forward.risp
+printf 'hello\n' | target/debug/risp "$src" "$work/source" "$work/interpreted"
+target/debug/risp build "$src" -o "$work/forward"
+printf 'hello\n' | "$work/forward" "$work/source" "$work/compiled"
+cmp "$work/interpreted" "$work/compiled"
+cat "$work/compiled"
+```
+
+## Use one relay with two answer types
+
+The first call to `relay` delivers a string to a callback that writes the file and returns a count. The second call delivers that count to a callback that returns a status string. With the default signal settings the reader takes one line from stdin. Each run below prints `saved: 1` and writes `hello` to its destination. [Source](polymorphic-cps.risp) · [Generic relay proof](ContinuationPoly.lean)
+
+```sh
+work=$(mktemp -d)
+src=examples/polymorphic-cps.risp
+printf 'hello\n' | target/debug/risp "$src" "$work/source" "$work/interpreted"
+target/debug/risp build "$src" -o "$work/relay"
+printf 'hello\n' | "$work/relay" "$work/source" "$work/compiled"
+cmp "$work/interpreted" "$work/compiled"
+```

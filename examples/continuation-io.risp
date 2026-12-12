@@ -1,0 +1,15 @@
+(def send-line () ((k (Cont String Unit))) Unit
+  (begin (eprint "reading")
+         (resume k (read-line))))
+
+(def dispatch () ((k (Cont String Unit))) Unit
+  (begin
+    ;; A failed poll has a #f payload.
+    (let poll (Pair Bool (Pair Bool String)) (try-signal-pending))
+    (if (field (field poll 1) 0)
+        (resume k "interrupted")
+        (send-line k))))
+
+(def main () ((path String)) Unit
+  (dispatch (cont ((text String)) Unit
+              (write-file path text))))

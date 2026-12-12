@@ -1,0 +1,61 @@
+(export plan)
+
+(def checked-name () ((name String)) (Result String)
+  (begin
+    (let valid (regex-test "^[a-z][a-z0-9-]*$" (string-concat name "")))
+    (if (field (field valid 1) 0) (ok name)
+      (err String (string-concat "invalid task name: " (json-stringify (json-string name)))))))
+
+(def add-task () ((prior (Result (Map (List String)))) (row (List String)))
+    (Result (Map (List String)))
+  (begin
+    (let-ok table prior)
+    (let-ok name (if (is-zero (list-len row)) (err String "empty task declaration")
+                   (checked-name (list-get-or row 0 ""))))
+    (if (map-has table name) (err (Map (List String)) (string-concat "duplicate task " name))
+      (begin
+        (let-mut first #t)
+        (let-mut deps (list String))
+        (for-each item row
+          (if first (begin (assign-root first #f) (unit))
+            (begin (assign-root deps (list-push deps item)) (unit))))
+        (ok (map-put table name deps))))))
+
+(def matches-task () ((name String)) (Fn (Bool String) Bool)
+  (lambda ((found Bool) (item String)) Bool (if found #t (string-equal item name))))
+
+;; The path holds unfinished ancestors. The order contains only finished
+;; tasks, so two branches can share a dependency without forming a cycle.
+(def visit () ((table (Map (List String))) (path (List String))
+               (prior (Result (List String))) (name String)) (Result (List String))
+  (begin
+    (let-ok order prior)
+    (let same (matches-task (string-concat name "")))
+    (if (map-has table name)
+      (if (list-fold order #f same) (ok order)
+        (if (list-fold path #f same)
+          (err (List String) (string-concat "dependency cycle: "
+            (string-join (list-push path name) " -> ")))
+          (begin
+            (let deps (map-get-or table name (list String)))
+            (let trail (list-push path (string-concat name "")))
+            (let-ok steps (list-fold deps (ok order)
+              (lambda ((acc (Result (List String))) (dep String)) (Result (List String))
+                (visit table trail acc dep))))
+            (ok (list-push steps name)))))
+      (begin
+        (let-ok missing (checked-name name))
+        (err (List String) (string-concat "unknown task " missing))))))
+
+(def plan () ((graph (List (List String))) (target String)) (Result (List String))
+  (begin
+    (let-ok table (list-fold graph (ok (map-empty (List String))) (fn-val add-task)))
+    (let names (map-keys table))
+    (let add-root
+      (lambda ((acc (Result (List String))) (name String)) (Result (List String))
+        (visit table (list String) acc name)))
+    (let-ok steps (invoke add-root (ok (list String)) target))
+    ;; Also validate disconnected tasks, keeping them out of the execution plan.
+    (let done (list-map steps (lambda ((name String)) String name)))
+    (let-ok checked (list-fold names (ok done) add-root))
+    (ok steps)))

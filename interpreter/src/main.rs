@@ -1,5 +1,35 @@
 mod editor;
 
+// Only dedicated editor children enable the allocator's limit.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[global_allocator]
+static ALLOCATOR: risp_interpreter::repl::isolation::Budget =
+    risp_interpreter::repl::isolation::Budget;
+
+// The editor supplies a private snapshot. Close it and seal this worker
+// before decoding, parsing, staging or executing any of its contents.
+fn restricted_source(snapshot: &str) -> Result<String, Box<dyn Error>> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(snapshot)?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX as usize {
+        return Err("Restricted source exceeds 8 MiB".into());
+    }
+    // SAFETY: this is a fresh, single-threaded worker. The snapshot has
+    // closed, so no Rust objects own descriptors beyond stdin/out/err.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let isolation = unsafe { risp_interpreter::repl::isolation::enter() };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let isolation: io::Result<()> = Err(io::Error::other("unsupported operating system"));
+    if let Err(error) = isolation {
+        eprintln!("Restricted worker unavailable · {error}");
+        std::process::exit(risp_interpreter::repl::limits::ISOLATION_EXIT);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 use risp_interpreter::{diagnostic::json_string, host, modules, ProcessHost, Value};
 use std::{
     env,
@@ -7,7 +37,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
-const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp edit [FILE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check [--json] FILE\nrisp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG...]\nrisp build-restricted FILE [-o EXECUTABLE]\nrisp analyze|describe|origins|residual|metadata|flow-graphs|certificate FILE\nrisp prove [--json] PROGRAM CONTRACT.lf\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
+const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp edit [FILE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp tasks [ARG...]  (run ./tasks.risp in a trusted project)\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check [--json] FILE\nrisp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG...]\nrisp build-restricted FILE [-o EXECUTABLE]\nrisp analyze|describe|origins|residual|metadata|flow-graphs|certificate|control-certificate FILE\nrisp prove [--json] PROGRAM CONTRACT.lf\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
 fn origins_json(ready: &risp_interpreter::Ready) -> String {
     // Every emitted string is a §2 identifier or an implementation tag.
     let rows = ready
@@ -40,6 +70,12 @@ fn run() -> Result<u8, Box<dyn Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut argv = args.into_iter().peekable();
+    // Finder starts the local app without CLI arguments. The same executable
+    // still handles explicit REPL arguments for isolated editor children.
+    #[cfg(target_os = "macos")]
+    if argv.peek().is_none() && env::current_exe()?.file_name() == Some("risp-editor".as_ref()) {
+        return editor::launch(None);
+    }
     let first = argv.next().ok_or(USAGE)?;
     if matches!(first.as_str(), "--help" | "-h") {
         println!("{USAGE}");
@@ -63,7 +99,32 @@ fn run() -> Result<u8, Box<dyn Error>> {
         match argv.collect::<Vec<_>>().as_slice() {
             [] => risp_interpreter::repl::run()?,
             [flag, document, snapshot] if flag == "--editor-buffer" => {
-                risp_interpreter::repl::run_editor(Path::new(document), Path::new(snapshot))?;
+                risp_interpreter::repl::run_editor(
+                    Path::new(document),
+                    restricted_source(snapshot)?,
+                )?;
+            }
+            [flag, document, snapshot] if flag == "--trusted-editor-buffer" => {
+                risp_interpreter::repl::run_trusted_editor(
+                    Path::new(document),
+                    Path::new(snapshot),
+                )?;
+            }
+            [flag, document, snapshot] if flag == "--check-editor-buffer" => {
+                let report = risp_interpreter::repl::review::check_editor(
+                    Path::new(document),
+                    restricted_source(snapshot)?,
+                )?;
+                print!("{report}");
+            }
+            [flag, document, snapshot, mode, cursor] if flag == "--inspect-editor-buffer" => {
+                let report = risp_interpreter::repl::review::inspect_editor(
+                    Path::new(document),
+                    restricted_source(snapshot)?,
+                    mode,
+                    cursor.parse()?,
+                )?;
+                print!("{report}");
             }
             _ => return Err("usage: risp repl".into()),
         }
@@ -135,6 +196,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
             | "metadata"
             | "flow-graphs"
             | "certificate"
+            | "control-certificate"
             | "effects"
             | "run"
             | "trace"
@@ -144,7 +206,13 @@ fn run() -> Result<u8, Box<dyn Error>> {
             | "restricted"
             | "emit-script"
     );
-    let (op, file) = if command {
+    // Task definitions are ordinary project code. Only use this directory.
+    let (op, file) = if first == "tasks" {
+        if !Path::new("tasks.risp").is_file() {
+            return Err("risp tasks: no tasks.risp in the current directory".into());
+        }
+        ("script".to_owned(), "tasks.risp".to_owned())
+    } else if command {
         (first, argv.next().ok_or(USAGE)?)
     } else {
         ("script".to_owned(), first)
@@ -258,6 +326,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
             };
             println!("{}", ready.effect_scheme_at(&name, stage)?);
         }
+        ("control-certificate", None) => print!("{}", ready.control_certificate()),
         ("certificate", None) => print!("{}", ready.try_typing_certificate()?),
         ("flow-graphs", None) => println!("{}", ready.flow_graphs()),
         ("origins", None) => println!("{}", origins_json(&ready)),

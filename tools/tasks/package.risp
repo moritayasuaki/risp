@@ -1,0 +1,66 @@
+;; Package an already built editor or task runner for local use on macOS.
+(export main)
+
+(def capture () ((program String) (args (List String))) (Result String)
+  (begin
+    (let-ok child (try-run-process (string-concat program "") args))
+    (let streams (field child 1))
+    (write-stderr-bytes (bytes-from-utf8 (field streams 1)))
+    (if (is-zero (field child 0)) (ok (string-trim (field streams 0)))
+      (err String (string-concat program (string-concat " exited with status " (format-u32 (field child 0))))))))
+
+(def locate () ((checkout String) (tool String)) (Result String)
+  (match-result (capture "/usr/bin/which" (list String (string-concat tool "")))
+    (ok path (ok (path-join checkout path)))
+    (err reason (err String (string-concat "cannot locate executable " tool)))))
+
+(def optional-tool () ((checkout String) (tool String)) String
+  (match-result (locate checkout tool) (ok path path) (err missing "")))
+
+(def package-editor () () (Result Unit)
+  (begin
+    (let root "target/risp.app/Contents")
+    (let-ok dir (try-make-dir (path-join root "MacOS")))
+    (let-ok info (try-replace-copy "interpreter/editor/Info.plist" (path-join root "Info.plist")))
+    (let-ok binary (try-replace-copy "target/debug/risp" (path-join root "MacOS/risp-editor")))
+    (ok (print "Built target/risp.app"))))
+
+;; Finder launches with a different PATH. Record the tool paths from this build.
+(def package-tasks () () (Result Unit)
+  (begin
+    (let-ok checkout (capture "/bin/pwd" (list String "-P")))
+    (let-ok arch (capture "/usr/bin/uname" (list String "-m")))
+    (let-ok configured (try-env-get "RUSTC"))
+    (let compiler (field configured 1))
+    (let-ok rustc (locate (string-concat checkout "") (if (string-equal compiler "") "rustc" compiler)))
+    (let-ok cargo (locate (string-concat checkout "") "cargo"))
+    (let lake (optional-tool (string-concat checkout "") "lake"))
+    (let z3 (optional-tool (string-concat checkout "") "z3"))
+    (let fltk (optional-tool (string-concat checkout "") "fltk-config"))
+    (let root "target/risp-tasks.app/Contents")
+    (let resources (path-join root "Resources"))
+    (let-ok dir (try-make-dir (path-join root "MacOS")))
+    (let-ok settings (try-make-dir (string-concat resources "")))
+    (let-ok window (capture "swiftc" (list String
+      "-swift-version" "5" "-parse-as-library" "-target" (string-concat arch "-apple-macosx13.0")
+      "-module-cache-path" "target/swift-module-cache" "examples/task-runner/macos/Tasks.swift"
+      "-o" (path-join root "MacOS/Tasks.new"))))
+    (let-ok info (try-replace-copy "examples/task-runner/macos/Info.plist" (path-join root "Info.plist")))
+    (let-ok runner (try-replace-copy "target/risp-tasks" (path-join root "MacOS/risp-tasks")))
+    (let-ok workspace (try-write-file (path-join resources "checkout") checkout))
+    (let-ok compiler-path (try-write-file (path-join resources "rustc") rustc))
+    (let-ok cargo-path (try-write-file (path-join resources "cargo") cargo))
+    (let-ok lake-path (try-write-file (path-join resources "lake") lake))
+    (let-ok z3-path (try-write-file (path-join resources "z3") z3))
+    (let-ok fltk-path (try-write-file (path-join resources "fltk-config") fltk))
+    (let-ok binary (try-rename-path (path-join root "MacOS/Tasks.new") (path-join root "MacOS/Tasks")))
+    (ok (print "Built target/risp-tasks.app"))))
+
+(def main () ((app String)) (Result Unit)
+  (begin
+    (let-ok system (capture "/usr/bin/uname" (list String "-s")))
+    (if (string-equal system "Darwin")
+      (if (string-equal app "editor") (package-editor)
+        (if (string-equal app "tasks") (package-tasks)
+          (err Unit "expected editor or tasks")))
+      (err Unit "packaging desktop apps requires macOS"))))

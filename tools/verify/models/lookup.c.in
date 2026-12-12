@@ -1,0 +1,65 @@
+/* Per-request C11 arena for the generated catalog and app functions. */
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum Kind { WORD, BOOLEAN, SYMBOL, TAGGED };
+typedef struct Val Val;
+struct Val {
+    enum Kind kind;
+    uint32_t scalar;
+    const char *symbol;
+    unsigned type_id, tag, count;
+    const Val *fields;
+};
+typedef struct Block Block;
+struct Block { Block *previous; Val fields[2]; };
+static Block *arena;
+
+static void reset_arena(void) {
+    while (arena) {
+        Block *old = arena;
+        arena = old->previous;
+        free(old);
+    }
+}
+static Val word(uint32_t n) { return (Val){.kind=WORD, .scalar=n}; }
+static Val boolean(int b) { return (Val){.kind=BOOLEAN, .scalar=(uint32_t)(b != 0)}; }
+static Val symbol(const char *s) { return (Val){.kind=SYMBOL, .symbol=s}; }
+static Val tagged(unsigned type_id, unsigned tag, unsigned count, Val a, Val b) {
+    const Val *fields = NULL;
+    if (count > 2) abort();
+    if (count) {
+        Block *p = malloc(sizeof *p);
+        if (!p) { fputs("test arena exhausted\n", stderr); exit(2); }
+        p->previous = arena;
+        p->fields[0] = a;
+        p->fields[1] = b;
+        fields = p->fields;
+        arena = p;
+    }
+    return (Val){.kind=TAGGED, .type_id=type_id, .tag=tag, .count=count, .fields=fields};
+}
+static Val invalid(void) { abort(); }
+static Val nil(void) { return tagged(0,0,0,(Val){0},(Val){0}); }
+static Val truth(void) { return tagged(0,1,1,boolean(1),(Val){0}); }
+static Val num(uint32_t n) { return tagged(0,2,1,word(n),(Val){0}); }
+static Val sym(const char *s) { return tagged(0,3,1,symbol(s),(Val){0}); }
+static Val cons(Val h, Val t) { return tagged(0,4,2,h,t); }
+static Val missing(void) { return tagged(1,0,0,(Val){0},(Val){0}); }
+static Val found(Val n) { return tagged(1,1,1,n,(Val){0}); }
+
+/* Imported by app, including when app precedes catalog in the input. */
+static Val catalog_search(Val key, Val rows);
+
+static void observe(Val value) {
+    if (value.kind == WORD) printf("%" PRIu32 "\n", value.scalar);
+    else if (value.kind != TAGGED || value.type_id != 1) abort();
+    else if (value.tag == 0 && value.count == 0) puts("(missing)");
+    else if (value.tag == 1 && value.count == 1 && value.fields[0].kind == WORD)
+        printf("(found %" PRIu32 ")\n", value.fields[0].scalar);
+    else abort();
+    reset_arena();
+}

@@ -1,4 +1,4 @@
-use risp_kernel::{prepare, HostIo, Kind, Value};
+use risp_kernel::{prepare, ControlEvent, HostIo, Kind, Value};
 use std::collections::VecDeque;
 use std::io;
 
@@ -9,6 +9,9 @@ struct TestHost {
 }
 
 impl HostIo for TestHost {
+    fn control_event(&mut self, event: ControlEvent) {
+        self.events.push(format!("{event:?}"));
+    }
     fn print(&mut self, s: &str) -> io::Result<()> {
         self.events.push(format!("out:{s}"));
         Ok(())
@@ -204,4 +207,64 @@ fn binary_copy_overwrites_exactly_and_preserves_aliases_on_error() {
         assert!(host.copy_file(src, link.to_str().unwrap()).is_err());
     }
     assert_eq!(fs::read(&source).unwrap(), bytes);
+}
+
+#[test]
+fn continuation_ids_survive_nested_allocations_and_argument_failures() {
+    let source = r#"
+        (def inner () ((k (Cont String String))) String (resume k (read-line)))
+        (def outer () ((k (Cont String Unit))) Unit
+          (resume k (inner (cont ((text String)) String text))))
+        (def run () ((dest String)) Unit
+          (outer (cont ((line String)) Unit (write-file dest line))))"#;
+    let program = prepare(source).unwrap();
+    for input in [None, Some("λ")] {
+        let mut host = TestHost::default();
+        host.lines.extend(input.map(str::to_owned));
+        let result = program.invoke_with_host(
+            "run",
+            &[],
+            vec![Value::String("log".into())],
+            None,
+            &mut host,
+        );
+        if input.is_some() {
+            assert_eq!(result.unwrap(), Value::Unit);
+            assert_eq!(
+                host.events,
+                [
+                    "Create(0)",
+                    "Create(1)",
+                    "in",
+                    "Resume(1)",
+                    "Resume(0)",
+                    "write:log:λ"
+                ]
+            );
+        } else {
+            assert_eq!(result.unwrap_err().kind, Kind::HostError);
+            assert_eq!(host.events, ["Create(0)", "Create(1)", "in"]);
+        }
+    }
+}
+
+#[test]
+fn nested_let_ok_returns_to_its_block_and_still_delivers_the_error_once() {
+    let source = r#"
+        (def deliver () ((k (Cont (Result U32) (Result U32)))) (Result U32)
+          (begin
+            (for-each n (list U32 1)
+              (begin (drop (begin (let-ok ignored (err U32 "loop")) (ok n))) (unit)))
+            (resume k (begin (let-ok x (err U32 "input")) (ok x)))))
+        (def run () () (Result U32)
+          (deliver (cont ((value (Result U32))) (Result U32) value)))"#;
+    let program = prepare(source).unwrap();
+    let mut host = TestHost::default();
+    assert_eq!(
+        program
+            .invoke_with_host("run", &[], vec![], None, &mut host)
+            .unwrap(),
+        Value::Failure("input".into())
+    );
+    assert_eq!(host.events, ["Create(0)", "Resume(0)"]);
 }

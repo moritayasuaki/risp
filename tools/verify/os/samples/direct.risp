@@ -1,0 +1,5 @@
+(def main () () (Result Unit)
+          (begin (let-ok r (try-sqlite-transport (list String ":memory:" "query" "SELECT 42" "[]")))
+                 (if (is-zero (field r 0))
+                     (ok (print (string-trim (field (field r 1) 0))))
+                     (err Unit (field (field r 1) 1)))))

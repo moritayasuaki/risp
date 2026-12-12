@@ -1,0 +1,35 @@
+;; Recover proper forms independently of the compiler after its front end
+;; has validated syntax. Keep string tokens intact, including escaped quotes.
+(import "util.risp" starts)
+(export forms children quote-lean)
+
+(def quote-lean () ((s String)) String (json-stringify (json-string s)))
+
+(def split-terms () ((s String) (outer I64)) (List String)
+  (begin
+    (let matches (regex-find-all ";[^\\n]*|\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|[()]|[^();\"\\s]+" s))
+    (let-mut terms (list String))
+    (let-mut piece (list String))
+    (let-mut depth +0)
+    (for-each token (field (field matches 1) 0)
+      (if (starts (string-concat token "") ";") (unit)
+        (begin
+          (let opens (string-equal token "("))
+          (let closes (string-equal token ")"))
+          (let next (i64-add depth (if opens +1 (if closes -1 +0))))
+          (let inside (if (i64-ge depth outer) (i64-ge next outer) #f))
+          (assign-root depth next)
+          (if inside
+            (begin
+              (assign-root piece (list-push piece token))
+              (if (i64-equal depth outer)
+                (begin
+                  (assign-root terms (list-push terms (string-join piece " ")))
+                  (assign-root piece (list String))
+                  (unit))
+                (unit)))
+            (unit)))))
+    terms))
+
+(def forms () ((s String)) (List String) (split-terms s +0))
+(def children () ((s String)) (List String) (split-terms s +1))

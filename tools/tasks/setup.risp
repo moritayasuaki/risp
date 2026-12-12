@@ -1,0 +1,12 @@
+;; A release check requires every tool. Probe each executable we will use.
+(import "../verify/lib.risp" command rustc)
+(export main)
+
+(def main () () (Result Unit)
+  (list-fold (list String (rustc) "cargo" "lean" "lake" "cc" "z3") (ok (unit))
+    (lambda ((prior (Result Unit)) (tool String)) (Result Unit)
+      (begin
+        (let-ok ready prior)
+        (match-result (command (string-concat tool "") (list String "--version"))
+          (ok version (ok (print (string-trim version))))
+          (err message (err Unit (string-concat tool (string-concat " is required: " message)))))))))

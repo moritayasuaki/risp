@@ -1,8 +1,8 @@
 import IOReader
 import IOCompiler
 
-/-! Independent elaboration of the monomorphic, immutable, higher-order I/O
-fragment. Read the original bytes so primitive error sites survive lowering.
+/-! Independent elaboration of immutable, higher-order I/O and polymorphic CPS.
+Read the original bytes so primitive error sites survive lowering.
 The reader tracks affine moves of whole owners and their fields across branches. -/
 namespace Risp.IOFront
 open IOCompiler (Expr Args Decl Val)
@@ -13,16 +13,23 @@ inductive Ty where
   | strings | words | commands | bytes | signed | envMap
   | word | unit | boolean | str | pair (left right : Ty)
   | fnTy (params : List Ty) (result : Ty)
+  | contTy (input answer : Ty)
+  | param (index : Nat) (copyBound : Bool)
+  | symbol | datum | float | date | json
+  | listTy (elem : Ty) | mapTy (elem : Ty) | outcome (elem : Ty)
   deriving Repr, Inhabited
 
 mutual
 /-- Transparent equality keeps source-image theorems reducible in Lean's kernel. -/
 def Ty.same : Ty → Ty → Bool
   | .signed, .signed | .envMap, .envMap
+  | .symbol,.symbol | .datum,.datum | .float,.float | .date,.date | .json,.json
   | .bytes, .bytes | .words, .words | .commands, .commands
   | .word, .word | .strings, .strings | .unit, .unit | .boolean, .boolean | .str, .str => true
-  | .pair a b, .pair x y => a.same x && b.same y
+  | .pair a b, .pair x y | .contTy a b, .contTy x y => a.same x && b.same y
   | .fnTy ps r, .fnTy qs t => sameParams ps qs && r.same t
+  | .param i c, .param j d => i == j && c == d
+  | .listTy a,.listTy b | .mapTy a,.mapTy b | .outcome a,.outcome b => a.same b
   | _, _ => false
 def Ty.sameParams : List Ty → List Ty → Bool
   | [], [] => true
@@ -33,9 +40,12 @@ end
 mutual
 theorem Ty.same_iff (a b : Ty) : a.same b = true ↔ a = b := by
   cases a with
-  | word | unit | boolean | str | strings | words | commands | bytes | signed | envMap => cases b <;> simp [Ty.same]
-  | pair l r => cases b <;> simp [Ty.same, Ty.same_iff l, Ty.same_iff r]
+  | word | unit | boolean | str | strings | words | commands | bytes | signed | envMap
+  | symbol | datum | float | date | json => cases b <;> simp [Ty.same]
+  | pair l r | contTy l r => cases b <;> simp [Ty.same, Ty.same_iff l, Ty.same_iff r]
   | fnTy ps r => cases b <;> simp [Ty.same, Ty.sameParams_iff ps, Ty.same_iff r]
+  | param i c => cases b <;> simp [Ty.same]
+  | listTy t | mapTy t | outcome t => cases b <;> simp [Ty.same, Ty.same_iff t]
 theorem Ty.sameParams_iff (ps qs : List Ty) : sameParams ps qs = true ↔ ps = qs := by
   cases ps with
   | nil => cases qs <;> simp [sameParams]
@@ -49,16 +59,24 @@ instance : DecidableEq Ty := fun a b =>
   else isFalse fun eq => h ((Ty.same_iff a b).mpr eq)
 
 inductive ABI where
-  | plain | host | closurePlain | closureHost
+  | plain | host | closurePlain | closureHost | controlHost | controlClosure
   deriving BEq, Inhabited
 
 def ABI.usesHost : ABI → Bool
-  | .host | .closureHost => true
+  | .host | .closureHost | .controlHost | .controlClosure => true
   | _ => false
 
 def ABI.usesClosures : ABI → Bool
-  | .closurePlain | .closureHost => true
+  | .closurePlain | .closureHost | .controlClosure => true
   | _ => false
+
+def ABI.usesControl : ABI → Bool
+  | .controlHost | .controlClosure => true
+  | _ => false
+
+def ABI.hostTy : ABI → String
+  | .controlHost | .controlClosure => "&mut ControlRun<'_>"
+  | _ => "&mut dyn HostIo"
 
 def ABI.ofFeatures (host closures : Bool) : ABI :=
   if closures then (if host then .closureHost else .closurePlain)
@@ -71,9 +89,18 @@ def ABI.result (abi : ABI) (ty : String) : String :=
   if abi.usesHost then "std::io::Result<" ++ ty ++ ">" else ty
 
 def Ty.rust (abi : ABI) : Ty → String
+  | .param i _ => s!"T{i}"
   | .unit => "()"
   | .word => "u32"
   | .signed => "i64"
+  | .symbol => "Sym"
+  | .datum => "Dat"
+  | .float => "f64"
+  | .date => "numbers::Date"
+  | .json => "formats::Json"
+  | .listTy t => "Vec<" ++ t.rust abi ++ ">"
+  | .mapTy t => "std::collections::BTreeMap<String, " ++ t.rust abi ++ ">"
+  | .outcome t => "Result<" ++ t.rust abi ++ ", String>"
   | .envMap => "std::collections::BTreeMap<String, String>"
   | .str => "String"
   | .strings => "Vec<String>"
@@ -82,15 +109,17 @@ def Ty.rust (abi : ABI) : Ty → String
   | .bytes => "Vec<u8>"
   | .boolean => "bool"
   | .pair l r => "(" ++ l.rust abi ++ ", " ++ r.rust abi ++ ")"
+  | .contTy a r => "Continuation<" ++ a.rust abi ++ ", " ++ r.rust abi ++ ">"
   | .fnTy ps r =>
-    let sig := "(" ++ abi.params (ps.map (·.rust abi)) "&mut dyn HostIo" ++ ") -> " ++ abi.result (r.rust abi)
+    let sig := "(" ++ abi.params (ps.map (·.rust abi)) abi.hostTy ++ ") -> " ++ abi.result (r.rust abi)
     if abi.usesClosures then "std::rc::Rc<dyn Fn" ++ sig ++ ">" else "fn" ++ sig
 
 mutual
 def Ty.usesList : Ty → Bool
-  | .strings | .words | .commands | .envMap => true
+  | .strings | .words | .commands | .envMap | .listTy _ | .mapTy _ => true
+  | .outcome t => t.usesList
   | .fnTy ps r => usesLists ps || r.usesList
-  | .pair a b => a.usesList || b.usesList
+  | .pair a b | .contTy a b => a.usesList || b.usesList
   | _ => false
 def Ty.usesLists : List Ty → Bool
   | [] => false
@@ -99,24 +128,39 @@ end
 
 mutual
 def Ty.usesSigned : Ty → Bool
-  | .signed => true
+  | .signed | .date | .float => true
+  | .listTy t | .mapTy t | .outcome t => t.usesSigned
   | .fnTy ps r => usesSignedParams ps || r.usesSigned
-  | .pair a b => a.usesSigned || b.usesSigned
+  | .pair a b | .contTy a b => a.usesSigned || b.usesSigned
   | _ => false
 def Ty.usesSignedParams : List Ty → Bool
   | [] => false
   | t::ts => t.usesSigned || usesSignedParams ts
 end
 
+mutual
+def Ty.usesJson : Ty → Bool
+  | .json => true
+  | .listTy t | .mapTy t | .outcome t => t.usesJson
+  | .pair a b | .contTy a b => a.usesJson || b.usesJson
+  | .fnTy ps r => jsonParams ps || r.usesJson
+  | _ => false
+def Ty.jsonParams : List Ty → Bool
+  | [] => false
+  | t::ts => t.usesJson || jsonParams ts
+end
+
 def Ty.portable : Ty → Bool
-  | .fnTy .. => false
+  | .fnTy .. | .contTy .. | .param .. => false
+  | .listTy t | .mapTy t | .outcome t => t.portable
   | .pair a b => a.portable && b.portable
   | _ => true
 
 /-- How many times a callback in a value, and then in its result, can be invoked. -/
 def Ty.callbackDepth : Ty → Nat
-  | .fnTy _ result => 1 + result.callbackDepth
+  | .fnTy _ result | .contTy _ result => 1 + result.callbackDepth
   | .pair a b => max a.callbackDepth b.callbackDepth
+  | .listTy t | .mapTy t | .outcome t => t.callbackDepth
   | _ => 0
 
 def Ty.ofVal : Val → Option Ty
@@ -133,7 +177,21 @@ def Ty.ofVal : Val → Option Ty
   | .pair l r => return .pair (← ofVal l) (← ofVal r)
   | .fnVal _ | .closed .. => none
 
-private def parseTy : Tree → Except String Ty
+private abbrev Bounds := List (String × Bool)
+
+/-- The data language has concrete literals for these frequently used
+collection shapes. Reading and substitution use the same representations. -/
+def Ty.listOf : Ty → Ty
+  | .str => .strings
+  | .word => .words
+  | .strings => .commands
+  | t => .listTy t
+
+def Ty.mapOf : Ty → Ty
+  | .str => .envMap
+  | t => .mapTy t
+
+private def readTy (control : Bool) (gs : Bounds) : Tree → Except String Ty
   | .atom "Unit" _ => pure .unit
   | .atom "U32" _ => pure .word
   | .atom "I64" _ => pure .signed
@@ -144,9 +202,35 @@ private def parseTy : Tree → Except String Ty
   | .group [.atom "List" _, .atom "U32" _] _ => pure .words
   | .group [.atom "List" _, .group [.atom "List" _, .atom "String" _] _] _ => pure .commands
   | .group [.atom "List" _, .atom "String" _] _ => pure .strings
-  | .group [.atom "Pair" _,a,b] _ => return .pair (← parseTy a) (← parseTy b)
-  | .group [.atom "Fn" _,.group ps _,r] _ => return .fnTy (← ps.mapM parseTy) (← parseTy r)
+  | .group [.atom "List" _,t] _ => do
+    unless control do throw "outside the I/O checker's list types"
+    return Ty.listOf (← readTy control gs t)
+  | .group [.atom "Map" _,t] _ => do
+    unless control do throw "outside the I/O checker's map types"
+    return Ty.mapOf (← readTy control gs t)
+  | .group [.atom "Result" _,t] _ => do
+    unless control do throw "Result in a signature requires the control checker"
+    return .outcome (← readTy control gs t)
+  | .group [.atom "Pair" _,a,b] _ => return .pair (← readTy control gs a) (← readTy control gs b)
+  | .group [.atom "Fn" _,.group ps _,r] _ => return .fnTy (← ps.mapM (readTy control gs)) (← readTy control gs r)
+  | .group [.atom "Cont" _,a,r] _ => do
+    unless control do throw "Cont requires the control checker"
+    return .contTy (← readTy control gs a) (← readTy control gs r)
+  | .atom name _ => do
+    if control then
+      match name with
+      | "Symbol" => return .symbol
+      | "Datum" => return .datum
+      | "F64" => return .float
+      | "Date" => return .date
+      | "Json" => return .json
+      | _ => pure ()
+    let some ((_,copy),i) := gs.zipIdx.find? (fun p => p.1.1 == name)
+      | throw s!"unknown data type {name}"
+    return .param i copy
   | _ => throw "outside the I/O checker's type grammar"
+
+def parseTy := readTy false []
 
 abbrev effects := Effect.all
 
@@ -185,12 +269,66 @@ private def childrenHaveHost : List Tree → Bool
   | t::ts => hasHost t || childrenHaveHost ts
 end
 
+/-- The full scripting language reserves additional names beyond the I/O
+fragment. Inspect a short prefix so ordinary binders need no list scan during
+kernel reduction of source certificates. Each spelling is still matched exactly. -/
+private def otherScriptKeyword (s : String) : Bool :=
+  match s.toList with
+  | 'D' :: 'a' :: 't' :: _ => s == "Date"
+  | 'F' :: '6' :: '4' :: _ => s == "F64"
+  | 'R' :: 'e' :: 's' :: _ => s == "Result"
+  | 'b' :: 'y' :: 't' :: _ =>
+      ["bytes-at", "bytes-concat", "bytes-from-hex", "bytes-from-list", "bytes-from-utf8",
+       "bytes-len", "bytes-slice", "bytes-to-hex", "bytes-to-list",
+       "bytes-to-utf8"].contains s
+  | 'c' :: 's' :: 'v' :: _ => s == "csv-each"
+  | 'd' :: 'a' :: 't' :: _ =>
+      ["date-add-days", "date-day", "date-days-between", "date-equal", "date-format",
+       "date-ge", "date-gt", "date-le", "date-lt", "date-month", "date-parse",
+       "date-weekday", "date-year"].contains s
+  | 'f' :: '6' :: '4' :: _ =>
+      ["f64-add", "f64-div", "f64-equal", "f64-ge", "f64-gt", "f64-is-finite",
+       "f64-is-nan", "f64-le", "f64-lt", "f64-mul", "f64-neg", "f64-sub",
+       "f64-to-i64"].contains s
+  | 'f' :: 'o' :: 'r' :: _ =>
+      ["format-f64", "format-i64"].contains s
+  | 'f' :: 'r' :: 'o' :: _ =>
+      ["from-checked", "from-tagged"].contains s
+  | 'h' :: 't' :: 't' :: _ =>
+      ["http-body", "http-curl-args", "http-decode-fields", "http-decode-response",
+       "http-headers", "http-status", "http-transport"].contains s
+  | 'i' :: '6' :: '4' :: _ =>
+      ["i64-add", "i64-checked-add", "i64-checked-mul", "i64-checked-sub", "i64-div",
+       "i64-equal", "i64-gt", "i64-le", "i64-lt", "i64-mul", "i64-neg", "i64-rem",
+       "i64-sub", "i64-to-f64", "i64-to-u32"].contains s
+  | 'j' :: 's' :: 'o' :: _ => s == "json-array-each"
+  | 'l' :: 'e' :: 't' :: _ => s == "let-ok"
+  | 'l' :: 'i' :: 's' :: _ =>
+      ["list-filter", "list-fold", "list-map", "list-sort", "list-sort-by"].contains s
+  | 'm' :: 'a' :: 't' :: _ => s == "match-result"
+  | 'n' :: 'd' :: 'j' :: _ => s == "ndjson-each"
+  | 'p' :: 'a' :: 'r' :: _ =>
+      ["parse-f64", "parse-i64"].contains s
+  | 'r' :: 'e' :: 'g' :: _ =>
+      ["regex-find", "regex-find-all", "regex-replace", "regex-split",
+       "regex-test"].contains s
+  | 'r' :: 'e' :: 's' :: _ =>
+      ["result-err", "result-ok"].contains s
+  | 's' :: 'q' :: 'l' :: _ =>
+      ["sqlite-decode-response", "sqlite-driver-args", "sqlite-transport"].contains s
+  | 't' :: 'r' :: 'y' :: _ =>
+      ["try-http-transport", "try-sqlite-transport", "try-csv-each", "try-json-array-each",
+       "try-ndjson-each"].contains s
+  | 'u' :: '3' :: '2' :: _ => s == "u32-to-i64"
+  | _ => false
+
 private def binder (s : String) : Except String String := do
   let reserved : List String := [
     "Unit", "Bool", "U32", "I64", "Map", "Symbol", "String", "Bytes", "Datum", "Pair", "Fn", "Copy", "def", "view",
     "ref", "ref-mut", "mut", "shared", "unique", "via", "project", "field", "share", "reborrow",
     "unit", "symbol", "quote", "pair", "cons", "bool->datum", "symbol->datum", "u32->datum",
     "add", "is-zero", "symbol-equal", "if", "begin", "inst", "fn-val", "invoke", "lambda",
+    "Cont", "cont", "resume",
     "load", "match-datum", "match-ref", "nil", "bool", "num", "sym", "let", "let-mut", "borrow",
     "assign-root", "replace-place", "write-ref", "touch", "drop", "Json", "List", "Map", "for-each",
     "list", "list-push", "list-len", "list-get-or", "map-empty", "map-put", "map-len", "map-has",
@@ -199,7 +337,7 @@ private def binder (s : String) : Except String String := do
     "json-kind", "json-string", "json-bool", "json-null", "json-array", "json-object", "json-get",
     "json-as-string", "json-as-number", "json-as-bool", "json-as-array", "json-as-object",
     "csv-parse", "csv-stringify"]
-  unless LastUse.Front.identifier s && !reserved.contains s &&
+  unless LastUse.Front.identifier s && !reserved.contains s && !otherScriptKeyword s &&
     (hostOp s).isNone && (scalarOp s).isNone do throw s!"invalid binder {s}"
   return s
 
@@ -208,19 +346,30 @@ structure Header where
   params : List (String × Ty)
   result : Ty
   body : Tree
+  generics : List (String × Bool) := []
   deriving Inhabited
 
-private def parameters (args : List Tree) : Except String (List (String × Ty)) := do
+private def parameters (control : Bool) (gs : Bounds) (args : List Tree) : Except String (List (String × Ty)) := do
   let ps ← args.mapM fun
-    | .group [.atom n _,ty] _ => return (← binder n, ← parseTy ty)
+    | .group [.atom n _,ty] _ => return (← binder n, ← readTy control gs ty)
     | _ => throw "expected an immutable owned parameter"
   unless (ps.map Prod.fst).Nodup do throw "duplicate parameter"
   return ps
 
-private def header : Tree → Except String Header
-  | .group [.atom "def" _,.atom name _,.group [] _,.group args _,result,body] _ => do
-    return ⟨← binder name, ← parameters args, ← parseTy result, body⟩
-  | _ => throw "expected a monomorphic function declaration"
+private def bounds (xs : List Tree) : Except String Bounds := do
+  let gs ← xs.mapM fun
+    | .group [.atom n _] _ => return (← binder n,false)
+    | .group [.atom n _,.atom "Copy" _] _ => return (← binder n,true)
+    | _ => throw "invalid type parameter"
+  unless (gs.map Prod.fst).Nodup do throw "duplicate type parameter"
+  return gs
+
+private def header (control : Bool) : Tree → Except String Header
+  | .group [.atom "def" _,.atom name _,.group vars _,.group args _,result,body] _ => do
+    unless control || vars.isEmpty do throw "expected a monomorphic function declaration"
+    let gs ← bounds vars
+    return ⟨← binder name, ← parameters control gs args, ← readTy control gs result, body, gs⟩
+  | _ => throw "expected a function declaration"
 
 private def signature : Effect → List Ty × Ty
   | .print | .eprint => ([.str],.unit)
@@ -251,9 +400,59 @@ private def signature : Effect → List Ty × Ty
 
 private abbrev Scope := List (String × (Nat × Ty))
 def Ty.copyable : Ty → Bool
-  | .signed | .word | .unit | .boolean | .fnTy .. => true
-  | .envMap | .str | .strings | .bytes | .words | .commands => false
+  | .param _ copy => copy
+  | .signed | .word | .unit | .boolean | .fnTy .. | .float | .date | .symbol => true
+  | .envMap | .str | .strings | .bytes | .words | .commands | .contTy ..
+  | .datum | .json | .listTy _ | .mapTy _ | .outcome _ => false
   | .pair a b => a.copyable && b.copyable
+
+mutual
+/-- A bare token is never an ordinary type argument. A reusable CPS function
+is data, and may itself own a final token at every invocation. -/
+def Ty.dataType : Ty → Bool
+  | .contTy .. => false
+  | .fnTy ps r => r.dataType && validParams ps r
+  | .pair a b => a.dataType && b.dataType
+  | .listTy t | .mapTy t | .outcome t => t.dataType
+  | _ => true
+def Ty.validParams : List Ty → Ty → Bool
+  | [], _ => true
+  | .contTy a r :: ps, result => ps.isEmpty && a.dataType && r == result
+  | p :: ps, result => p.dataType && validParams ps result
+end
+
+mutual
+def Ty.ground : Ty → Bool
+  | .param .. => false
+  | .fnTy ps r => groundParams ps && r.ground
+  | .pair a b | .contTy a b => a.ground && b.ground
+  | .listTy t | .mapTy t | .outcome t => t.ground
+  | _ => true
+def Ty.groundParams : List Ty → Bool
+  | [] => true
+  | x :: xs => x.ground && groundParams xs
+end
+
+/-- Simultaneous substitution into a declaration. Variables in the actuals
+belong to the caller and are left intact. -/
+def Ty.subst (actuals : List Ty) : Ty → Ty
+  | .param i copy => actuals[i]?.getD (.param i copy)
+  | .pair a b => .pair (subst actuals a) (subst actuals b)
+  | .contTy a r => .contTy (subst actuals a) (subst actuals r)
+  | .fnTy ps r => .fnTy (ps.map (subst actuals)) (subst actuals r)
+  | .listTy t => listOf (subst actuals t)
+  | .mapTy t => mapOf (subst actuals t)
+  | .outcome t => .outcome (subst actuals t)
+  | t => t
+
+def validActuals (generics : List (String × Bool)) (actuals : List Ty) : Bool :=
+  generics.length == actuals.length && (generics.zip actuals).all fun ((_,copy),t) =>
+    t.dataType && (!copy || t.copyable)
+
+def instantiateTypes (gs : List (String × Bool)) (params : List Ty) (result : Ty)
+    (types : List Ty) : Except String (List Ty × Ty) := do
+  unless validActuals gs types do throw "invalid type arguments or Copy bound"
+  return (params.map (Ty.subst types), Ty.subst types result)
 
 /-- A move invalidates the selected place, its parents, and its descendants. -/
 structure Place where
@@ -315,11 +514,22 @@ structure Definition where
   locals : List (Nat × Ty) := []
   listBody : Bool := false
   signedBody : Bool := false
+  generics : List (String × Bool) := []
+  /-- Typed global references retain explicit Rust type arguments for artifact
+  validation. Runtime dispatch uses the erased names in `decl.body`. -/
+  nativeBody : Option Expr := none
+  jsonBody : Bool := false
 
 abbrev Module := List Definition
 
 def Module.usesSigned (m : Module) : Bool :=
   m.any fun f => f.signedBody || f.result.usesSigned || f.params.any Ty.usesSigned
+
+def Module.usesJson (m : Module) : Bool :=
+  m.any fun f => f.jsonBody || f.result.usesJson || f.params.any Ty.usesJson
+
+def Module.usesList (m : Module) : Bool :=
+  m.any fun f => f.listBody || f.result.usesList || f.params.any Ty.usesList
 
 def Module.hasClosures (m : Module) : Bool := m.any fun d => d.captureCount != 0
 
@@ -370,8 +580,46 @@ private structure Flow where
   locals : List (Nat × Ty) := []
   listBody : Bool := false
   signedBody : Bool := false
+  generics : List (String × Bool) := []
+  hasTypeArgs : Bool := false
+  jsonBody : Bool := false
 
 private abbrev Resolve := StateT Flow (Except String)
+
+/-- Source identifiers cannot contain a colon. The suffix is produced only
+after validating and substituting the declared type parameters. -/
+def itemBase (item : String) : String := (item.splitOn "::<").head!
+
+mutual
+def eraseItems : Expr → Expr
+  | .fnVal name ty => .fnVal (itemBase name) ty
+  | .call name xs => .call (itemBase name) (eraseItemArgs xs)
+  | .invoke f xs => .invoke (eraseItems f) (eraseItemArgs xs)
+  | .close name ty cs => .close name ty (eraseItemArgs cs)
+  | .pair a b => .pair (eraseItems a) (eraseItems b)
+  | .branch c y n => .branch (eraseItems c) (eraseItems y) (eraseItems n)
+  | .bind i ty rhs rest => .bind i ty (eraseItems rhs) (eraseItems rest)
+  | .dropThen e b => .dropThen (eraseItems e) (eraseItems b)
+  | .block e => .block (eraseItems e)
+  | .scalar op xs => .scalar op (eraseItemArgs xs)
+  | .host op site xs => .host op site (eraseItemArgs xs)
+  | e => e
+def eraseItemArgs : Args → Args
+  | .nil => .nil
+  | .cons e rest => .cons (eraseItems e) (eraseItemArgs rest)
+end
+
+private def item (headers : List Header) (name : String) (actuals : List Tree) :
+    Resolve (String × List Ty × Ty) := do
+  let some h := headers.find? (·.name == name) | throw s!"unknown function {name}"
+  let ps := h.params.map Prod.snd
+  if h.generics.isEmpty && actuals.isEmpty then return (name,ps,h.result)
+  let st ← get
+  let ts ← StateT.lift (actuals.mapM (readTy st.abi.usesControl st.generics))
+  let (params,result) ← StateT.lift (instantiateTypes h.generics ps h.result ts)
+  set {st with hasTypeArgs := true, listBody := st.listBody || ts.any Ty.usesList,
+               signedBody := st.signedBody || ts.any Ty.usesSigned, jsonBody := st.jsonBody || ts.any Ty.usesJson}
+  return (name ++ "::<" ++ ", ".intercalate (ts.map (·.rust st.abi)) ++ ">", params, result)
 
 private def place (env : Scope) : Tree → Except String (Nat × List Nat × Ty)
   | .atom n _ => do
@@ -393,7 +641,8 @@ The scope of a block binding starts after its initializer. -/
 private def freeUses (bound : List String) : Tree → List String
   | .text .. => []
   | .atom n _ => if bound.contains n then [] else [n]
-  | .group [.atom "lambda" _, .group ps _, _, b] _ =>
+  | .group [.atom "lambda" _, .group ps _, _, b] _
+  | .group [.atom "cont" _, .group ps _, _, b] _ =>
     let names := ps.filterMap fun | .group [.atom n _, _] _ => some n | _ => none
     freeUses (names ++ bound) b
   | .group (.atom "fn-val" _ :: _) _ => []
@@ -472,19 +721,44 @@ private def expr (headers : List Header) (env : Scope) : Nat → Tree → Resolv
       modify fun st => {st with moved := joinMoved left st.moved}
       unless ty == tn do throw "branch type mismatch"
       return (.branch cond yes no,ty)
-    | .group [.atom "fn-val" _, .atom name _] _ =>
-      let some f := headers.find? (·.name == name) | throw s!"unknown function {name}"
-      let ty := Ty.fnTy (f.params.map Prod.snd) f.result
-      return (.fnVal name (ty.rust (← get).abi), ty)
+    | .group (.atom "fn-val" _ :: .atom name _ :: ts) _ =>
+      let (ref,ps,r) ← item headers name ts
+      let ty := Ty.fnTy ps r
+      return (.fnVal ref (ty.rust (← get).abi), ty)
+    | .group (.group (.atom "inst" _ :: .atom name _ :: ts) _ :: args) _ =>
+      unless (← get).abi.usesControl do throw "explicit type application requires the control checker"
+      let (ref,ps,r) ← item headers name ts
+      let xs ← args.mapM (expr headers env k)
+      unless xs.map Prod.snd == ps do throw s!"call type mismatch for {name}"
+      return (.call ref (argsOf xs),r)
     | .group (.atom "invoke" _ :: callee :: params) _ => do
       let (target,.fnTy ps r) ← expr headers env k callee | throw "expected function value"
       let xs ← params.mapM (expr headers env k)
       unless xs.map Prod.snd == ps do throw "wrong invoke argument types"
       return (.invoke target (argsOf xs), r)
-    | .group [.atom "lambda" _, .group args _, result, body] _ => do
-      let ps ← StateT.lift (parameters args)
-      let r ← StateT.lift (parseTy result)
+    | .group [.atom "resume" _, owner, value] _ => do
+      unless (← get).abi.usesControl do throw "resume requires the control checker"
+      let (target,.contTy input answer) ← expr headers env k owner | throw "resume requires a Cont"
+      let (arg,ty) ← expr headers env k value
+      unless ty == input do throw "wrong resumption argument type"
+      return (.invoke target (.cons arg .nil), answer)
+    | .group [.atom "lambda" _, .group args _, result, body] _
+    | .group [.atom "cont" _, .group args _, result, body] _ => do
+      let control := (← get).abi.usesControl
+      -- Lifted literals in the executable kernel have ground signatures.
+      let ps ← StateT.lift (parameters control [] args)
+      let r ← StateT.lift (readTy control [] result)
+      let ptr ← match tree with
+        | .group (.atom "cont" _ :: _) _ => do
+          unless control do throw "cont requires the control checker"
+          let [(_,a)] := ps | throw "a continuation takes a single argument"
+          pure (Ty.contTy a r)
+        | _ => pure (Ty.fnTy (ps.map Prod.snd) r)
       let captures := capturesOf env ps body
+      if captures.any (fun (_,_,t) => !t.ground) then
+        throw "lifted functions require ground captured types"
+      if captures.any (fun (_,_,t) => match t with | .contTy .. => true | _ => false) then
+        throw "cannot capture an owned continuation"
       let allParams := captures.map (fun (n,_,t) => (n,t)) ++ ps
       let locals := argScope allParams
       let outer ← get
@@ -494,10 +768,11 @@ private def expr (headers : List Header) (env : Scope) : Nat → Tree → Resolv
       unless ty == r do throw "lambda result type mismatch"
       let inner ← get
       let name := s!"#lambda{inner.definitions.length}"
-      let f := Definition.mk name (allParams.map Prod.snd) r ⟨locals.map (·.2.1), e⟩
+      let f := Definition.mk name (allParams.map Prod.snd) r
+        ⟨locals.map (·.2.1), if inner.hasTypeArgs then eraseItems e else e⟩
         (offset body) false captures.length inner.locals inner.listBody inner.signedBody
+        [] (if inner.hasTypeArgs then some e else none) inner.jsonBody
       set {outer with moved, definitions := f :: inner.definitions}
-      let ptr := Ty.fnTy (ps.map Prod.snd) r
       let item := if captures.isEmpty then Expr.fnVal name (ptr.rust outer.abi)
                   else Expr.close name (ptr.rust outer.abi)
                     (captures.foldr (fun (_,i,_) tail => .cons (.place i []) tail) .nil)
@@ -524,6 +799,7 @@ private def expr (headers : List Header) (env : Scope) : Nat → Tree → Resolv
         unless got == params do throw s!"invalid operands for {name}"
         return (.host op ⟨off,recover⟩ (argsOf xs),if recover then .pair .boolean (.pair result .str) else result)
       let some f := headers.find? (·.name == name) | throw s!"unknown function {name}"
+      unless f.generics.isEmpty do throw s!"missing type arguments for {name}"
       unless got == f.params.map Prod.snd do throw s!"call type mismatch for {name}"
       return (.call name (argsOf xs),f.result)
     | _ => throw "outside the I/O checker's expression grammar"
@@ -535,7 +811,8 @@ private def block (headers : List Header) (env : Scope) : Nat → List Tree → 
   | k+1,stmt::rest => do
     match stmt with
     | .group [.atom "let" _,.atom n _,annotation,rhs] _ =>
-      let ty ← StateT.lift (parseTy annotation)
+      let st ← get
+      let ty ← StateT.lift (readTy st.abi.usesControl st.generics annotation)
       let n ← StateT.lift (binder n)
       let (x,tx) ← expr headers env k rhs
       unless tx == ty do throw "let type mismatch"
@@ -560,19 +837,30 @@ private def elaborate (headers : List Header) (fuel : Nat) (abi : ABI) : Except 
   for h in headers do
     let ids := argScope h.params
     let ((body,ty),st) ← (expr headers ids fuel h.body).run
-      {abi, nextId := ids.length, definitions}
+      {abi, nextId := ids.length, definitions, generics := h.generics}
     unless ty == h.result do throw s!"result type mismatch for {h.name}"
     let f := Definition.mk h.name (h.params.map Prod.snd) h.result
-      ⟨ids.map (·.2.1),body⟩ (offset h.body) true 0 st.locals st.listBody st.signedBody
+      ⟨ids.map (·.2.1),if st.hasTypeArgs then eraseItems body else body⟩
+      (offset h.body) true 0 st.locals st.listBody st.signedBody h.generics
+      (if st.hasTypeArgs then some body else none) st.jsonBody
     definitions := f :: st.definitions
   return definitions.reverse
 
-def prepare (bytes : ByteArray) : Except String Module := do
-  let headers ← (← IOReader.read bytes).mapM header
+def prepareTrees (trees : List Tree) (fuel : Nat) (controlClosures : Option Bool := none) :
+    Except String Module := do
+  let headers ← trees.mapM (header controlClosures.isSome)
   unless (headers.map Header.name).Nodup do throw "duplicate function"
+  if let some hasFresh := controlClosures then
+    if hasFresh then return ← elaborate headers fuel .controlClosure
+    let module ← elaborate headers fuel .controlHost
+    if module.hasClosures then return ← elaborate headers fuel .controlClosure
+    return module
   let host := headers.any (hasHost ·.body)
-  let module ← elaborate headers (bytes.size+2) (ABI.ofFeatures host false)
-  if module.hasClosures then elaborate headers (bytes.size+2) (ABI.ofFeatures host true) else return module
+  let module ← elaborate headers fuel (ABI.ofFeatures host false)
+  if module.hasClosures then elaborate headers fuel (ABI.ofFeatures host true) else return module
+
+def prepare (bytes : ByteArray) : Except String Module := do
+  prepareTrees (← IOReader.read bytes) (bytes.size+2)
 
 private def fromHex : List Char → Except String (List UInt8)
   | [] => .ok []

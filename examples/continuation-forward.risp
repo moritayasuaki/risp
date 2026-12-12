@@ -1,0 +1,17 @@
+(def main () ((source String) (output String)) Unit
+  (invoke (fn-val choose) source
+    (cont ((text String)) Unit (write-file output text))))
+
+(def choose () ((source String) (k (Cont String Unit))) Unit
+  (begin
+    (let signal (Pair Bool (Pair Bool String)) (try-signal-pending))
+    (let f (Fn ((Cont String Unit)) Unit)
+      (if (field (field signal 1) 0) (reader source) (fn-val from-stdin)))
+    (invoke f k)))
+
+(def reader () ((path String)) (Fn ((Cont String Unit)) Unit)
+  (lambda ((k (Cont String Unit))) Unit
+    (resume k (read-file path))))
+
+(def from-stdin () ((k (Cont String Unit))) Unit
+  (resume k (read-line)))

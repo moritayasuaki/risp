@@ -1,0 +1,156 @@
+;; Elaborate an accepted generator into the phase-indexed Lean model.
+;; The two depth counters have different meanings. partition counts code
+;; boundaries above a splice. expr counts phases remaining before runtime.
+(import "util.risp" after cat starts)
+(import "forms.risp" children quote-lean)
+(import "syntax.risp" tree signature types par cons-list)
+(export generator)
+
+(def scalar () ((name String)) String
+  (if (string-equal name "U32") ".word"
+  (if (string-equal name "Bool") ".boolean"
+  (if (string-equal name "Symbol") ".symbol"
+  (if (string-equal name "Unit") ".unit" "unknown")))))
+
+(def index () ((count U32)) String
+  (if (is-zero count) ".here"
+    (cat (list String "(.there " (index (add count 4294967295)) ")"))))
+
+(def local-index () ((env String) (name String)) String
+  (begin
+    (let-mut i 0)
+    (let-mut found #f)
+    (for-each v (string-split env " ")
+      (if found (unit)
+        (if (string-equal name v)
+          (begin (assign-root found #t) (unit))
+          (begin (assign-root i (add i 1)) (unit)))))
+    (if found (index i) "unknown")))
+
+(def ty-list () ((d U32) (ts String)) String
+  (cat (list String "[" (string-join (list-map (children ts)
+    (lambda ((param String)) String (ty d param))) ", ") "]")))
+
+(def ty () ((d U32) (t String)) String
+  (if (starts (string-concat t "") "(")
+    (begin
+      (let params (children t))
+      (let ins (list-get-or params 1 ""))
+      (let result (list-get-or params 2 ""))
+      (let prev (add d 4294967295))
+      (if (is-zero d)
+        (cat (list String "(LastTy.finalCode " (signature ins result) ")"))
+        (cat (list String "(HigherTy.code " (ty-list prev ins) " " (ty prev result) ")"))))
+    (cat (list String "(scalarTy " (format-u32 d) " " (scalar t) ")"))))
+
+(def interface () ((d U32) (ts String) (ret String)) String
+  (cat (list String "(⟨" (ty-list d ts) ", " (ty d ret) "⟩ : Interface " (format-u32 d) ")")))
+
+(def opaque () ((op String)) Bool
+  (if (string-equal op "") #t (if (string-equal op "quote") #t (string-equal op "symbol"))))
+
+(def partition () ((t String) (depth U32) (slots (List String))) (Pair String (List String))
+  (begin
+    (let parts (children (string-concat t "")))
+    (let op (list-get-or parts 0 ""))
+    (if (opaque (string-concat op "")) (pair t slots)
+      (begin
+        (let is-splice (string-equal op "splice"))
+        (let take (if is-splice (i64-equal (u32-to-i64 depth) +1) #f))
+        (let-mut result (if take
+          (list String "$slot" (index (list-len slots)) (list-get-or parts 1 "") (list-get-or parts 2 ""))
+          (list String)))
+        (let-mut found (if take (list-push slots (string-concat t "")) slots))
+        (for-each item (if take (after parts 4) parts)
+          (begin
+            (let level (if (i64-equal (u32-to-i64 (list-len result)) +3)
+              (if (string-equal op "code") (add depth 1) (if is-splice (add depth 4294967295) depth)) depth))
+            (let next (partition item level found))
+            (assign-root result (list-push result (field next 0)))
+            (assign-root found (field next 1))
+            (unit)))
+        (pair (par result) found)))))
+
+(def opened () ((t String)) String
+  (begin
+    (let parts (children (string-concat t "")))
+    (let op (list-get-or parts 0 ""))
+    (if (opaque (string-concat op "")) (cat (list String "(.literal " (tree t) ")"))
+    (if (string-equal op "$slot")
+      (cat (list String "(.call " (list-get-or parts 1 "") " " (opened (par (after parts 4))) ")"))
+      (cons-list (list-map parts (fn-val opened)) "(.literal .nil)")))))
+
+(def param-name () ((p String)) String
+  (begin
+    (let fields (children p))
+    (list-get-or fields (add (list-len fields) 4294967294) "")))
+
+(def quote-code () ((d U32) (env String) (params String) (ret String) (body String)) String
+  (begin
+    (let parsed (partition body 1 (list String)))
+    (let ins (types (string-concat params "")))
+    (let prev (add d 4294967295))
+    (let producers (list-map (field parsed 1)
+      (lambda ((slot String)) String
+        (begin
+          (let parts (children slot))
+          (let header (if (is-zero d) ""
+            (string-concat (interface prev (list-get-or parts 1 "") (list-get-or parts 2 "")) " ")))
+          (string-concat header (expr d env (list-get-or parts 3 "")))))))
+    (let ps (cons-list producers ".nil"))
+    (if (is-zero d)
+      (cat (list String "(.final (sig := " (signature ins ret) ") " ps " " (opened (field parsed 0)) ")"))
+      (begin
+        (let names (string-join (list-map (children params) (fn-val param-name)) " "))
+        (cat (list String "(.quote (d := " (format-u32 prev) ") (args := " (ty-list prev ins)
+          ") (r := " (ty prev ret) ") " ps " " (expr prev names (field parsed 0)) ")"))))))
+
+(def bind-code () ((d U32) (env String) (parts (List String)) (fold Bool)) String
+  (begin
+    (let binding (if fold (children (list-get-or parts 2 "")) (after (list-map parts (lambda ((s String)) String s)) 1)))
+    (let name (list-get-or binding 0 ""))
+    (let domain (ty d (list-get-or binding 1 "")))
+    (let count (if fold (string-concat (expr d (string-concat env "") (list-get-or parts 1 "")) " ") ""))
+    (let value (expr d (string-concat env "") (list-get-or binding 2 "")))
+    (let body (expr d (cat (list String name " " env)) (list-get-or parts (if fold 3 4) "")))
+    (cat (list String (if fold "(.fold" "(.bind") " (d := " (format-u32 d) ") (a := "
+      domain ") " count value " " body ")"))))
+
+(def expr () ((d U32) (env String) (t String)) String
+  (begin
+    (let parts (children (string-concat t "")))
+    (let op (list-get-or parts 0 ""))
+    (let a (list-get-or parts 1 ""))
+    (let b (list-get-or parts 2 ""))
+    (let c (list-get-or parts 3 ""))
+    (if (string-equal op "")
+      (begin
+        (let value (parse-u32 (string-concat t "")))
+        (if (string-equal t "#t") "(.scalar .boolean true)"
+        (if (string-equal t "#f") "(.scalar .boolean false)"
+        (if (field value 0) (cat (list String "(.scalar .word " t ")"))
+          (cat (list String "(.var " (local-index env t) ")"))))))
+    (if (string-equal op "unit") "(.scalar .unit ())"
+    (if (string-equal op "symbol") (cat (list String "(.scalar .symbol " (quote-lean a) ")"))
+    (if (string-equal op "lift") (cat (list String "(.lift " (scalar a) " " (expr d env b) ")"))
+    (if (string-equal op "code") (quote-code d env a b c)
+    (if (string-equal op "glet") (bind-code d env parts #f)
+    (if (string-equal op "fold-u32") (bind-code d env parts #t)
+      (begin
+        (let slot (string-equal op "$slot"))
+        (let args (list-map (after parts (if slot 4 1))
+          (lambda ((s String)) String (expr d env s))))
+        (if slot
+          (cat (list String "(.slot " (interface d b c) " " a " " (cons-list args ".nil") ")"))
+          (begin
+            (let ctor (if (string-equal op "add") "add" (if (string-equal op "if") "ite"
+              (if (string-equal op "is-zero") "isZero" (if (string-equal op "symbol-equal") "equal" "unknown")))))
+            (cat (list String "(." ctor " " (string-join args " ") ")"))))))))))))))
+
+(def generator () ((d U32) (emit String) (label String)) String
+  (begin
+    (let parts (children emit))
+    (let sig (signature (list-get-or parts 2 "") (list-get-or parts 3 "")))
+    (let term (expr d "" (list-get-or parts 4 "")))
+    (cat (list String "def " label " : Expr " (format-u32 d) " [] [] (tower " (format-u32 d)
+      " " sig ") := " term))))

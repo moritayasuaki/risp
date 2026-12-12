@@ -2,7 +2,7 @@
 
 For every **fixed finite successful derivation tree** `t` and natural fuel `k`, the bounded traversal finishes exactly when `k ≥ height(t)`. If it finishes at `k`, it finishes at every larger budget. The tree can have arbitrarily many children and arbitrary finite depth. For example, the children of a block are its statements and its result, in execution order.
 
-Run `python3 check.py` in this directory with Z3 installed as a command or shared library. The script checks the eight obligations in [height.smt2](height.smt2) and confirms that two changes to the traversal produce real counterexamples. It uses only the Python standard library and Z3.
+Run `cargo tasks verify-models` from the checkout root with the Z3 executable installed. The [risp verifier](../tools/verify/models/smt.risp) checks the eight obligations in [height.smt2](height.smt2) and confirms that two changes to the traversal produce real counterexamples.
 
 ## Structural induction
 
@@ -44,4 +44,4 @@ every bound on the self-recursive example.
 
 `lake build CoreEvidence coreCheck` builds the full evaluator and its connection to LF. The source checker retains quoted data, block boundaries, view initializers and the resolved callee of each direct call. The machine marks the charged children of each rule, applies the same ordinary transition for the store and operands, and completes cleanup before returning. `execution_iff_replay` proves that a finite machine execution reaching a complete post-state is equivalent to a replay with sufficient physical resources and derivation height. `replay_word_runs` identifies the host-driver result of an accepted word replay. `FullCore.checked_return` uses that result to interpret the LF return family.
 
-`python3 -B conformance/core_execution.py` checks the published height table, staged wrapper and extended witnesses against Rust LF checking, then runs the §19 portable examples and all 1,212 depth-two ownership observations through Lean. For one request, run `.lake/build/bin/coreCheck fuel/extra.risp replay reborrowed 7 7` or `.lake/build/bin/coreCheck fuel/extra.risp run reborrowed '(word 7)'`.
+`risp tasks verify-artifacts` checks the published height table, staged wrapper and extended witnesses against Rust LF checking, then runs the §19 portable examples and all 1,212 depth-two ownership observations through Lean. For one request, run `.lake/build/bin/coreCheck fuel/extra.risp replay reborrowed 7 7` or `.lake/build/bin/coreCheck fuel/extra.risp run reborrowed '(word 7)'`.

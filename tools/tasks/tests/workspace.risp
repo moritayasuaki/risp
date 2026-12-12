@@ -1,0 +1,46 @@
+(import "../../../tasks.risp" workspace-tasks)
+(import "../../../examples/task-runner/plan.risp" plan)
+(import "std/test" expect)
+
+(def order () ((target String)) (Result String)
+  (begin
+    (let graph (list-map (workspace-tasks)
+      (lambda ((row (Pair (List String) (Pair String (List String))))) (List String) (field row 0))))
+    (let-ok steps (plan graph target))
+    (ok (string-join steps " "))))
+
+(def test-build () () (Result Unit)
+  (begin
+    (let-ok steps (order "build"))
+    (expect (string-equal steps "build-rust proof-examples proof-backup proof-writer proof-stdlib proofs build") steps)))
+
+(def test-check-dev () () (Result Unit)
+  (begin
+    (let-ok steps (order "check-dev"))
+    (expect (string-equal steps (string-concat
+      "build-rust test-rust test-scripts test-tasks test-risp task-runner check-task-runner test "
+      "proof-examples proof-backup proof-writer proof-stdlib proofs editor-safety editor-launch type-soundness string-cases check-dev")) steps)))
+
+(def test-editor-proof-scope () () (Result Unit)
+  (begin
+    (let-ok steps (order "check-editor-proofs"))
+    (expect (string-equal steps "editor-safety build-rust editor-budget editor-launch check-editor-proofs") steps)))
+
+(def test-task-app-builds-runner-first () () (Result Unit)
+  (begin
+    (let-ok steps (order "task-app"))
+    (expect (string-equal steps "build-rust task-runner task-app") steps)))
+
+(def test-release () () (Result Unit)
+  (begin
+    (let-ok steps (order "check"))
+    (expect (string-equal steps (string-join (list String
+      "build-rust setup test-rust test-scripts test-tasks test-risp task-runner check-task-runner test"
+      "verify-spec proof-examples proof-backup proof-writer proof-stdlib proofs"
+      "editor-safety editor-launch type-soundness string-cases check-dev"
+      "audit verify-native verify-host verify-streams verify-draft verify-models verify-os verify-artifacts bootstrap check") " ")) steps)))
+
+(def test-loopback-is-opt-in () () (Result Unit)
+  (begin
+    (let-ok steps (order "check-http"))
+    (expect (string-equal steps "build-rust verify-host check-http") steps)))

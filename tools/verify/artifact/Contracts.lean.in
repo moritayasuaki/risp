@@ -1,0 +1,41 @@
+import LFAffine
+import LFWriterFactory
+import LFFileWriteFactory
+import CoreEvidence
+
+open Risp.LF
+set_option maxRecDepth 8192
+
+def lfStringRule (token : String) : String :=
+  match Risp.IOReader.readString token with
+  | .ok [.text value _] => "#write-str/" ++ value
+  | _ => "#invalid-string-literal"
+
+def signatureFor (writer : Bool) (visible : List String) (src : String) : Option Signature := do
+  if writer then
+    let m ← (Risp.IOFront.prepare src.toUTF8).toOption
+    return ⟨builtinKind, fun key =>
+        Risp.WriteContract.ruleType m visible key <|>
+        Risp.WriterFactoryContract.ruleType m visible key <|>
+        Risp.FileWriteFactory.writerRule m visible key,
+      fun _ => false, fun _ _ _ => none⟩
+  else
+    let c ← (Risp.Core.Graph.prepare src.toUTF8).toOption
+    let m := c.source.image
+    return ⟨builtinKind, Affine.ruleType m visible,
+      fun n => visible.contains n && Risp.Machine.Canonical.eligible m n,
+      Risp.LF.FullCore.signatureReplay m 100000⟩
+
+def compareLF (writer expected : Bool) (visible : List String)
+    (residual : String) (ds : List Decl) : IO Unit := do
+  let some sig0 := signatureFor writer visible residual
+    | throw (IO.userError "invalid residual")
+  let ordered0 : OrderedSignature := ⟨sig0, []⟩
+  let mut ctx := ordered0
+  for d in ds, i in [:ds.length] do
+    let next := acceptDecl 128 ctx d
+    unless next.isSome == (expected || i + 1 != ds.length) do
+      throw (IO.userError s!"unexpected ordered LF verdict at {i}")
+    ctx := (next.map Subtype.val).getD ctx
+  unless (checkDecls 128 ordered0 ds).isSome == expected do
+    throw (IO.userError "unexpected LF module verdict")

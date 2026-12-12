@@ -15,6 +15,7 @@ fn ty(t: &Type) -> String {
             unreachable!("extension excluded before certificate serialization")
         }
         Type::Outcome(_) => unreachable!("Result is outside core certificates"),
+        Type::Cont(..) => unreachable!("continuation modules have separate control certificates"),
         Type::Symbol => ".symbol".into(),
         Type::List(_) | Type::Map(_) => unreachable!("script collections have separate semantics"),
         Type::Datum => ".datum".into(),

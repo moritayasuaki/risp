@@ -1,0 +1,201 @@
+;; One source and its observations per line. The "input" object also drives
+;; the Lean host. Compare both real processes with the same expected state.
+(import "lib.risp" command capture-as equal rustc with-scratch)
+(import "std/test" expect)
+(export main)
+
+(def object () ((j Json)) (Map Json)
+  (begin (let v (json-as-object j)) (field v 1)))
+
+(def array () ((j Json)) (List Json)
+  (begin (let v (json-as-array j)) (field v 1)))
+
+(def text () ((j Json)) String
+  (begin (let v (json-as-string j)) (field v 1)))
+
+(def buffer () ((j Json)) (Result Bytes)
+  (begin
+    (let-ok data (from-checked (json-as-array j) "expected a byte array"))
+    (let-ok values (list-fold data (ok (list U32))
+      (lambda ((prior (Result (List U32))) (element Json)) (Result (List U32))
+        (begin
+          (let-ok xs prior)
+          (let-ok value (from-checked (json-as-number element) "expected a byte"))
+          (let-ok n (from-checked (parse-u32 value) "expected a byte"))
+          (ok (list-push xs n))))))
+    (from-tagged (bytes-from-list values))))
+
+(def same-fields () ((actual (Map Json)) (expected (Map Json))) (Result Unit)
+  (list-fold (map-keys expected) (ok (unit))
+    (lambda ((prior (Result Unit)) (key String)) (Result Unit)
+      (begin
+        (let-ok previous prior)
+        (let-ok present (expect (map-has actual key) (string-concat "missing " key)))
+        (equal (json-stringify (map-get-or actual key (json-null)))
+               (json-stringify (map-get-or expected key (json-null))))))))
+
+(def seed () ((dir String) (devices (Map Json))) (Result Unit)
+  (begin
+    (let dirs (map-keys (object (map-get-or devices "directories" (json-null)))))
+    (let files (object (map-get-or devices "files" (json-null))))
+    (let base (string-concat dir ""))
+    (let-ok subdirs (list-fold dirs (ok (unit))
+      (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+        (begin (let-ok passed prior) (from-tagged (try-make-dir (path-join base name)))))))
+    (list-fold (map-keys files) (ok (unit))
+      (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+        (begin
+          (let-ok passed prior)
+          (let path (path-join dir name))
+          (let-ok bytes (buffer (map-get-or files name (json-null))))
+          (let-ok folder (try-make-dir (path-parent path)))
+          (from-tagged (try-write-file-bytes path bytes)))))))
+
+(def inspect () ((dir String) (relative String) (files (Map Json)) (dirs (Map Json))) (Result U32)
+  (begin
+    (let-ok names (try-list-dir (path-join dir relative)))
+    (let key (if (string-equal relative "") "." (string-concat relative "")))
+    (let-ok directory (if (is-zero (map-len dirs)) (ok (unit))
+      (equal (json-stringify (json-array (list-map names (lambda ((n String)) Json (json-string n)))))
+        (json-stringify (map-get-or dirs key (json-null))))))
+    (list-fold names (ok 0)
+      (lambda ((prior (Result U32)) (name String)) (Result U32)
+        (begin
+          (let-ok count prior)
+          (let rel (path-join relative name))
+          (let path (path-join dir rel))
+          (let-ok info (try-file-info (string-concat path "")))
+          (if (string-equal (field info 0) "directory")
+            (begin (let-ok n (inspect dir rel files dirs)) (ok (add count n)))
+            (begin
+              (let-ok wanted (buffer (map-get-or files rel (json-null))))
+              (let-ok data (try-read-file-bytes path))
+              (let-ok content (equal (bytes-to-hex data) (bytes-to-hex wanted)))
+              (ok (add count 1)))))))))
+
+(def stderr-frame () ((actual Bytes) (expected Json) (failure String)) (Result Unit)
+  (begin
+    (let-ok prefix (buffer expected))
+    (if (string-equal failure "") (equal (bytes-to-hex actual) (bytes-to-hex prefix))
+      (begin
+        (let-ok diag (bytes-to-utf8 actual))
+        (let-ok errtext (bytes-to-utf8 prefix))
+        (let parts (string-split diag failure))
+        (let-ok valid (expect (i64-equal (u32-to-i64 (list-len parts)) +2) (string-concat "bad host failure " diag)))
+        (equal (list-get-or parts 0 "") errtext)))))
+
+(def observe () ((dir String) (path String) (input Json) (expected (Map Json)) (failure String)) (Result Unit)
+  (begin
+    (let scenario (path-join dir "scenario.json"))
+    (let-ok saved (try-write-file (string-concat scenario "") (json-stringify input)))
+    (let-ok output (command ".lake/build/bin/ioObserve" (list String path scenario)))
+    (let-ok result (json-parse output))
+    (let fields (object result))
+    (let-ok cli (buffer (map-get-or fields "cliStderr" (json-null))))
+    (let-ok framed (stderr-frame cli (map-get-or expected "stderr" (json-null)) failure))
+    (same-fields fields expected)))
+
+(def execute () ((cwd String) (program String) (args (List String)) (case-data (Map Json))) (Result String)
+  (begin
+    (let mode (text (map-get-or case-data "mode" (json-null))))
+    (let input (object (map-get-or case-data "input" (json-null))))
+    (let expected (object (map-get-or case-data "expected" (json-null))))
+    (let-ok ready (try-make-dir (string-concat cwd "")))
+    (let-ok seeded (seed (string-concat cwd "") (object (map-get-or case-data "input" (json-null)))))
+    (let-ok stdin (buffer (map-get-or input "stdin" (json-null))))
+    (let-ok child (capture-as mode (string-concat cwd "") program args stdin))
+    (let streams (field child 1))
+    (let-ok status (equal (format-u32 (field child 0)) (json-stringify (map-get-or expected "exit" (json-null)))))
+    (let-ok wanted (buffer (map-get-or expected "cliStdout" (json-null))))
+    (let-ok stdout (equal (bytes-to-hex (field streams 0)) (bytes-to-hex wanted)))
+    (let diag (bytes-to-hex (field streams 1)))
+    (let-ok actual (bytes-from-hex (string-concat diag "")))
+    (let-ok stderr (stderr-frame actual (map-get-or expected "stderr" (json-null))
+                     (text (map-get-or case-data "error" (json-null)))))
+    (let files (object (map-get-or expected "files" (json-null))))
+    (let total (map-len files))
+    (let-ok count (inspect cwd "" files (object (map-get-or expected "directories" (json-null)))))
+    (let-ok complete (equal (format-u32 count) (format-u32 total)))
+    (ok diag)))
+
+(def compare () ((dir String) (path String) (exe String) (risp String)
+                 (args (List String)) (row Json)) (Result Unit)
+  (begin
+    (let copies (list Json row))
+    (let data (object (list-get-or copies 0 (json-null))))
+    (let second (object (list-get-or copies 0 (json-null))))
+    (let name (text (map-get-or data "name" (json-null))))
+    (let mode (text (map-get-or data "mode" (json-null))))
+    (let-ok lean (if (string-equal mode "closed") (ok (unit))
+      (observe (string-concat dir "") path (map-get-or data "input" (json-null))
+        (object (map-get-or data "expected" (json-null))) (text (map-get-or data "error" (json-null))))))
+    (let-ok interpreted (execute (path-join dir (string-concat name "-interpreter")) risp args data))
+    (let-ok compiled (execute (path-join dir (string-concat name "-compiled")) exe (list String) second))
+    (equal interpreted compiled)))
+
+(def extend () ((head (List String)) (args (List String))) (List String)
+  (list-fold args head (lambda ((xs (List String)) (x String)) (List String) (list-push xs x))))
+
+(def suite () ((dir String) (risp String) (line String)) (Result U32)
+  (begin
+    ;; Escape the executable for both the risp literal and its JSON envelope.
+    (let quoted (json-stringify (json-string (string-concat risp ""))))
+    (let value (string-join (list String "(string " (string-concat quoted "") ")") ""))
+    (let with-args (string-join (string-split line "\"@risp-value@\"") (json-stringify (json-string value))))
+    (let-ok doc (json-parse (string-join (string-split with-args "\"@risp@\"") quoted)))
+    (let data (object doc))
+    (let label (text (map-get-or data "name" (json-null))))
+    (let entry (text (map-get-or data "entry" (json-null))))
+    (let args (list-map (array (map-get-or data "args" (json-null))) (fn-val text)))
+    (let traps (string-equal (json-stringify (map-get-or data "traps" (json-null))) "true"))
+    (let source (text (map-get-or data "source" (json-null))))
+    (let-ok base (if (map-has data "file") (from-tagged (try-read-file (text (map-get-or data "file" (json-null))))) (ok "")))
+    (let path (path-join dir "fixture.risp"))
+    (let rust (path-join dir "fixture.rs"))
+    (let exe (path-join dir "fixture"))
+    (let-ok saved (try-write-file (string-concat path "") (string-concat base source)))
+    (let-ok emitted (command (string-concat risp "") (extend (list String "emit" (string-concat path "")
+      (string-concat entry "")) (list-map args (lambda ((s String)) String s)))))
+    (let-ok written (try-write-file (string-concat rust "") emitted))
+    (let-ok verified (command ".lake/build/bin/ioCheck" (extend (list String "call" (string-concat path "")
+      (string-concat rust "") (string-concat entry "")) (list-map args (lambda ((s String)) String s)))))
+    (let options (if traps (list String "--cfg" "risp_trap_int" "--cfg" "risp_trap_term" "--extern"
+                              "risp_signals=target/debug/librisp_signals.rlib") (list String)))
+    (let-ok linked (command (rustc) (extend (list String "--edition=2021" "-Awarnings" rust "-o" (string-concat exe "")) options)))
+    (let invoke-args (extend (if traps (list String "run" (string-concat path "") entry "--trap-int" "--trap-term")
+                                      (list String "run" (string-concat path "") entry)) args))
+    (let cases (array (map-get-or data "cases" (json-null))))
+    (let-ok checks (list-fold cases (ok (unit))
+      (lambda ((prior (Result Unit)) (row Json)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (compare dir path exe risp invoke-args row)))))
+    (ok (list-len cases))))
+
+(def faults () ((dir String)) (Result Unit)
+  (begin
+    (let path (path-join dir "faults.risp"))
+    (let-ok src (try-write-file (string-concat path "") "(def run () () Unit (begin (drop (try-copy-file \"source\" \"copy\")) (drop (try-make-dir \"first/second/third\")) (print \"continued\")))"))
+    (let-ok input (json-parse "{\"entry\":\"run\",\"files\":{\"source\":[0,255,233],\"copy\":[1,2,3,4]},\"faults\":[{\"at\":0,\"kind\":\"writePrefix\",\"count\":2,\"message\":\"disk full\"},{\"at\":1,\"kind\":\"mkdirPrefix\",\"components\":2,\"message\":\"permission denied\"}]}"))
+    (let-ok expected (json-parse "{\"exit\":0,\"cliStdout\":[99,111,110,116,105,110,117,101,100,10],\"stderr\":[],\"files\":{\"source\":[0,255,233],\"copy\":[0,255]},\"directories\":{\".\":[\"copy\",\"first\",\"source\"],\"first\":[\"second\"],\"first/second\":[]},\"requests\":[\"copy-file\",\"make-dir\",\"print\"]}"))
+    (observe dir path input (object expected) "")))
+
+(def check-all () ((dir String)) (Result Unit)
+  (begin
+    (let-ok partial (faults (string-concat dir "")))
+    (let-ok cwd (command "/bin/pwd" (list String "-P")))
+    (let risp (path-join (string-trim cwd) "target/debug/risp"))
+    (let-ok content (try-read-file "tools/verify/streams.jsonl"))
+    (let lines (string-split (string-trim content) "\n"))
+    (let-ok count (list-fold lines (ok 0)
+      (lambda ((prior (Result U32)) (line String)) (Result U32)
+        (begin
+          (let-ok n prior)
+          (match-result (suite dir risp line)
+            (ok k (ok (add n k)))
+            (err message (err U32 (string-join (list String "stream case " (format-u32 n) ": " message) ""))))))))
+    (let-ok subjects (equal (format-u32 (list-len lines)) "30"))
+    (let-ok total (equal (format-u32 count) "47"))
+    (ok (print "47 interpreted and native I/O scenarios passed, including signals and closed stdout."))))
+
+(def main () () (Result Unit) (with-scratch (fn-val check-all)))

@@ -2,13 +2,16 @@
 
 `last-use.risp` returns **3**. Moving its assignment immediately before its shared read, as in `write-before-read.risp`, gives **StaticError**. The handle has the same type and lexical scope in both programs. What changes is whether a future read needs the loan at the point of the write.
 
+From the checkout root, run the following commands.
+
 ```sh
-python3 -B last_use.py last-use.risp
-python3 -B last_use.py write-before-read.risp
-python3 -B verify.py --require-all
+cargo tasks build-rust
+target/debug/risp run ownership/last-use.risp last-use
+target/debug/risp check ownership/write-before-read.risp
+target/debug/risp tasks verify-models
 ```
 
-The second command intentionally exits with a nonzero status. The first two commands require only Python 3.9 or newer. The verifier uses the Z3 executable or a system-discoverable Z3 shared library. The strict gate also requires the Lean version in the workspace’s `lean-toolchain` file.
+The third command intentionally fails. The [model verifier](../tools/verify/models/owner.risp) uses the Z3 executable and the Lean version in `lean-toolchain`. The older `last_use.py` remains a standalone reference for the fragment described below.
 
 ## Executable fragment
 
@@ -35,7 +38,7 @@ The operational monitor starts a mathematical epoch at zero, copies it into the 
 3. **Every operation.** Induct forwards over the sequence. Assume the invariant, the static rule and the liveness equation for this instruction. The runtime stack and local accesses are defined, the write permission holds, and the next invariant follows. On a borrow, issuance captures the epoch and root. A read or touch requires the invariant of a live handle. On a permitted write, both incoming and outgoing liveness are false. The root may then take any 32-bit value.
 4. **Return.** At exit, equality of static and dynamic heights and the single-word exit rule give exactly one result. All instruction operands and results are words by construction. Addition on this sort is total modulo 2³².
 
-`verify.py` generates a counterexample query for each local scope lemma and each preservation/progress step, plus the base and exit obligations. Its symbolic state uses unbounded integers for epochs, heights and indices and a 32-bit vector for each word. The value installed by a write ranges over all words, which covers every possible evaluated right-hand side. The checker’s instruction table supplies static stack effects. The verifier specifies dynamic accesses and updates separately. Arbitrary stack and local contents are abstracted away because safety depends only on their size and word sort. This check addresses the stated safety property, not the exact arithmetic results of every program.
+[The risp verifier](../tools/verify/models/smt.risp) generates a counterexample query for each local scope lemma and each preservation/progress step, plus the base and exit obligations. Its symbolic state uses unbounded integers for epochs, heights and indices and a 32-bit vector for each word. The value installed by a write ranges over all words, which covers every possible evaluated right-hand side. The checker’s instruction table supplies static stack effects. The verifier specifies dynamic accesses and updates separately. Arbitrary stack and local contents are abstracted away because safety depends only on their size and word sort. This check addresses the stated safety property, not the exact arithmetic results of every program.
 
 ## Lean model and source execution
 
@@ -52,7 +55,7 @@ Use the following commands from the workspace root. The Rust command records the
 ```sh
 cargo run -q -p risp-interpreter -- trace ownership/last-use.risp last-use > /tmp/last-use.trace
 lake exe ownershipCheck --validate-trace ownership/last-use.risp /tmp/last-use.trace
-python3 -B conformance/trace.py
+risp tasks verify-artifacts
 ```
 
 The alternative `--validate-prefix` checks a trace ending at any observation boundary. The executable checker handles this ownership fragment’s nullary calls. Its return and prefix soundness lemmas in [Trace.lean](Trace.lean) relate each accepted observation sequence to a run of the independent Lean machine. The observation alphabet covers reads, loads, issues, touches, exchanges and replacement cleanup. Ordinary arithmetic is checked through the returned word. The conformance runner also tests a program with wrapping, two locals, and final use in the right-hand side of a write. Negative controls change individual fields, reorder events, truncate a claimed complete trace and replay another request. A saved wrong-root trace is in [conformance/traces](../conformance/traces/last-use-wrong-root.trace).
@@ -73,7 +76,7 @@ The alternative `--validate-prefix` checks a trace ending at any observation bou
 
 [HostSafety.lean](HostSafety.lean) implements the portable request check and fresh decoding of finite host inputs. Each decoded position has a distinct root, including repeated occurrences of the same host value. The allocation theorem counts exactly one owning occurrence of every new datum token across detached operands and temporary roots, after the ground copy, move or share decision. Decoding checks symbol spellings inside arbitrarily nested datums. `portable_call_prefix` derives typed, structurally encodable returns or a next step for the checked ground control driver.
 
-The Rust command `risp flow-graphs FILE` serializes each residual function’s actual initialization and loan graph as JSON. `lake exe graphCheck FILE` reads that data, validates table indices, computes both analyses independently and reports how many graphs passed. Run `python3 -B conformance/flow.py` to recheck all eight §10 positive modules, the standard library and the first ownership example, as well as malformed or unsafe graph controls. Source-event lowering and flattening, correspondence between the marked ground slots and Rust runtime storage, and whole-program composition with every source construct still require refinement proofs.
+The Rust command `risp flow-graphs FILE` serializes each residual function’s actual initialization and loan graph as JSON. `lake exe graphCheck FILE` reads that data, validates table indices, computes both analyses independently and reports how many graphs passed. Run `risp tasks verify-artifacts` to recheck all eight §10 positive modules, the standard library and the first ownership example, as well as malformed or unsafe graph controls. Source-event lowering and flattening, correspondence between the marked ground slots and Rust runtime storage, and whole-program composition with every source construct still require refinement proofs.
 
 ### Ordinary source execution
 
@@ -95,4 +98,4 @@ For an individual request, a bounded certificate checks every successive concret
 
 Z3 4.13.3 returned `unsat` for all 20 negated obligations. Five weakened versions returned `sat`: dropping the write guard, omitting a use, capturing the wrong epoch on a borrow, weakening the add stack check, or omitting a local index bound. Running the reordered source with its guard deliberately disabled gave a concrete stale-read fault. A same-value write, a load in an assignment’s right-hand side, wrapping addition and a trailing touch are also covered by executable controls.
 
-The universal implication is obtained by the two inductions above over the Z3-checked local lemmas. The solver, the formula generator, and correspondence of the Python evaluator with the symbolic instruction model remain trust boundaries. The frontend was exercised on the supplied source files. This is an SMT-checked induction for a one-handle fragment. Multiple roots, affine datums, disjoint fields, calls, staging and native Rust refinement remain outside this fragment.
+The universal implication is obtained by the two inductions above over the Z3-checked local lemmas. The solver, the formula generator, and correspondence of the evaluator with the symbolic instruction model remain trust boundaries. The frontend was exercised on the supplied source files. This is an SMT-checked induction for a one-handle fragment. Multiple roots, affine datums, disjoint fields, calls, staging and native Rust refinement remain outside this fragment.

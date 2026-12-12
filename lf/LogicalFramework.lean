@@ -290,7 +290,9 @@ theorem certificate_sound (ok : (check s k ctx input goal).isSome) :
   | some witness => exact ⟨_,witness.property⟩
 
 def builtinKind : String → Option Term
-  | "Word" | "WordFn" | "FileWriter" | "WriterFactory" => some .universe
+  | "Word" | "WordFn" | "FileWriter" | "WriterFactory" | "WriteTarget" | "WriteExpr" => some .universe
+  | "WritesFile" => some (.pi (.family "WriteTarget")
+      (.pi (.family "WriteExpr") (.pi (.family "WriteExpr") .universe)))
   | "WritesText" => some (.pi (.family "FileWriter") .universe)
   | "LogsThenWritesCaptured" => some (.pi (.family "WriterFactory") .universe)
   | "Returns" | "WordAffine" => some (.pi fnTy (.pi wordTy (.pi wordTy .universe)))

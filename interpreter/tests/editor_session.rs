@@ -10,6 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn start(document: &Path, source: &str) -> (Session, PathBuf) {
+    start_as(document, source, session::Purpose::Restricted)
+}
+
+fn start_as(document: &Path, source: &str, purpose: session::Purpose) -> (Session, PathBuf) {
     let mut owner = ProcessHost::default();
     let snapshot = owner.temp_file().unwrap();
     fs::write(&snapshot, source).unwrap();
@@ -26,8 +30,10 @@ fn start(document: &Path, source: &str) -> (Session, PathBuf) {
         document,
         &snapshot,
         owner,
+        purpose,
     )
     .unwrap();
+    assert_eq!(session.purpose, purpose);
     (session, snapshot.into())
 }
 
@@ -110,4 +116,40 @@ fn stop_a_read_and_start_fresh_without_creating_the_document() {
     drop(next);
     assert_released(&next_snapshot);
     assert!(!document.exists());
+}
+
+#[test]
+fn given_a_private_snapshot_then_only_execution_sessions_accept_input() {
+    let mut owner = ProcessHost::default();
+    let document = PathBuf::from(owner.temp_file().unwrap());
+    for purpose in [
+        session::Purpose::Check,
+        session::Purpose::Inspect("modules", 0),
+        session::Purpose::Full,
+        session::Purpose::Restricted,
+    ] {
+        let (mut session, snapshot) = start_as(&document, "(print \"ready\")", purpose);
+        assert_eq!(
+            session.accepting(),
+            matches!(
+                purpose,
+                session::Purpose::Full | session::Purpose::Restricted
+            )
+        );
+        session.eof();
+        let mut output = String::new();
+        read_until(&mut session, &mut output, None);
+        if matches!(purpose, session::Purpose::Inspect(..)) {
+            assert_eq!(output, "Modules  none");
+        } else if purpose == session::Purpose::Check {
+            assert!(
+                output.contains("(print)") && !output.contains("ready"),
+                "{output}"
+            );
+        } else {
+            assert_eq!(output, "ready\n");
+        }
+        drop(session);
+        assert_released(&snapshot);
+    }
 }

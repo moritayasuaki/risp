@@ -1,0 +1,18 @@
+(def main () () Unit
+  (invoke (choose) (read-line) (cont ((x String)) Unit (print x))))
+
+(def choose () () (Fn (String (Cont String Unit)) Unit)
+  (begin (eprint "select") (fn-val relay)))
+
+(def relay () ((x String) (k (Cont String Unit))) Unit
+  (invoke (begin (eprint "callee") (fn-val pass))
+          (begin (eprint "operand") (echo x)) k))
+
+(def echo () ((x String)) String
+  (invoke (fn-val echo-core) x (cont ((y String)) String y)))
+
+(def echo-core () ((x String) (k (Cont String String))) String (resume k x))
+
+(def pass () ((x String) (k (Cont String Unit))) Unit (invoke (fn-val finish) x k))
+
+(def finish () ((x String) (k (Cont String Unit))) Unit (resume k x))

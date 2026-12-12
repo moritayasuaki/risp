@@ -1,0 +1,40 @@
+;; Exercise live implementations in fresh private directories. The separate
+;; http.risp target is the only one that opens a network listener.
+(import "../lib.risp" with-scratch)
+(import "support.risp" setup)
+(import "services.risp" clients)
+(import "registry.risp" registry)
+(import "cli.risp" cli)
+(import "retry.risp" retry)
+(import "everyday.risp" everyday)
+(import "binary.risp" binary)
+(import "observe.risp" observe)
+(export main)
+
+(def offline-registry () ((root String) (dir String)) (Result Unit)
+  (registry root dir #f))
+
+(def suite () ((selected String) (name String) (check (Fn (String String) (Result Unit))))
+    (Result Unit)
+  (if (if (string-equal selected "all") #t (string-equal selected name))
+    (begin
+      (print (string-concat "Checking " name))
+      (with-scratch (lambda ((dir String)) (Result Unit)
+        (begin (let-ok root (setup (string-concat dir ""))) (invoke check root dir)))))
+    (ok (unit))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let selected (list-get-or args 0 "all"))
+    (let-ok valid (regex-test "^(all|services|registry|cli|retry|everyday|binary|observe)$"
+        (string-concat selected "")))
+    (let-ok validated (if (if valid (i64-le (u32-to-i64 (list-len args)) +1) #f) (ok (unit))
+        (err Unit "expected one of all, services, registry, cli, retry, everyday, binary, observe")))
+    (let-ok passed (suite (string-concat selected "") "services" (fn-val clients)))
+    (let-ok passed (suite (string-concat selected "") "registry" (fn-val offline-registry)))
+    (let-ok passed (suite (string-concat selected "") "cli" (fn-val cli)))
+    (let-ok passed (suite (string-concat selected "") "retry" (fn-val retry)))
+    (let-ok passed (suite (string-concat selected "") "everyday" (fn-val everyday)))
+    (let-ok passed (suite (string-concat selected "") "binary" (fn-val binary)))
+    (let-ok passed (suite selected "observe" (fn-val observe)))
+    (ok (print "OS conformance checks passed."))))

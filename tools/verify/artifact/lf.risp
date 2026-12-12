@@ -1,0 +1,70 @@
+;; Rust checks the complete module and the erased one. Independently
+;; elaborate declarations and pass the erased public map and code to Lean.
+(import "../lib.risp" command run equal reject)
+(import "std/test" expect)
+(import "forms.risp" forms children quote-lean)
+(import "elaborate.risp" declarations)
+(import "util.risp" cat rows starts replace-all)
+(export contracts)
+
+(def is-lf () ((s String)) Bool (starts s "( lf "))
+
+(def check-result () ((child (Pair U32 (Pair String String))) (wanted Bool)) (Result Unit)
+  (begin
+    (let error (field (field child 1) 1))
+    (let rejected (if (starts (string-concat error "") "StaticError") #t (starts (string-concat error "") "FrontError")))
+    (expect (if (is-zero (field child 0)) wanted (if wanted #f rejected))
+      (string-concat "unexpected LF verdict " error))))
+
+(def check-erasure () ((file String) (residual String) (visible String) (actual String)) (Result Unit)
+  (begin
+    (let-ok code (command "target/debug/risp" (list String "residual" file)))
+    (let-ok same (equal (string-join (forms code) "\n") (string-join (forms residual) "\n")))
+    (equal actual visible)))
+
+(def lf-case () ((dir String) (lean String) (row (List String))) (Result Unit)
+  (begin
+    (let writer (string-equal (list-get-or row 0 "") "writer"))
+    (let wanted (string-equal (list-get-or row 1 "") "yes"))
+    (let source (list-fold (list String "lf/return-proof.risp" "lf/word-property.risp" "examples/generated-inc.risp" "lf/write-text.risp" "lf/write-text.lf" "examples/factory-io.risp" "lf/writer-factory.lf" "lf/file-write.risp" "lf/file-write.lf")
+      (list-get-or row 2 "")
+      (lambda ((text String) (path String)) String
+        (begin
+          (let marker (cat (list String "@" (string-concat path "") "@")))
+          (if (string-contains text marker) (replace-all text marker (read-file path)) text)))))
+    (let file (path-join dir "law.risp"))
+    (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
+    (let-ok checked (run "target/debug/risp" (list String "check" (string-concat file ""))))
+    (let observed (string-concat (field (field checked 1) 0) ""))
+    (let-ok valid (check-result checked wanted))
+    (let parsed (forms source))
+    (let erased (list-filter parsed (lambda ((s String)) Bool (if (is-lf s) #f #t))))
+    (let decls (declarations (list-filter parsed (fn-val is-lf))))
+    (let-ok count (expect (if (is-zero (list-len decls)) #f #t) "missing LF declarations"))
+    (let raw (path-join dir "erased.risp"))
+    (let-ok saved (try-write-file (string-concat raw "") (string-join erased "\n")))
+    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat raw ""))))
+    (let-ok visible (command "target/debug/risp" (list String "check" raw)))
+    (let-ok stable (if wanted
+      (check-erasure file (string-concat residual "") (string-concat visible "") observed) (ok (unit))))
+    (let names (list-map (children (list-get-or (forms visible) 1 "")) (fn-val quote-lean)))
+    (from-tagged (try-append-file lean (cat (list String
+      "\n#eval compareLF " (if writer "true " "false ") (if wanted "true" "false")
+      " [" (string-join names ", ") "] " (quote-lean residual) " [\n  " (string-join decls ",\n  ") "]\n"))))))
+
+(def contracts () ((dir String)) (Result Unit)
+  (begin
+    (let src "lf/file-write.risp")
+    (let law "lf/file-write.lf")
+    (let-ok proved (command "target/debug/risp" (list String "prove" (string-concat src "") (string-concat law ""))))
+    (let broken (path-join dir "damaged.lf"))
+    (let-ok bad (try-write-file (string-concat broken "")
+      (replace-all (read-file law) "(str \"note: \")" "(str \"other\")")))
+    (let-ok rejected (reject "target/debug/risp" (list String "prove" src broken) "StaticError"))
+    (let lean (path-join dir "Proofs.lean"))
+    (let-ok init (try-write-file (string-concat lean "") (read-file "tools/verify/artifact/Contracts.lean.in")))
+    (let proof (string-concat lean ""))
+    (let-ok checked (rows "contracts.jsonl" 58
+      (lambda ((row (List String))) (Result Unit) (lf-case dir lean row))))
+    (let-ok verified (command "lake" (list String "env" "lean" proof)))
+    (ok (print "Lean and Rust agreed on 58 LF modules including 23 indexed file-write contracts."))))

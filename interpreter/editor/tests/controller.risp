@@ -8,11 +8,11 @@
 
 (def test-unsaved-new () () Bool
   (string-equal (steps "new" #t #t #t)
-                "confirm-save stop-session new-document clear-interactions refresh-title status-ready"))
+                "confirm-save stop-session new-document clear-interactions refresh-title status-ready open-review"))
 
 (def test-new-from-idle () () Bool
   (string-equal (steps "new" #f #f #f)
-                "new-document clear-interactions refresh-title status-ready"))
+                "new-document clear-interactions refresh-title status-ready open-review"))
 
 (def test-open-preserves-running-session-until-load-succeeds () () (Result Unit)
   (begin
@@ -20,7 +20,7 @@
                                           "choose-open confirm-save load-document")
                             "Open must allow cancellation before replacing either pane"))
     (expect (string-equal (steps "opened" #f #t #t)
-                          "stop-session clear-interactions refresh-title status-ready")
+                          "stop-session clear-interactions refresh-title status-ready open-review")
             "A successful Open should detach the old session")))
 
 (def test-close-dirty () () Bool
@@ -54,8 +54,8 @@
     (let-ok save (expect (string-equal (steps "save" #t #t #t) "save-document") "Save in place"))
     (let-ok copy (expect (string-equal (steps "save-as" #t #t #t) "save-document-as") "Choose a new path"))
     (let-ok after (expect (string-equal (steps "saved" #f #t #t) "refresh-title") "Update the title on success"))
-    (let-ok dirty (expect (string-equal (editor-title "雪.risp" #t) "雪.risp * — Risp") "Mark unsaved changes"))
-    (expect (string-equal (editor-title "雪.risp" #f) "雪.risp — Risp") "Show a clean title after Save")))
+    (let-ok dirty (expect (string-equal (editor-title "雪.risp" #t) "雪.risp * — risp") "Mark unsaved changes"))
+    (expect (string-equal (editor-title "雪.risp" #f) "雪.risp — risp") "Show a clean title after Save")))
 
 (def test-tutorial-and-interaction-text () () (Result Unit)
   (begin

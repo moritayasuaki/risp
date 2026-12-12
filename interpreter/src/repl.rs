@@ -1,5 +1,15 @@
 //! Evaluate interactive forms with the same linker, type checker and host as scripts.
-use crate::{host, modules, ProcessHost, Ready, Type, Value};
+mod console;
+#[cfg(target_os = "macos")]
+pub mod isolation;
+#[cfg(target_os = "linux")]
+#[path = "repl/linux.rs"]
+pub mod isolation;
+pub mod limits;
+pub mod review;
+pub mod symbols;
+pub mod views;
+use crate::{host, modules, HostIo, ProcessHost, Ready, Type, Value};
 use risp_kernel::{binding_name, read, ExprNode, Stmt, Tree};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -14,11 +24,34 @@ const HELP: &str = "Enter an expression, a def, a view, an import, or (let name 
 :help           show these commands
 :quit           leave the REPL";
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+enum Access {
+    Console,
+    Trusted,
+}
+
+impl Access {
+    // Apply the same import boundary to the document, every interactive
+    // declaration and each synthetic type/effect probe.
+    fn prepare(self, path: Option<&Path>, text: String) -> Result<Ready> {
+        let module = match self {
+            Self::Console => {
+                modules::load_restricted_buffer(path.unwrap_or(Path::new("<repl>")), text)?
+            }
+            Self::Trusted => match path {
+                Some(path) => modules::load_buffer(path, text)?,
+                None => modules::load_stdin(text)?,
+            },
+        };
+        Ok(module.prepare()?)
+    }
+}
+
 struct Session {
     declarations: Vec<(Option<String>, String)>,
     bindings: BTreeMap<String, (Type, Value)>,
     host: ProcessHost,
+    access: Access,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,10 +59,6 @@ enum Mode {
     Evaluate,
     Type,
     Effects,
-}
-
-fn prepare(text: String) -> Result<Ready> {
-    Ok(modules::load_stdin(text)?.prepare()?)
 }
 
 fn declaration_source(declarations: &[(Option<String>, String)]) -> String {
@@ -40,7 +69,55 @@ fn declaration_source(declarations: &[(Option<String>, String)]) -> String {
         .join("\n")
 }
 
+type Binding = Option<(String, Option<Type>)>;
+
+fn validate_binding(ty: &Type, binding: &Binding) -> Result<()> {
+    if let Some((_, expected)) = binding {
+        if let Some(expected) = expected.as_ref().filter(|k| *k != ty) {
+            return Err(format!(
+                "binding expects {}, expression has type {}",
+                host::encode_type(expected),
+                host::encode_type(ty)
+            )
+            .into());
+        }
+        if !ty.portable() {
+            return Err("session bindings require a portable value".into());
+        }
+    }
+    Ok(())
+}
+
+fn form_parts<'a>(t: &'a Tree, text: &str) -> Result<(&'a Tree, Binding)> {
+    let source = |t: &Tree| &text[t.start..t.end];
+    match t.form() {
+        Ok(("let", [name, value])) => Ok((value, Some((binding_name(name)?, None)))),
+        Ok(("let", [name, ty, value])) => {
+            let binding = (binding_name(name)?, Some(host::parse_type(source(ty))?));
+            Ok((value, Some(binding)))
+        }
+        _ => Ok((t, None)),
+    }
+}
+
 impl Session {
+    fn new(access: Access) -> Self {
+        Self {
+            declarations: Vec::new(),
+            bindings: BTreeMap::new(),
+            host: ProcessHost::default(),
+            access,
+        }
+    }
+
+    fn invoke(&mut self, ready: &Ready, entry: &str, args: Vec<Value>) -> Result<Value> {
+        let run = |host: &mut dyn HostIo| ready.invoke_with_host(entry, &[], args, None, host);
+        Ok(match self.access {
+            Access::Console => run(&mut console::Console(&mut self.host))?,
+            Access::Trusted => run(&mut self.host)?,
+        })
+    }
+
     fn declare(&mut self, name: Option<String>, source: &str) -> Result<()> {
         let mut declarations = self.declarations.clone();
         if let Some(i) = declarations.iter().position(|(n, text)| {
@@ -50,40 +127,47 @@ impl Session {
         } else {
             declarations.push((name, source.to_owned()));
         }
-        prepare(declaration_source(&declarations))?;
+        self.access
+            .prepare(None, declaration_source(&declarations))?;
         self.declarations = declarations;
         Ok(())
     }
 
-    fn expression(
-        &mut self,
-        expr: &str,
-        mode: Mode,
-        binding: Option<(String, Option<Type>)>,
-    ) -> Result<()> {
+    fn wrap(&self, entry: &str, ty: &str, body: &str) -> String {
         let declarations = declaration_source(&self.declarations);
-        let mut entry = "__risp_repl".to_owned();
         let params = self
             .bindings
             .iter()
             .map(|(name, (ty, _))| format!("({name} {})", host::encode_type(ty)))
             .collect::<Vec<_>>()
             .join(" ");
-        let wrap = |entry: &str, ty: &str, body: &str| {
-            format!("{declarations}\n(def {entry} () ({params}) {ty}\n{body})")
-        };
+        format!("{declarations}\n(def {entry} () ({params}) {ty}\n{body})")
+    }
+
+    fn probe(
+        &self,
+        expr: &str,
+        origin: Option<(&Path, &str, usize)>,
+    ) -> Result<(Ready, String, Type)> {
+        let mut entry = "__risp_repl".to_owned();
         // Dropping an expression accepts every result type, including closures.
-        // Inspect the checked operand, then run exactly one invocation.
-        let body = format!("(begin (drop {expr}) (unit))");
+        // Inspect the checked operand without evaluating it.
+        let prefix = "(begin (drop ";
+        let body = format!("{prefix}{expr}) (unit))");
         let probe = loop {
-            if declarations.contains(&entry)
+            if self
+                .declarations
+                .iter()
+                .any(|(_, text)| text.contains(&entry))
                 || expr.contains(&entry)
                 || self.bindings.contains_key(&entry)
             {
                 entry.push('_');
                 continue;
             }
-            match prepare(wrap(&entry, "Unit", &body)) {
+            let wrapped = self.wrap(&entry, "Unit", &body);
+            let expr_start = wrapped.len() - 1 - body.len() + prefix.len();
+            match self.access.prepare(None, wrapped) {
                 // An import without an export list can introduce a name which
                 // does not occur in any of the session's declarations.
                 Err(e)
@@ -94,7 +178,29 @@ impl Session {
                 {
                     entry.push('_')
                 }
-                checked => break checked?,
+                Err(mut e) => {
+                    // Only translate offsets in the original operand. Imported
+                    // definitions retain their own source coordinates.
+                    if let (Some((file, text, start)), Some(error)) =
+                        (origin, e.downcast_mut::<crate::Error>())
+                    {
+                        if error
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| loc.file == "<repl>")
+                            && (expr_start..expr_start + expr.len()).contains(&error.offset)
+                        {
+                            error.offset = start + (error.offset - expr_start);
+                            *error = crate::diagnostic::annotate(
+                                error.clone(),
+                                &file.to_string_lossy(),
+                                text,
+                            );
+                        }
+                    }
+                    return Err(e);
+                }
+                Ok(checked) => break checked,
             }
         };
         let ExprNode::Block(stmts, _) = &probe.core.functions()[&entry].body.node else {
@@ -104,6 +210,11 @@ impl Session {
             return Err("unexpected checked REPL operand".into());
         };
         let ty = operand.ty.clone();
+        Ok((probe, entry, ty))
+    }
+
+    fn expression(&mut self, expr: &str, mode: Mode, binding: Binding) -> Result<()> {
+        let (probe, entry, ty) = self.probe(expr, None)?;
         let spelling = host::encode_type(&ty);
         match mode {
             Mode::Type => {
@@ -116,29 +227,20 @@ impl Session {
             }
             Mode::Evaluate => {}
         }
-        if let Some((_, expected)) = &binding {
-            if let Some(expected) = expected.as_ref().filter(|k| **k != ty) {
-                return Err(format!(
-                    "binding expects {}, expression has type {spelling}",
-                    host::encode_type(expected)
-                )
-                .into());
-            }
-            if !ty.portable() {
-                return Err("session bindings require a portable value".into());
-            }
-        }
+        validate_binding(&ty, &binding)?;
         let args = self.bindings.values().map(|(_, v)| v.clone()).collect();
         if !ty.portable() || ty == Type::Unit {
-            probe.invoke_with_host(&entry, &[], args, None, &mut self.host)?;
+            self.invoke(&probe, &entry, args)?;
             if let Some((name, _)) = binding {
                 self.bindings.insert(name, (ty, Value::Unit));
             } else if !ty.portable() {
                 println!("<{spelling}>");
             }
         } else {
-            let ready = prepare(wrap(&entry, &spelling, expr))?;
-            let value = ready.invoke_with_host(&entry, &[], args, None, &mut self.host)?;
+            let ready = self
+                .access
+                .prepare(None, self.wrap(&entry, &spelling, expr))?;
+            let value = self.invoke(&ready, &entry, args)?;
             if let Some((name, _)) = binding {
                 self.bindings.insert(name, (ty, value));
             } else {
@@ -156,15 +258,10 @@ impl Session {
                     return self.declare(Some(binding_name(name)?), source(t))
                 }
                 Ok(("import", _)) => return self.declare(None, source(t)),
-                Ok(("let", [name, value])) => {
-                    return self.expression(source(value), mode, Some((binding_name(name)?, None)));
-                }
-                Ok(("let", [name, ty, value])) => {
-                    let binding = (binding_name(name)?, Some(host::parse_type(source(ty))?));
-                    return self.expression(source(value), mode, Some(binding));
-                }
                 _ => {}
             }
+            let (expr, binding) = form_parts(t, text)?;
+            return self.expression(source(expr), mode, binding);
         }
         self.expression(source(t), mode, None)
     }
@@ -209,18 +306,42 @@ impl Input {
 }
 
 pub fn run() -> Result<()> {
-    interactions(Session::default())
+    interactions(Session::new(Access::Trusted))
 }
 
-/// Load one editor buffer, then let interactions use the same definitions and host.
-/// The launcher starts this process in the document's directory so subsequent
-/// interactions and program I/O resolve relative paths exactly as they do during Run.
-pub fn run_editor(source_name: &Path, snapshot: &Path) -> Result<()> {
-    let session = load_editor_buffer(source_name, std::fs::read_to_string(snapshot)?)?;
+/// Default editor sessions can use the console and embedded standard modules.
+pub fn run_editor(source_name: &Path, snapshot: String) -> Result<()> {
+    run_buffer(source_name, snapshot, Access::Console)
+}
+
+/// Only a separately approved run may use the ordinary REPL's full host.
+pub fn run_trusted_editor(source_name: &Path, snapshot: &Path) -> Result<()> {
+    run_buffer(
+        source_name,
+        std::fs::read_to_string(snapshot)?,
+        Access::Trusted,
+    )
+}
+
+fn run_buffer(source_name: &Path, snapshot: String, access: Access) -> Result<()> {
+    let (mut session, _, source, expressions) = editor_source(source_name, snapshot, access)?;
+    for t in expressions {
+        session.form(&t, &source, Mode::Evaluate).map_err(|e| {
+            let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
+            format!(
+                "{}:{line}: while evaluating a top-level form\n{e}",
+                source_name.display()
+            )
+        })?;
+    }
     interactions(session)
 }
 
-fn load_editor_buffer(source_name: &Path, source: String) -> Result<Session> {
+fn editor_source(
+    source_name: &Path,
+    source: String,
+    access: Access,
+) -> Result<(Session, Ready, String, Vec<Tree>)> {
     let source = modules::mask_shebang(source);
     let label = source_name.to_string_lossy();
     let (declarations, expressions): (Vec<_>, Vec<_>) = read(&source)
@@ -244,8 +365,8 @@ fn load_editor_buffer(source_name: &Path, source: String) -> Result<Session> {
         }
     }
     let module = String::from_utf8(module).expect("masked whole UTF-8 spans");
-    let ready = modules::load_buffer(source_name, module)?.prepare()?;
-    let mut session = Session::default();
+    let ready = access.prepare(Some(source_name), module)?;
+    let mut session = Session::new(access);
     // Staged definitions become ordinary functions only after preparation.
     // For ordinary programs keep the import declarations, including aliases,
     // so expressions in the editor share the document's vocabulary.
@@ -267,13 +388,7 @@ fn load_editor_buffer(source_name: &Path, source: String) -> Result<Session> {
             .declarations
             .push((name, declaration_text[t.start..t.end].to_owned()));
     }
-    for t in expressions {
-        session.form(&t, &source, Mode::Evaluate).map_err(|e| {
-            let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
-            format!("{label}:{line}: while evaluating a top-level form\n{e}")
-        })?;
-    }
-    Ok(session)
+    Ok((session, ready, source, expressions))
 }
 
 fn interactions(mut session: Session) -> Result<()> {
@@ -316,7 +431,7 @@ fn interactions(mut session: Session) -> Result<()> {
                     continue;
                 }
                 ":reset" if arg.trim().is_empty() => {
-                    session = Session::default();
+                    session = Session::new(session.access);
                     continue;
                 }
                 ":type" | ":effects" if !arg.trim().is_empty() => {

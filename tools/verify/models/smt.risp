@@ -1,0 +1,150 @@
+(import "../lib.risp" solve equal)
+(import "std/test" expect)
+(import "sexpr.risp" after)
+(export verify-smt effects change)
+
+(def change () ((source String) (old String) (new String)) (Result String)
+  (begin
+    (let parts (string-split source old))
+    (let-ok once (expect (i64-equal (u32-to-i64 (list-len parts)) +2)
+                    (string-concat "missing or repeated mutation site " old)))
+    (ok (string-join parts new))))
+
+(def verdict () ((source String) (wanted String) (label String)) (Result Unit)
+  (begin
+    (let-ok results (solve source))
+    (let got (string-join results " "))
+    (expect (string-equal got wanted)
+      (string-join (list String label " expected " wanted ", got " got) ""))))
+
+(def mutant () ((base String) (old String) (new String) (witness String)) (Result Unit)
+  (begin
+    (let-ok changed (change base (string-concat old "") new))
+    (verdict (string-concat changed (string-concat "\n" witness)) "sat" old)))
+
+(def verify-height () () (Result Unit)
+  (begin
+    (let-ok source (try-read-file "fuel-proof/height.smt2"))
+    (let parts (string-split source "; obligation: "))
+    (let preamble (list-get-or parts 0 ""))
+    (let names (list-map parts (lambda ((part String)) String
+       (list-get-or (string-split part "\n") 0 ""))))
+    (let-ok labels (equal (string-join (after names 1) "\n") (string-join (list String
+      "nil-range-and-threshold" "node-range-and-threshold-at-zero"
+      "node-range-and-threshold-at-positive-fuel" "cons-range-and-threshold"
+      "node-monotone" "forest-monotone" "shared-sibling-counterexample" "missing-charge-counterexample") "\n")))
+    (let-ok proved (verdict source "unsat unsat unsat unsat unsat unsat unsat unsat" "fuel height"))
+    (let-ok siblings (mutant (string-concat preamble "")
+      "(and (run t k) (all-run ts k))" "(and (run t k) (all-run ts (- k (height t))))"
+      (string-concat ";" (list-get-or parts 7 ""))))
+    (mutant preamble "(all-run (children t) (- k 1))" "(all-run (children t) k)"
+      (string-concat ";" (list-get-or parts 8 "")))))
+
+(def verify-lookup () () (Result Unit)
+  (begin
+    (let-ok source (try-read-file "lookup/tools/lookup_induction.smt2"))
+    (let parts (string-split source "; BEGIN OBLIGATIONS\n"))
+    (let-ok delimiter (expect (i64-equal (u32-to-i64 (list-len parts)) +2) "lookup obligation delimiter"))
+    (let base (list-get-or parts 0 ""))
+    (let-ok proved (verdict source "unsat unsat unsat unsat unsat unsat" "lookup"))
+    (let-ok zero (mutant (string-concat base "") "(found (payload t))"
+      "(ite (= (payload t) #x00000000) missing (found (payload t)))"
+      "(assert (not (foundLaw q #x00000000 (row q #x00000000 empty))))\n(check-sat)"))
+    (let-ok duplicate (mutant (string-concat base "") "(found (payload t))"
+      "(ite (and ((_ is row) (rest t)) (= (label (rest t)) q)) (found (payload (rest t))) (found (payload t)))"
+      "(assert (distinct (lookup q (row q #x00000000 (row q #x00000001 empty))) (found #x00000000)))\n(check-sat)"))
+    (mutant base "(lookup q (rest t))" "missing"
+      "(assert (distinct k q))\n(assert (not (missingLaw q (row k w (row q v empty)))))\n(check-sat)")))
+
+;; Stack effects for the static checker. The dynamic transition below does
+;; not consult these values to decide the machine's minimum depth or result.
+(def effects () () (Map (Pair U32 U32))
+  (begin
+    (let-mut table (map-empty (Pair U32 U32)))
+    (for-each op (list String "literal" "root" "local" "read")
+      (begin (assign-root table (map-put table op (pair 0 1))) (unit)))
+    (for-each op (list String "borrow" "touch")
+      (begin (assign-root table (map-put table op (pair 0 0))) (unit)))
+    (for-each op (list String "bind" "write")
+      (begin (assign-root table (map-put table op (pair 1 0))) (unit)))
+    (map-put table "add" (pair 2 1))))
+
+(def formula () ((name String) (body String)) String
+  (string-join (list String "(define-fun " name " () Bool " body ")\n") ""))
+
+(def operation () ((op String) (mutation String)) String
+  (begin
+    (let row (map-get-or (effects) op (pair 0 0)))
+    (let take (format-u32 (field row 0)))
+    (let give (format-u32 (field row 1)))
+    (let access (if (string-equal op "read") #t (string-equal op "touch")))
+    (let issue (string-equal op "borrow"))
+    (let write (string-equal op "write"))
+    (let bind (string-equal op "bind"))
+    (let local (string-equal op "local"))
+    (let plus (string-equal op "add"))
+    (let pushes (if (string-equal op "touch") #f (if issue #f #t)))
+    (let consume (if write #t (if bind #t plus)))
+    (let uses (if (string-equal mutation "forget-use") #f access))
+    (let static (string-join (list String "(and (>= sh " (if (string-equal mutation "underflow") "1" (string-concat take "")) ")"
+      (if access " sd" "") (if issue " (not sd)" "")
+      (if local (if (string-equal mutation "skip-local-index") "" " (and (>= index 0) (< index sn))") "")
+      (if write (if (string-equal mutation "skip-write-guard") "" " (not liveBefore)") "") ")") ""))
+    (let dynamic (string-join (list String "(and (>= dh " (if plus "2" (if consume "1" "0")) ")"
+      (if local " (and (>= index 0) (< index dn))" "")
+      (if access " (and issued (= stamp epoch))" "") ")") ""))
+    (let post (string-join (list String "(OK" (string-join (list String "(+ (- sh " take ") " give ")") "")
+      (if bind "(+ sn 1)" "sn") "sdNext"
+      (if consume "(- dh 1)" (if pushes "(+ dh 1)" "dh"))
+      (if bind "(+ dn 1)" "dn") (if issue "true" "issued")
+      (if write "(+ epoch 1)" "epoch")
+      (if issue (if (string-equal mutation "wrong-stamp") "(+ epoch 1)" "epoch") "stamp")
+      (if write "rhs" "root") (if issue "root" "snapshot") "liveAfter)") " "))
+    (string-join (list String
+      (formula "liveBefore" (if uses "true" (if issue "false" "liveAfter")))
+      (formula "sdNext" (if issue "true" "sd"))
+      (formula "typed" static)
+      (formula "pre" "(OK sh sn sd dh dn issued epoch stamp root snapshot liveBefore)")
+      (formula "safeStep" dynamic)
+      (formula "permission" (if write "(not liveBefore)" "true"))
+      (formula "post" post)) "")))
+
+(def preservation () () String
+  "(assert (and pre typed (not (and safeStep permission post))))\n(check-sat)\n")
+
+(def verify-ownership () () (Result Unit)
+  (begin
+    (let-ok pre (try-read-file "tools/verify/models/ownership.smt2"))
+    (let machine (list String "literal" "root" "local" "read" "touch" "borrow" "add" "bind" "write"))
+    (let table (effects))
+    (let missing (list-filter machine (lambda ((name String)) Bool (if (map-has table name) #f #t))))
+    (let-ok coverage (equal (string-join missing " ") ""))
+    (let-ok size (equal (format-u32 (list-len (map-keys (effects)))) (format-u32 (list-len machine))))
+    (let-mut proof (string-concat pre "\n(push)\n(assert (not (OK 0 0 false 0 0 false 0 0 root snapshot false)))\n(check-sat)\n(pop)\n"))
+    (for-each op machine
+      (begin
+        (assign-root proof (string-join (list String proof "(push)\n" (operation op "")
+          "(push)\n(assert (and typed (=> liveAfter sdNext) liveBefore (not sd)))\n(check-sat)\n(pop)\n"
+          (preservation) "(pop)\n") ""))
+        (unit)))
+    (let all (string-concat proof
+      "(assert (OK sh sn sd dh dn issued epoch stamp root snapshot false))\n(assert (= sh 1))\n(assert (not (= dh 1)))\n(check-sat)\n"))
+    (let-ok proved (verdict all (string-concat
+      "unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat "
+      "unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat") "ownership"))
+    (let-mut controls pre)
+    (for-each row (list (Pair String String) (pair "write" "skip-write-guard")
+        (pair "read" "forget-use") (pair "borrow" "wrong-stamp")
+        (pair "add" "underflow") (pair "local" "skip-local-index"))
+      (begin
+        (assign-root controls (string-join (list String controls "\n(push)\n"
+          (operation (field row 0) (field row 1)) (preservation) "(pop)\n") ""))
+        (unit)))
+    (verdict controls "sat sat sat sat sat" "ownership mutants")))
+
+(def verify-smt () () (Result Unit)
+  (begin
+    (let-ok heights (verify-height))
+    (let-ok lookup (verify-lookup))
+    (let-ok owners (verify-ownership))
+    (ok (print "Z3 verified 8 fuel, 6 lookup and 20 ownership obligations. All 10 mutants admitted counterexamples."))))

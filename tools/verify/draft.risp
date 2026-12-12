@@ -1,0 +1,107 @@
+;; Exercise the Lean draft wire and kernel directly, including rejected edits,
+;; stale IDs, classification witnesses and UTF-8 source offsets. A row is
+;; [endpoint, arguments, input, exit code, stdout, first diagnostic line].
+(import "lib.risp" capture equal)
+(import "std/test" expect)
+(export main)
+
+(def observe () ((program String) (args (List String)) (input String) (status String))
+    (Result (Pair String String))
+  (begin
+    (let-ok child (capture "" program args (bytes-from-utf8 input)))
+    (let streams (field child 1))
+    (let-ok stdout (bytes-to-utf8 (field streams 0)))
+    (let-ok stderr (bytes-to-utf8 (field streams 1)))
+    (let-ok code (expect (string-equal (format-u32 (field child 0)) status)
+      (string-concat "unexpected editor verdict " stderr)))
+    (ok (pair stdout stderr))))
+
+(def replay () ((line String)) (Result Unit)
+  (begin
+    (let-ok doc (json-parse line))
+    (let-ok row (from-checked (json-as-array doc) "expected draft observation"))
+    (let-ok args (from-checked (json-as-array (list-get-or row 1 (json-null))) "expected argv"))
+    (let-ok options (list-fold args (ok (list String))
+      (lambda ((prior (Result (List String))) (arg Json)) (Result (List String))
+        (begin
+          (let-ok names prior)
+          (let-ok name (from-checked (json-as-string arg) "expected argument"))
+          (ok (list-push names name))))))
+    (let-ok width (equal (format-u32 (list-len row)) "6"))
+    (let-ok endpoint (from-checked (json-as-string (list-get-or row 0 (json-null))) "missing endpoint"))
+    (let-ok input (from-checked (json-as-string (list-get-or row 2 (json-null))) "missing input"))
+    (let-ok stdout (from-checked (json-as-string (list-get-or row 4 (json-null))) "missing stdout"))
+    (let-ok stderr (from-checked (json-as-string (list-get-or row 5 (json-null))) "missing stderr"))
+    (let-ok tool (if (string-equal endpoint "edit") (ok ".lake/build/bin/editorEdit")
+      (if (string-equal endpoint "kernel") (ok "target/debug/risp") (err String "unexpected endpoint"))))
+    (let-ok seen (observe tool options input (json-stringify (list-get-or row 3 (json-null)))))
+    (let-ok output (equal (field seen 0) stdout))
+    (equal (list-get-or (string-split (field seen 1) "\n") 0 "") stderr)))
+
+(def give () ((snapshot Json) (id String) (sort String) (fragment Json)) (Result Json)
+  (begin
+    (let-ok data (from-checked (json-as-object snapshot) "invalid snapshot"))
+    (let-ok n (json-number id))
+    (let req (map-put (map-put (map-put (map-put data "id" n)
+      "operation" (json-string "give")) "sort" (json-string sort)) "fragment" fragment))
+    (let-ok reply (observe ".lake/build/bin/editorEdit" (list String) (json-stringify (json-object req)) "0"))
+    (from-tagged (json-parse (field reply 0)))))
+
+(def render () ((doc Json) (expected String)) (Result String)
+  (begin
+    (let-ok revision (from-checked (json-get doc "revision") "missing revision"))
+    (let-ok advanced (equal (json-stringify revision) expected))
+    (let-ok forms (from-checked (json-get doc "forms") "missing forms"))
+    (let-ok rendered (observe ".lake/build/bin/editorEdit" (list String "source") (json-stringify forms) "0"))
+    (let-ok value (json-parse (field rendered 0)))
+    (from-checked (json-as-string value) "invalid source")))
+
+(def increment () () (Result Unit)
+  (begin
+    (let-ok raw (try-read-file "examples/edit-increment.json"))
+    (let-ok snapshot (json-parse raw))
+    (let-ok addition (json-parse "[\"add\",\"x\",\"1\"]"))
+    (let-ok body (give snapshot "0" "expr" addition))
+    (let-ok src (render body "1"))
+    (let-ok expected (try-read-file "examples/increment.risp"))
+    (let-ok matches (equal (string-concat src "") expected))
+    (let-ok checked (observe "target/debug/risp" (list String "check" "-") (string-concat src "") "0"))
+    (ok (print (string-trim src)))))
+
+;; Compose real revisions, then check the resulting program at the kernel
+;; boundary. The splice producer may see k and the future code may see x.
+(def complete () ((ty String) (local String) (outer String) (status String)) (Result Unit)
+  (begin
+    (let-ok raw (try-read-file "draft/staged-goals.json"))
+    (let-ok snapshot (json-parse raw))
+    (let-ok first (give snapshot "0" "type" (json-string ty)))
+    (let-ok second (give first "1" "expr" (json-string local)))
+    (let-ok third (give second "2" "expr" (json-string outer)))
+    (let-ok src (render third "3"))
+    (let-ok checked (observe "target/debug/risp" (list String "check" "-") src status))
+    (ok (unit))))
+
+(def check-all () () (Result Unit)
+  (begin
+    (let-ok inc (increment))
+    (let-ok valid (complete "U32" "x" "k" "0"))
+    (let-ok bad-type (complete "Bool" "x" "k" "1"))
+    (let-ok future (complete "U32" "k" "k" "1"))
+    (let-ok older (complete "U32" "x" "x" "1"))
+    (let-ok bad-term (complete "U32" "x" "#f" "1"))
+    (let-ok source (try-read-file "tools/verify/draft.jsonl"))
+    (let rows (string-split (string-trim source) "\n"))
+    (let-ok count (equal (format-u32 (list-len rows)) "191"))
+    (let-ok all (list-fold rows (ok (unit))
+      (lambda ((prior (Result Unit)) (line String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (match-result (replay (string-concat line ""))
+            (ok finished (ok (unit)))
+            (err reason (err Unit (string-concat reason (string-concat "\n" line)))))))))
+    (ok (print "191 Lean wire and kernel observations and five staged edits passed."))))
+
+(def main () ((args (List String))) (Result Unit)
+  (if (is-zero (list-len args)) (check-all)
+    (if (string-equal (string-join args " ") "increment") (increment)
+      (err Unit "expected increment or no arguments"))))

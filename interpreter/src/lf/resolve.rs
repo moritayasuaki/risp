@@ -81,15 +81,17 @@ impl<'a> Names<'a> {
                 scope.pop();
                 Ok(())
             }
-            ("app", [f, a]) => {
+            ("app" | "cat", [f, a]) => {
                 self.term(f, scope)?;
                 self.term(a, scope)
             }
             (
                 "core" | "by-affine" | "file-writer" | "by-write-file" | "writer-factory"
-                | "by-writer-factory",
+                | "by-writer-factory" | "write-target" | "by-write",
                 [f],
             ) => self.executable(f),
+            ("arg", [n]) => self.term(n, scope),
+            ("str", [s]) if matches!(s.node, Node::String(_)) => Ok(()),
             ("by-run", [f, n, k]) => {
                 self.executable(f)?;
                 numeral(n)?;

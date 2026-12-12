@@ -104,6 +104,13 @@ private def scalarText (op : ScalarOp) (args : List String) : String :=
 private abbrev Emit := StateT Nat (Except String)
 private abbrev Names := String → Option Nat
 
+/-- Resolve the global identity first, then append the type arguments printed by
+the source checker in the caller's generic scope. User names cannot contain `:`. -/
+def rustItem (names : String → Option Nat) (item : String) : Except String String := do
+  let name := IOFront.itemBase item
+  let some id := names name | throw s!"unresolved global {name}"
+  return s!"g{id}" ++ (item.drop name.length).toString
+
 private def callText (abi : ABI) (target : String) (args : List String) : String :=
   target ++ "(" ++ abi.params args "host" ++ ")" ++ (if abi.usesHost then "?" else "")
 
@@ -112,6 +119,7 @@ private structure RenderContext where
   names : Names
   definitions : Module
   locals : List (Nat × Ty)
+  hostReceiver : String
 
 private def fieldTy : Ty → List Nat → Option Ty
   | t, [] => some t
@@ -160,10 +168,10 @@ private def render (ctx : RenderContext) (tail : Option String) : Rust → Emit 
   | .lit (.strings xs) => do return "{ let xs: Vec<String> = " ++ (← literal (.strings xs)) ++ "; xs }"
   | .lit v => StateT.lift (literal v)
   | .fnVal n ty => do
-    let some id := ctx.names n | throw s!"unresolved function value {n}"
+    let target ← StateT.lift (rustItem ctx.names n)
     let i ← get
     set (i+1)
-    let item := if ctx.abi.usesClosures then s!"std::rc::Rc::new(g{id})" else s!"g{id}"
+    let item := if ctx.abi.usesClosures then s!"std::rc::Rc::new({target})" else target
     return "{ " ++ s!"let tmp{i}: {ty} = {item}; tmp{i}" ++ " }"
   | .place id path => StateT.lift (ctx.place id path)
   | .pair a b => do return "(" ++ (← render ctx none a) ++ ", " ++ (← render ctx none b) ++ ")"
@@ -190,7 +198,7 @@ private def renderPlan (ctx : RenderContext) (tail : Option String) (mode : ArgM
   | .scalar op,_,revArgs => pure (scalarText op revArgs.reverse)
   | .host method off,bindings,revArgs => do
     let (rustName,op) := methodNames method
-    let inner := "host." ++ rustName ++ "(" ++ ", ".intercalate revArgs.reverse ++ ")"
+    let inner := ctx.hostReceiver ++ "." ++ rustName ++ "(" ++ ", ".intercalate revArgs.reverse ++ ")"
     let optional := method == .nextLine || method == .envGet
     let call := if off.recover then
       "risp_host::outcome(" ++ inner ++ (if optional then ".map(risp_line_pair)" else "") ++ ")"
@@ -200,8 +208,7 @@ private def renderPlan (ctx : RenderContext) (tail : Option String) (mode : ArgM
     return if bindings.isEmpty then call else "{ " ++ bindings ++ call ++ " }"
   | .call n,_,revArgs => do
     if tail == some n then return "{ next = " ++ rustTuple revArgs.reverse ++ "; continue 'recur }"
-    let some id := ctx.names n | throw s!"unresolved global {n}"
-    return callText ctx.abi s!"g{id}" revArgs.reverse
+    return callText ctx.abi (← StateT.lift (rustItem ctx.names n)) revArgs.reverse
   | .close n ty,_,revArgs => do
     let code ← StateT.lift (ctx.closure n ty revArgs.reverse (← get))
     modify (·+1)
@@ -214,7 +221,14 @@ end
 /-- Render a target expression whose free variables are locals. Unresolved globals
 are rejected, just as they are when rendering a complete function. -/
 def renderLocal (abi : ABI) (locals : List (Nat × Ty)) (body : Rust) : Except String String :=
-  (render ⟨abi, fun _ => none, [], locals⟩ none body).run' 0
+  (render ⟨abi, fun _ => none, [], locals, "host"⟩ none body).run' 0
+
+/-- Ordinary expressions in a CPS module share the global table, host context,
+closure environments and temporary counter with the surrounding control code. -/
+def renderControlOperand (abi : ABI) (m : Module) (names : String → Option Nat)
+    (locals : List (Nat × Ty)) (body : Rust) :
+    StateT Nat (Except String) String :=
+  render ⟨abi, names, m, locals, "host.io"⟩ none body
 
 def prelude := include_str "scalar-prelude.rs"
 def pathGlob := include_str "../../kernel/src/path_glob.rs"
@@ -251,7 +265,7 @@ private def definition (m : Module) (abi : ABI) (names : Names) (p : TargetProgr
   let ps := abi.params args "host: &mut dyn HostIo"
   let looped := abi.usesHost && IOTailLoop.tailCalls f.name d.body
   let tail := if looped then some f.name else none
-  let body ← render ⟨abi, names, m, d.params.zip f.params ++ f.locals⟩ tail d.body
+  let body ← render ⟨abi, names, m, d.params.zip f.params ++ f.locals, "host"⟩ tail d.body
   let value := if abi.usesHost then "Ok(" ++ body ++ ")" else body
   let params := rustTuple (d.params.map fun i => s!"x{i}")
   let value := if looped then "let mut next = " ++ params ++ ";\n    'recur: loop { let " ++
@@ -274,6 +288,7 @@ private structure ScriptEntry where
 
 private def scriptEntry (m : Module) : Except String ScriptEntry := do
   let some f := m.find? (fun f => f.isPublic && f.name == "main") | throw "script needs a public main"
+  unless f.generics.isEmpty do throw "script main must be monomorphic"
   let status := f.result == .word
   unless f.result == .unit || status do throw "script main must return Unit or U32"
   if f.params == [.strings] then return ⟨.vector,status⟩
@@ -312,7 +327,8 @@ theorem script_args_portable {m argv args} (ok : scriptArguments m argv = .ok ar
           simp [Ty.ofVal]
         · simp [scriptArguments,hw,hp,size,bind,Except.bind,throw] at ok
 
-private def scriptWrapper (m : Module) (abi : ABI) (names : Names) : Except String String := do
+def scriptWrapper (m : Module) (abi : ABI) (names : String → Option Nat)
+    (startControl : String := "") : Except String String := do
   let entry ← scriptEntry m
   let some id := names "main" | throw "unresolved script entry"
   let readArgs := "    let args = std::env::args_os().skip(1).map(|arg| arg.into_string().map_err(|_|\n" ++
@@ -332,7 +348,7 @@ private def scriptWrapper (m : Module) (abi : ABI) (names : Names) : Except Stri
   let finish := if entry.returnsStatus then "    Ok((" ++ call ++ ") as u8)\n"
     else "    " ++ call ++ ";\n    Ok(0)\n"
   return "\nfn run() -> std::io::Result<u8> {\n" ++ readArgs ++ (if abi.usesHost then processSetup m "main" else "") ++
-    bindings ++ finish ++ "}\n" ++ include_str "../src/script-main.in"
+    startControl ++ bindings ++ finish ++ "}\n" ++ include_str "../src/script-main.in"
 
 private def wrapper (m : Module) (abi : ABI) (names : Names) (name : String) (args : List Val) :
     Except String String := do

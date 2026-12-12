@@ -1,0 +1,55 @@
+(import "../plan.risp" plan)
+(import "std/test" expect)
+
+(def rejected () ((graph (List (List String))) (target String) (reason String)) (Result Unit)
+  (match-result (plan graph target)
+    (ok steps (err Unit (string-concat "unexpected plan: " (string-join steps ", "))))
+    (err message (expect (string-contains message reason)
+                         (string-concat "unexpected diagnostic: " message)))))
+
+;; Given a diamond and an unrelated task, when building the root, then
+;; visit prerequisites once, in the order the root requested them.
+(def test-shared-prerequisite () () (Result Unit)
+  (begin
+    (let graph (list (List String)
+      (list String "release" "test" "build" "test")
+      (list String "build" "check-2")
+      (list String "check-2")
+      (list String "clean")
+      (list String "test" "check-2")))
+    (let-ok steps (plan graph "release"))
+    (expect (string-equal (string-join steps ",") "check-2,test,build,release")
+            "expected shared check once, test before build, and no clean")))
+
+;; Given a malformed declaration, when planning, then reject it by name.
+(def test-duplicate-task () () (Result Unit)
+  (rejected (list (List String) (list String "check") (list String "check"))
+            "check" "duplicate task check"))
+
+(def test-empty-row () () (Result Unit)
+  (rejected (list (List String) (list String)) "check" "empty task"))
+
+(def test-invalid-names () () (Result Unit)
+  (begin
+    (let-ok blank (rejected (list (List String) (list String "")) "check" "invalid task name: \"\""))
+    (let-ok digit (rejected (list (List String) (list String "2fast")) "check" "invalid task name"))
+    (let-ok upper (rejected (list (List String) (list String "check" "Test")) "check" "invalid task name"))
+    (let-ok path (rejected (list (List String) (list String "check")) "../check" "invalid task name"))
+    (rejected (list (List String)) "check\nrun" "invalid task name: \"check\\nrun\"")))
+
+;; Given a missing task or a cycle, when planning, then identify the cause
+;; before any steps can run, even if the bad edge is in another branch.
+(def test-missing-target () () (Result Unit)
+  (rejected (list (List String)) "deploy" "unknown task deploy"))
+
+(def test-missing-dependency () () (Result Unit)
+  (rejected (list (List String) (list String "check") (list String "build" "compile"))
+            "check" "unknown task compile"))
+
+(def test-cycle () () (Result Unit)
+  (rejected (list (List String) (list String "a" "b") (list String "b" "a"))
+            "a" "a -> b -> a"))
+
+(def test-self-dependency () () (Result Unit)
+  (rejected (list (List String) (list String "build" "build"))
+            "build" "build -> build"))
