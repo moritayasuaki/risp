@@ -1,0 +1,198 @@
+;; Split quotients in ordinary LF. Supply a projection mk : A -> Q and
+;; a representative repr : Q -> A. Each theorem lists the laws it uses.
+;; There is no global operation that chooses a representative.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; When related inputs normalize to the same representative, their
+    ;; projections are equal by the section law mk (repr q) = q.
+    (invoke theorem (symbol Quot-sound)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (repr (Pi (q (El Q)) (El A)))
+         (mk-repr (Pi (q (El Q)) (Holds (apps Eq Q (app mk (app repr q)) q))))
+         (canonical (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps Eq A (app repr (app mk x)) (app repr (app mk y))))))))
+         (x (El A))
+         (y (El A))
+         (h (Holds (apps R x y)))))
+      (quote (Holds (apps Eq Q (app mk x) (app mk y))))
+      (quote
+        ((intro A R Q mk repr mk-repr canonical x y h)
+         (rw (rev mk-repr (app mk x)) (rev mk-repr (app mk y)))
+         (apply eq-congr A Q mk)
+         (exact (apps canonical x y h)))))
+
+    ;; Prove P on every projection, then transport along the section law.
+    (invoke theorem (symbol Quot-ind)
+      (quote
+        ((A Sort)
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (repr (Pi (q (El Q)) (El A)))
+         (mk-repr (Pi (q (El Q)) (Holds (apps Eq Q (app mk (app repr q)) q))))
+         (P (Pi (q (El Q)) Prop))
+         (step (Pi (x (El A)) (Holds (app P (app mk x)))))
+         (q (El Q))))
+      (quote (Holds (app P q)))
+      (quote
+        ((intro A Q mk repr mk-repr P step q)
+         (exact (apps eq-subst Q (app mk (app repr q)) q P
+           (app mk-repr q) (app step (app repr q)))))))
+
+    ;; Evaluate on the supplied representative. Respectfulness is required
+    ;; at construction and used in the computation theorem below.
+    (invoke define (symbol Quot-lift)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (repr (Pi (q (El Q)) (El A)))
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (respects (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps Eq B (app f x) (app f y)))))))
+         (q (El Q))))
+      (quote (El B))
+      (quote (app f (app repr q))))
+
+    (invoke theorem (symbol Quot-lift-mk)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (repr (Pi (q (El Q)) (El A)))
+         (repr-mk (Pi (x (El A)) (Holds (apps R (app repr (app mk x)) x))))
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (respects (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps Eq B (app f x) (app f y)))))))
+         (x (El A))))
+      (quote
+        (Holds (apps Eq B (apps Quot-lift A R Q repr B f respects (app mk x))
+          (app f x))))
+      (quote
+        ((intro A R Q mk repr repr-mk B f respects x)
+         (exact (apps respects (app repr (app mk x)) x (app repr-mk x))))))
+
+    ;; Uniqueness is pointwise and needs no function extensionality.
+    (invoke theorem (symbol Quot-lift-unique)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (repr (Pi (q (El Q)) (El A)))
+         (mk-repr (Pi (q (El Q)) (Holds (apps Eq Q (app mk (app repr q)) q))))
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (respects (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps Eq B (app f x) (app f y)))))))
+         (g (Pi (q (El Q)) (El B)))
+         (agrees (Pi (x (El A)) (Holds (apps Eq B (app g (app mk x)) (app f x)))))
+         (q (El Q))))
+      (quote (Holds (apps Eq B (app g q) (apps Quot-lift A R Q repr B f respects q))))
+      (quote
+        ((intro A R Q mk repr mk-repr B f respects g agrees q)
+         (apply eq-trans _ _ (app g (app mk (app repr q))))
+           (apply eq-symm)
+           (apply eq-congr Q)
+           (exact (app mk-repr q))
+         (exact (app agrees (app repr q))))))
+
+    ;; A relation-preserving f induces a map to any target projection
+    ;; mkB : B -> T identifying S-related elements.
+    (invoke define (symbol Quot-map)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (repr (Pi (q (El Q)) (El A)))
+         (B Sort)
+         (S (Pi (x (El B)) (Pi (y (El B)) Prop)))
+         (T Sort)
+         (mkB (Pi (x (El B)) (El T)))
+         (soundB (Pi (x (El B)) (Pi (y (El B)) (Pi (h (Holds (apps S x y)))
+               (Holds (apps Eq T (app mkB x) (app mkB y)))))))
+         (f (Pi (x (El A)) (El B)))
+         (preserves (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps S (app f x) (app f y)))))))))
+      (quote (Pi (q (El Q)) (El T)))
+      (quote
+        (apps Quot-lift A R Q repr T (lam x (app mkB (app f x)))
+          (lam x (lam y (lam h
+            (apps soundB (app f x) (app f y) (apps preserves x y h))))))))
+
+    (invoke theorem (symbol Quot-map-mk)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (repr (Pi (q (El Q)) (El A)))
+         (repr-mk (Pi (x (El A)) (Holds (apps R (app repr (app mk x)) x))))
+         (B Sort)
+         (S (Pi (x (El B)) (Pi (y (El B)) Prop)))
+         (T Sort)
+         (mkB (Pi (x (El B)) (El T)))
+         (soundB (Pi (x (El B)) (Pi (y (El B)) (Pi (h (Holds (apps S x y)))
+               (Holds (apps Eq T (app mkB x) (app mkB y)))))))
+         (f (Pi (x (El A)) (El B)))
+         (preserves (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps R x y)))
+               (Holds (apps S (app f x) (app f y)))))))
+         (x (El A))))
+      (quote
+        (Holds (apps Eq T
+          (apps Quot-map A R Q repr B S T mkB soundB f preserves (app mk x))
+          (app mkB (app f x)))))
+      (quote
+        ((intro A R Q mk repr repr-mk B S T mkB soundB f preserves x)
+         (exact (apps Quot-lift-mk A R Q mk repr repr-mk T
+           (lam a (app mkB (app f a)))
+           (lam a (lam b (lam h
+             (apps soundB (app f a) (app f b) (apps preserves a b h)))))
+           x)))))
+
+    ;; Equality of observations under f defines a relation on A.
+    (invoke define (symbol Quot-kernel)
+      (quote ((A Sort) (B Sort) (f (Pi (x (El A)) (El B))) (x (El A)) (y (El A))))
+      (quote Prop)
+      (quote (apps Eq B (app f x) (app f y))))
+
+    ;; Assume mk identifies related elements and f factors through mk.
+    ;; The converse follows by applying the factor to equal projections.
+    ;; This direction needs no representative function.
+    (invoke theorem (symbol Quot-kernel-iff)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (Q Sort)
+         (mk (Pi (x (El A)) (El Q)))
+         (sound (Pi (x (El A)) (Pi (y (El A))
+               (Pi (h (Holds (apps Quot-kernel A B f x y)))
+                 (Holds (apps Eq Q (app mk x) (app mk y)))))))
+         (descended (Pi (q (El Q)) (El B)))
+         (computes (Pi (x (El A))
+               (Holds (apps Eq B (app descended (app mk x)) (app f x)))))
+         (x (El A))
+         (y (El A))))
+      (quote
+        (Holds (apps Iff (apps Eq Q (app mk x) (app mk y))
+          (apps Eq B (app f x) (app f y)))))
+      (quote
+        ((intro A B f Q mk sound descended computes x y)
+         (apply iff-intro)
+           (intro same)
+           (have observed from (apps eq-congr Q B descended (app mk x) (app mk y) same))
+           (rw-at observed computes computes)
+           (exact observed)
+           (intro equal)
+           (exact (apps sound x y equal)))))))

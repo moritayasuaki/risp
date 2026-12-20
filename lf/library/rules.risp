@@ -1,0 +1,54 @@
+;; The object logic assumed by the rest of the library. Load after core.risp.
+;; The first five constants form propositions. The remaining rules
+;; introduce or eliminate their proofs. LF checks each rule's type.
+(export rules)
+
+(def rules () () (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (rule False Prop)))
+    (ok (quote (rule Imp (Pi (p Prop) (Pi (q Prop) Prop)))))
+    (ok (quote (rule And (Pi (p Prop) (Pi (q Prop) Prop)))))
+    (ok (quote (rule Or  (Pi (p Prop) (Pi (q Prop) Prop)))))
+    (ok (quote (rule Eq  (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A)) Prop))))))
+
+    (ok (quote (rule false-elim
+        (Pi (p Prop) (Pi (h (Holds False)) (Holds p))))))
+
+    ;; Use Imp when an implication is itself an argument to a connective.
+    (ok (quote (rule imp-intro
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (f (Pi (hp (Holds p)) (Holds q))) (Holds (app (app Imp p) q))))))))
+    (ok (quote (rule imp-elim
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (h (Holds (app (app Imp p) q))) (Pi (hp (Holds p)) (Holds q))))))))
+
+    (ok (quote (rule and-intro
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (hp (Holds p)) (Pi (hq (Holds q)) (Holds (app (app And p) q)))))))))
+    (ok (quote (rule and-left
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (h (Holds (app (app And p) q))) (Holds p)))))))
+    (ok (quote (rule and-right
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (h (Holds (app (app And p) q))) (Holds q)))))))
+
+    (ok (quote (rule or-left
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (hp (Holds p)) (Holds (app (app Or p) q))))))))
+    (ok (quote (rule or-right
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (hq (Holds q)) (Holds (app (app Or p) q))))))))
+    (ok (quote (rule or-elim
+        (Pi (p Prop) (Pi (q Prop) (Pi (r Prop)
+          (Pi (h (Holds (app (app Or p) q)))
+          (Pi (f (Pi (hp (Holds p)) (Holds r)))
+          (Pi (g (Pi (hq (Holds q)) (Holds r))) (Holds r))))))))))
+
+    ;; Equality has just reflexivity and substitution along a predicate.
+    (ok (quote (rule eq-refl
+        (Pi (A Sort) (Pi (x (El A)) (Holds (app (app (app Eq A) x) x)))))))
+    (ok (quote (rule eq-subst
+        (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A))
+          (Pi (P (Pi (z (El A)) Prop))
+          (Pi (e (Holds (app (app (app Eq A) x) y)))
+          (Pi (hx (Holds (app P x))) (Holds (app P y)))))))))))))

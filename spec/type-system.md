@@ -66,12 +66,12 @@ The first command prints `(word 3)`. The second reports a static error at the as
 risp effects examples/callback-rows.risp send-line
 risp effects examples/factory-io.risp writer
 risp effects examples/factory-io.risp writer --stage 1
-risp prove lf/file-write.risp lf/file-write.lf
+RISP=risp risp lf/contracts/file-write.risp
 ```
 
 The first row is `(read-line (row 0))`. Calling `send-line` adds the effects of the actual callback in parameter position 0. The next two rows are `(eprint)` for creating a writer and `(write-file)` for invoking it. The closure keeps the path supplied at creation.
 
-An effect row is an upper bound. It leaves the request arguments, count, order and success open. Swapping `path` and `text` still type-checks and preserves that row. The last command checks stronger claims for [two custom writers](../lf/file-write.risp). For example, [the contract](../lf/file-write.lf) for `save-note` specifies the path as the directory, a slash and the name, and the payload as the prefix `"note: "` followed by the text. The rule checks a supported body shape for every input. A host may still deny the request or report a write failure. Use [restricted execution](restricted-scripts.md) to enforce file grants.
+An effect row is an upper bound. It leaves the request arguments, count, order and success open. Swapping `path` and `text` still type-checks and preserves that row. The last command checks stronger claims for [two custom writers](../lf/file-write.risp). For example, [the contract](../lf/contracts/file-write.risp) for `save-note` specifies the path as the directory, a slash and the name, and the payload as the prefix `"note: "` followed by the text. The rule checks a supported body shape for every input. A host may still deny the request or report a write failure. Use [restricted execution](restricted-scripts.md) to enforce file grants.
 
 ### Control, staging and scripts
 

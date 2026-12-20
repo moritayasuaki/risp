@@ -1,0 +1,51 @@
+(import "../examples/ready.risp" (proof as ready-proof))
+(import "../stage.risp" stage-theorems stage-datatypes stage-inductives)
+(import "../proof.risp" proof-audit)
+(import "../rules.risp" rules)
+(import "std/test" expect)
+
+;; A serving, non-draining endpoint with TLS disabled is ready for
+;; either certificate flag. Use the imported contract as a lemma.
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol ready-without-tls)
+      (quote ((cert (El Flag))))
+      (quote (Holds (apps Eq Decision (apps ready Flag-off Flag-on Flag-off cert)
+        (app Decision-ok Flag-on))))
+      (quote
+        ((intro cert)
+         (apply iff-backward _ (apps And (apps Eq Flag Flag-off Flag-off)
+           (apps And (apps Eq Flag Flag-on Flag-on)
+             (apps Or (apps Eq Flag Flag-off Flag-off) (apps Eq Flag cert Flag-on)))))
+           (apply ready_contract)
+           (apply and-intro)
+             (rfl)
+             (apply and-intro)
+               (rfl)
+               (apply or-left)
+               (rfl))))))
+
+(def test-use-imported-contract () () (Result Unit)
+  (begin
+    (let-ok ready (ready-proof))
+    (let-ok client (stage-theorems "lf/library/tests/staged_examples.risp"))
+    (let-ok audit (proof-audit (list (Pair String Json) ready client) #f #f))
+    (let-ok deps (from-checked (json-get audit "ready-without-tls") "missing client proof"))
+    (expect (string-contains (json-stringify deps) "_dFstInj") "lost ready_contract dependencies")))
+
+;; Even the actual core rules must be rejected through a data producer.
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (rules))
+
+(def test-data-loader-excludes-rules () () (Result Unit)
+  (match-result (stage-datatypes "lf/library/tests/staged_examples.risp")
+    (ok _ (err Unit "accepted rules from a data producer"))
+    (err why (expect (string-contains why "expected a data declaration") why))))
+
+(def test-mutual-requires-data-loader () () (Result Unit)
+  (match-result (stage-inductives "lf/library/examples/mutual.risp")
+    (ok _ (err Unit "accepted mutual recursion through the single inductive loader"))
+    (err why (expect (string-contains why "expected an inductive or theorem declaration") why))))

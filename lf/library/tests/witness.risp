@@ -1,0 +1,99 @@
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "../tactic/syntax.risp" items)
+(import "../proof.risp" check-proofs check-standard)
+(import "../standard.risp" standard-module)
+(import "../tactic/proof.risp" prove-by)
+(import "std/test" expect)
+
+(def source () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/witness.risp" name))
+
+(def witness-proofs () () Datum
+  (quote (
+    ;; A witness can be an application. The predicate specializes to it.
+    (theorem image (Pi (A Sort) (Pi (f (Pi (x (El A)) (El A))) (Pi (a (El A))
+      (Holds (apps Exists A (lam y (apps Eq A y (app f a))))))))
+      (by (intro A f a) (exists (app f a)) (rfl)))
+    (theorem forget-membership (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+      (Pi (xs (El (app List A))) (Pi (h (Holds (apps List-some A P xs)))
+      (Holds (apps Exists A P))))))
+      (by (intro A P xs h) (obtain h) (intro x m hx) (exists x) (exact hx)))
+    ;; The bounded witness needs membership before the predicate.
+    (theorem retain-member (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+      (Pi (xs (El (app List A)))
+      (Pi (h (Holds (apps Exists A (lam y (apps And (apps List-mem A y xs) (app P y))))))
+      (Holds (apps List-some A P xs))))))
+      (by (intro A P xs h) (obtain h) (intro x both) (obtain both) (intro m hx)
+        (exists x) (exact m) (exact hx))))))
+
+(def test-witness-introduction-and-elimination () () (Result Unit)
+  (begin
+    (let-ok src (source "witness-proofs"))
+    (let-ok search (standard-module "search"))
+    (check-standard (list (Pair String Json) search (pair "witness.risp" src)))))
+
+(def either-branch () () Datum
+  (quote (
+    (theorem either (Pi (p Prop) (Pi (q Prop) (Pi (h (Holds (apps Or p q)))
+      (Holds (apps Or q p)))))
+      (by (intro p q h) (obtain h)
+        (intro part) (apply or-right) (exact part)
+        (intro part) (apply or-left) (exact part))))))
+
+(def test-obtain-or-has-separate-branches () () (Result Unit)
+  (begin
+    (let-ok src (source "either-branch"))
+    (check-proofs (list (Pair String Json) (pair "either.risp" src)))))
+
+(def wrong-witness () () Datum
+  (quote (
+    (theorem wrong (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A))
+      (Holds (apps Exists A (lam z (apps Eq A z x)))))))
+      (by (intro A x y) (exists y) (exact (apps eq-refl A x)))))))
+
+(def test-witness-evidence-checked-at-selected-value () () (Result Unit)
+  (begin
+    (let-ok src (source "wrong-witness"))
+    (match-result (check-standard (list (Pair String Json) (pair "wrong.risp" src)))
+      (ok _ (err Unit "accepted evidence for the wrong witness"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))
+
+(def missing-argument () () Datum
+  (quote ((Holds True) ((exists)))))
+
+(def implicit-witness () () Datum
+  (quote ((Holds True) ((exists _)))))
+
+(def non-existential () () Datum
+  (quote ((Holds True) ((exists x)))))
+
+(def extra-argument () () Datum
+  (quote ((Holds True) ((obtain a b)))))
+
+(def unknown-hypothesis () () Datum
+  (quote ((Holds True) ((obtain missing)))))
+
+(def sort-hypothesis () () Datum
+  (quote ((Pi (A Sort) (Holds True)) ((intro A) (obtain A)))))
+
+(def unsupported-hypothesis () () Datum
+  (quote ((Pi (h (Holds True)) (Holds True)) ((intro h) (obtain h)))))
+
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok trial (stage-terms "lf/library/tests/witness.risp" name))
+    (let goal (list-get-or trial 0 (json-null)))
+    (let script (items (list-get-or trial 1 (json-null))))
+    (match-result (prove-by (map-empty Json) goal script)
+      (ok _ (err Unit "accepted malformed witness tactic"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-witness-diagnostics () () (Result Unit)
+  (begin
+    (let-ok missing (reject "missing-argument" "exists expects one argument"))
+    (let-ok hole (reject "implicit-witness" "explicit witness"))
+    (let-ok goal (reject "non-existential" "Exists or List-some goal"))
+    (let-ok extra (reject "extra-argument" "obtain expects one argument"))
+    (let-ok unknown (reject "unknown-hypothesis" "named local hypothesis"))
+    (let-ok value (reject "sort-hypothesis" "Holds hypothesis"))
+    (reject "unsupported-hypothesis" "List-some, And or Or")))

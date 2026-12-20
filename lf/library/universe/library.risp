@@ -1,0 +1,180 @@
+;; Each named input carries a single universe block. Tactics suggest
+;; terms and verify checks the statements and terms in a closed signature.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "../tactic/syntax.risp" atom items head tail reference-key copy-map)
+(import "../data/terms.risp" join-args)
+(import "../tree.risp" validate-tree)
+(import "../tactic/proof.risp" prove-by)
+(import "../tactic/match.risp" substitute)
+(import "kernel.risp" verify)
+(import "data.risp" declare-data)
+(import "derived.risp" constructors)
+(import "std/test" expect)
+(export check-universes universe-terms universe-source replay-universes universe-audit)
+
+;; Give apply the surface type of each explicitly instantiated lemma.
+;; This is only a matching hint. The kernel specializes the checked
+;; type and value of every reference independently of these hints.
+(def tactic-context () ((globals (Map Json)) (steps (List Json))) (Result (Map Json))
+  (begin
+    (let-mut bare (map-empty Json))
+    (for-each name (map-keys globals)
+      (begin
+        (let fields (items (map-get-or globals name (json-null))))
+        (let params (items (list-get-or fields 0 (json-null))))
+        (assign-root bare (if (is-zero (list-len params))
+          (map-put bare name (list-get-or fields 3 (json-null))) bare))
+        (unit)))
+    (let induction (list-filter (items (json-array steps))
+      (lambda ((step Json)) Bool (string-equal (head step) "induction"))))
+    (let initial (map-put bare "universe globals"
+      (if (is-zero (list-len induction)) (json-null) (json-object globals))))
+    (list-fold steps (ok initial)
+      (lambda ((prior (Result (Map Json))) (step Json)) (Result (Map Json))
+        (begin
+          (let-ok ctx prior)
+          (let fields (items step))
+          (let reference (list-get-or fields 1 (json-null)))
+          (if (if (string-equal (atom (list-get-or fields 0 (json-null))) "apply")
+                (string-equal (head (list-get-or fields 1 (json-null))) "inst") #f)
+            (begin
+              (let args (items reference))
+              (let name (atom (list-get-or args 1 (json-null))))
+              (let-ok known (expect (map-has globals name) (string-concat "unknown lemma " name)))
+              (let parts (items (map-get-or globals name (json-null))))
+              (let params (items (list-get-or parts 0 (json-null))))
+              (let-ok arity (expect (lex-equal (list-len args) (add (list-len params) 2))
+                (string-concat "wrong number of universe arguments for " name)))
+              (let levels (list-fold params (map-empty Json)
+                (lambda ((acc (Map Json)) (param Json)) (Map Json)
+                  (begin
+                    (let arg (list-get-or args (add 2 (map-len acc)) (json-null)))
+                    (map-put acc (atom param) arg)))))
+              (let key (reference-key (list-get-or fields 1 (json-null))))
+              (ok (map-put ctx key (substitute (list-get-or parts 3 (json-null)) levels))))
+            (ok ctx)))))))
+
+(def declaration () ((globals (Map Json)) (fields (List Json)) (replay Bool))
+    (Result (Pair Json Json))
+  (begin
+    (let-ok shape (expect (if (lex-equal (list-len fields) 5)
+      (string-equal (atom (list-get-or fields 0 (json-null))) "theorem") #f)
+      "expected a structure, inductive or (theorem name (levels ...) type proof)"))
+    (let-ok levels (expect (string-equal (head (list-get-or fields 2 (json-null))) "levels")
+      "expected an explicit (levels ...) binder"))
+    (let-ok proof (if (string-equal (head (list-get-or fields 4 (json-null))) "by")
+      (if replay (err Json "replay requires proof terms")
+        (begin
+          (let steps (tail (list-get-or fields 4 (json-null))))
+          (let-ok ctx (tactic-context (copy-map (json-object globals)) (items (json-array steps))))
+          (let context (map-put ctx "universe levels" (list-get-or fields 2 (json-null))))
+          (prove-by context (list-get-or fields 3 (json-null)) steps)))
+      (ok (list-get-or fields 4 (json-null)))))
+    (let body (list Json proof))
+    (let-ok entry (verify globals (atom (list-get-or fields 1 (json-null)))
+      (tail (list-get-or fields 2 (json-null))) (list-get-or fields 3 (json-null))
+      (list-get-or body 0 (json-null))))
+    (ok (pair entry (json-array (list Json (json-string "theorem")
+      (list-get-or fields 1 (json-null)) (list-get-or fields 2 (json-null))
+      (list-get-or fields 3 (json-null)) (list-get-or body 0 (json-null))))))))
+
+(def data-kind () ((tag String)) Bool
+  (if (string-equal tag "structure") #t (string-equal tag "inductive")))
+
+;; Keep datatype declarations in the certificate. Replay revalidates them
+;; and reconstructs their constants instead of accepting a saved signature.
+(def add-declaration () ((globals (Map Json)) (row (List Json)) (replay Bool))
+    (Result (Pair (Map Json) Json))
+  (if (data-kind (atom (list-get-or row 0 (json-null))))
+    (begin
+      (let-ok extended (declare-data globals (json-array row)))
+      (ok (pair extended (json-array row))))
+    (begin
+      (let name (atom (list-get-or row 1 (json-null))))
+      (let-ok result (declaration (copy-map (json-object globals)) row replay))
+      (ok (pair (map-put globals name (field result 0)) (field result 1))))))
+
+(def check-block () ((state (Pair (Map Json) (List Json))) (block Json) (replay Bool))
+    (Result (Pair (Map Json) (List Json)))
+  (begin
+    (let fields (items block))
+    (let-ok syntax (validate-tree (json-array fields)))
+    (let-ok valid (expect (if (string-equal (atom (list-get-or fields 0 (json-null))) "universes")
+      (i64-gt (u32-to-i64 (list-len fields)) +1) #f) "expected a nonempty (universes ...) block"))
+    (list-fold (tail (json-array fields)) (ok state)
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok acc prior)
+          (let row (items decl))
+          (let name (atom (list-get-or row 1 (json-null))))
+          (match-result (add-declaration (field acc 0) row replay)
+            (ok result (ok (pair (field result 0) (list-push (field acc 1) (field result 1)))))
+            (err why (err (Pair (Map Json) (List Json)) (string-join (list String name why) " ")))))))))
+
+(def universe-terms () ((files (List (Pair String Json))) (replay Bool)) (Result (List Json))
+  (begin
+    (let-ok any (expect (if (is-zero (list-len files)) #f #t) "expected a universe proof file"))
+    (let-ok final (list-fold files (ok (pair (map-empty Json) (list Json)))
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (file (Pair String Json)))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok acc prior)
+          (match-result (check-block acc (field file 1) replay)
+            (ok next (ok next))
+            (err why (err (Pair (Map Json) (List Json))
+              (string-join (list String (field file 0) why) " "))))))))
+    (ok (field final 1))))
+
+(def check-universes () ((files (List (Pair String Json)))) (Result Unit)
+  (begin (let-ok checked (universe-terms files #f)) (ok (unit))))
+
+;; Distinguish the primitive computation rules from the ordinary checked
+;; theorems generated for each declaration.
+(def data-report () ((fields (List Json)) (info (Map Json))) Json
+  (begin
+    (let id (atom (list-get-or fields 1 (json-null))))
+    (let kind (map-put info "kind" (list-get-or fields 0 (json-null))))
+    (let sort (map-put kind "universe" (list-get-or fields 4 (json-null))))
+    (let generated (list Json (json-string (string-concat id "-ind"))
+      (json-string (string-concat id "-fold"))))
+    (let base (list Json (json-string id) (json-string (string-concat id "-rec"))))
+    (let initial (if (string-equal (atom (list-get-or fields 0 (json-null))) "structure")
+      (list-push base (json-string (string-concat id "-mk"))) base))
+    (let prefix (string-concat id "-"))
+    (let primitives (list-fold (constructors (json-array fields)) initial
+      (lambda ((acc (List Json)) (member Json)) (List Json)
+        (list-push acc (json-string (string-concat prefix (head member)))))))
+    (let names (map-put sort "primitives" (json-array primitives)))
+    (let source (map-put names "source" (json-array fields)))
+    (json-object (map-put source "derived" (json-array generated)))))
+
+(def report () ((decl Json)) Json
+  (begin
+    (let fields (items decl))
+    (let name (map-put (map-empty Json) "name" (list-get-or fields 1 (json-null))))
+    (let params (map-put name "levels" (json-array (tail (list-get-or fields 2 (json-null))))))
+    (if (data-kind (atom (list-get-or fields 0 (json-null))))
+      (data-report fields params)
+      (json-object (map-put params "type" (list-get-or fields 3 (json-null)))))))
+
+;; Replace tactics with checked proof terms without flattening the tree.
+(def universe-source () ((files (List (Pair String Json)))) (Result Json)
+  (begin
+    (let-ok terms (universe-terms files #f))
+    (ok (json-array (join-args (list Json (json-string "universes")) terms)))))
+
+(def replay-universes () ((block Json)) (Result Unit)
+  (begin
+    (let-ok checked (universe-terms (list (Pair String Json) (pair "replay" block)) #t))
+    (ok (unit))))
+
+(def universe-audit () ((files (List (Pair String Json)))) (Result Json)
+  (begin
+    (let-ok terms (universe-terms files #f))
+    (let proofs (list-filter (items (json-array terms))
+      (lambda ((node Json)) Bool (string-equal (head node) "theorem"))))
+    (let types (list-filter terms (lambda ((node Json)) Bool (data-kind (head node)))))
+    (let data (map-put (map-empty Json) "theorems" (json-array (list-map proofs (fn-val report)))))
+    (let all (map-put data "datatypes" (json-array (list-map types (fn-val report)))))
+    (ok (json-object (map-put all "rules" (json-array (list Json)))))))

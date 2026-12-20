@@ -1,0 +1,135 @@
+;; Check by the LF substitution principle, without generating any rules.
+;; A proof of P may be used as a parameter h : P in a later derivation.
+;; Only after the native checker accepts that derivation do we remember
+;; its type. Substitution of the earlier evidence discharges the parameter.
+(import "audit.risp" declarations allowed-rules references)
+(import "tactic/syntax.risp" atom items head telescope copy-map)
+(import "tree.risp" lf-block contains-term)
+(import "data/terms.risp" pis lams theorem apps)
+(import "std/test" expect)
+(export check-modules)
+
+;; Proofs are opaque across declarations. Keep all computational definitions
+;; transparent. Their bodies and all types must be independent of proofs.
+(def obligation () ((name String) (ty Json) (body Json) (proved (Map Json))) (Result Json)
+  (begin
+    (let terms (list Json ty body))
+    (let signature (references (list-get-or terms 0 (json-null)) #t (map-empty Json) (map-empty Bool)))
+    (let deps (references (list-get-or terms 1 (json-null)) #f (map-empty Json) (map-empty Bool)))
+    (let-mut names (list String))
+    (let-mut bindings (list (Pair String Json)))
+    (let known (copy-map (json-object proved)))
+    (let-ok closed (list-fold (map-keys signature) (ok (unit))
+      (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (if (map-has known id) #f #t)
+            (string-concat "modular signature depends on proof " id))))))
+    (for-each id (map-keys deps)
+      (if (map-has proved id)
+        (begin
+          (assign-root names (list-push names (string-concat id "")))
+          (assign-root bindings (list-push bindings (pair (string-concat id "")
+            (map-get-or proved id (json-null)))))
+          (unit))
+        (unit)))
+    (ok (theorem name (pis bindings (list-get-or terms 0 (json-null)))
+      (lams names (list-get-or terms 1 (json-null)))))))
+
+;; Conversion can exhaust the native budget when a proof repeatedly
+;; mentions a large definition without using its body. Split such a proof
+;; into a generalization and a specialization, keeping the entire original
+;; definition prefix in BOTH checks. Only theorem definitions are eligible.
+(def unused-name () ((name String) (blocks (List Json))) String
+  (if (contains-term (json-array blocks) (json-string (string-concat name "")))
+    (unused-name (string-concat name "_") blocks) name))
+
+(def check-abstracted () ((name String) (prefix (List Json)) (task Json)
+    (verify (Fn (String (List Json)) (Result Unit)))) (Result Unit)
+  (begin
+    (let decl (items task))
+    (let signature (references (list-get-or decl 2 (json-null)) #t (map-empty Json) (map-empty Bool)))
+    (let used (references (list-get-or decl 3 (json-null)) #f (map-empty Json) signature))
+    (let-mut names (list String))
+    (let-mut args (list Json))
+    (let-mut params (list (Pair String Json)))
+    ;; Preserve declaration order because later types can use earlier
+    ;; definitions. Local parameters shadow their transparent counterparts.
+    (for-each block (items (json-array prefix))
+      (begin
+        ;; The prefix consists of checked single-declaration blocks.
+        (let row (items (list-get-or (items block) 1 (json-null))))
+        (let id (atom (list-get-or row 1 (json-null))))
+        (if (if (string-equal (atom (list-get-or row 0 (json-null))) "theorem")
+              (map-has used id) #f)
+          (begin
+            (assign-root names (list-push names (string-concat id "")))
+            (assign-root args (list-push args (json-string id)))
+            (assign-root params (list-push params (pair id (list-get-or row 2 (json-null)))))
+            (unit))
+          (unit))))
+    (let general-type (items (pis params (list-get-or decl 2 (json-null)))))
+    (let general (lf-block (theorem (string-concat name "") (json-array general-type)
+      (lams names (list-get-or decl 3 (json-null))))))
+    (let-ok verified (invoke verify (string-concat name "") (list-push (items (json-array prefix)) general)))
+    ;; Import exactly the generalization just checked. The second proof
+    ;; must recover the original obligation at the actual definitions.
+    (let h (unused-name "_general" (list-push (items (json-array prefix)) (json-array decl))))
+    (let ty (pis (list (Pair String Json) (pair (string-concat h "") (json-array general-type)))
+      (list-get-or decl 2 (json-null))))
+    (let body (lams (list String (string-concat h "")) (apps (json-string h) args)))
+    (let special (lf-block (theorem (string-concat name "") ty body)))
+    (invoke verify name (list-push prefix special))))
+
+(def check-obligation () ((name String) (prefix (List Json)) (task Json)
+    (verify (Fn (String (List Json)) (Result Unit)))) (Result Unit)
+  (begin
+    (let pending (list Json task))
+    (let input (list-push (items (json-array prefix)) (lf-block (list-get-or pending 0 (json-null)))))
+    (match-result (invoke verify (string-concat name "") input)
+      (ok _ (ok (unit)))
+      (err why
+        (if (string-contains why " Limit Limit(proof): LF checking or conversion budget exhausted")
+          (check-abstracted name prefix (list-get-or pending 0 (json-null)) verify)
+          (err Unit why))))))
+
+;; No other proofs are in the child's signature. Missing or circular uses
+;; fail name resolution. In particular, the input cannot supply an import
+;; list or a replacement type for an earlier theorem.
+(def check-modules () ((source (List Json)) (trusted (List Json))
+    (verify (Fn (String (List Json)) (Result Unit)))) (Result Unit)
+  (begin
+    (let-ok rows (declarations source))
+    (let-ok allowed (allowed-rules (items (json-array rows)) trusted))
+    (let-mut prefix (list Json))
+    (let-mut proved (map-empty Json))
+    (let-mut trailing #f)
+    (let-mut failure "")
+    (for-each decl (items (json-array rows))
+      (if (string-equal failure "")
+        (begin
+          (let raw (json-as-array decl))
+          (let row (field raw 1))
+          (let name (atom (list-get-or row 1 (json-null))))
+          (let split (telescope (list-get-or row 2 (json-null)) (list Json)))
+          (let proof (if (string-equal (atom (list-get-or row 0 (json-null))) "theorem")
+            (string-equal (head (field split 1)) "Holds") #f))
+          (assign-root trailing (if proof #f #t))
+          (if proof
+            (begin
+              (let verdict (begin
+                (let-ok task (obligation (string-concat name "") (list-get-or row 2 (json-null))
+                  (list-get-or row 3 (json-null)) (copy-map (json-object proved))))
+                (check-obligation (string-concat name "") (items (json-array prefix)) task verify)))
+              (match-result verdict
+                (ok _ (begin
+                  (assign-root proved (map-put proved name (list-get-or row 2 (json-null))))
+                  (unit)))
+                (err reason (begin (assign-root failure reason) (unit)))))
+            (begin
+              (assign-root prefix (list-push prefix (lf-block decl)))
+              (unit))))
+        (unit)))
+    (let-ok completed (if (string-equal failure "") (ok (unit)) (err Unit failure)))
+    (let-ok last (if trailing (invoke verify "definitions" prefix) (ok (unit))))
+    (ok (unit))))

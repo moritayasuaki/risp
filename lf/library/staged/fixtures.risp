@@ -1,0 +1,7 @@
+;; Tests can construct intentionally malformed input. The checker under
+;; test, not the staged constructor, decides which declarations are legal.
+(staged 1
+  (base)
+  (emit make-input (Symbol Datum) Datum
+    (code ((tag Symbol) (entries Datum)) Datum
+      (cons (symbol->datum tag) entries))))

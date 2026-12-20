@@ -1,0 +1,88 @@
+(import "../proof.risp" check-proofs)
+(import "../tactic/rewrite.risp" rewrite-hypothesis)
+(import "../tactic/syntax.risp" items)
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "std/test" expect)
+
+(def check () ((name String)) (Result Unit)
+  (begin
+    (let-ok proof (stage-native-input "lf/library/tests/hypothesis.risp" name))
+    (check-proofs (list (Pair String Json) (pair "hypothesis.risp" proof)))))
+
+;; Rewrite both ways, then use the new equality as a rewrite lemma.
+(def rewrite-chain () () Datum
+  (quote (
+    (theorem chain (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (z (El A)) (Pi (w (El A))
+      (Pi (xy (Holds (apps Eq A x y))) (Pi (zy (Holds (apps Eq A z y)))
+      (Pi (h (Holds (apps Eq A x w))) (Pi (pw (Holds (app P w))) (Holds (app P z))))))))))))
+      (by (intro A P x y z w xy zy h pw) (rw-at h xy (rev zy)) (rw h) (exact pw))))))
+
+(def test-rw-at-chain () () (Result Unit)
+  (check "rewrite-chain"))
+
+;; Rebinding h applies only to the current branch. The second branch
+;; needs h at its original type.
+(def local-scope () () Datum
+  (quote (
+    (theorem scope (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (e (Holds (apps Eq A x y)))
+      (Pi (h (Holds (app P x))) (Holds (apps And (app P y) (app P x)))))))))
+      (by (intro A P x y e h) (apply and-intro) (rw-at h e) (exact h) (exact h))))))
+
+(def test-rw-at-local-scope () () (Result Unit)
+  (check "local-scope"))
+
+(def avoid-capture () () Datum
+  (quote (
+    (theorem scoped (Pi (A Sort) (Pi (f (Pi (t (El A)) (El A)))
+      (Pi (P (Pi (g (Pi (t (El A)) (El A))) Prop))
+      (Pi (e (Pi (u (El A)) (Pi (v (El A)) (Holds (apps Eq A (app f u) v)))))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (app P (lam y (app f x)))))
+      (Holds (app P (lam t y))))))))))
+      (by (intro A f P e x y h) (rw-at h (e _ y)) (exact h))))))
+
+(def test-rw-at-explicit-instantiation-avoids-capture () () (Result Unit)
+  (check "avoid-capture"))
+
+(def old-type () () Datum
+  (quote (
+    (theorem wrong (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (e (Holds (apps Eq A x y)))
+      (Pi (h (Holds (app P x))) (Holds (app P x))))))))
+      (by (intro A P x y e h) (rw-at h e) (exact h))))))
+
+(def test-rw-at-new-type-required () () (Result Unit)
+  (begin
+    (let-ok src (stage-native-input "lf/library/tests/hypothesis.risp" "old-type"))
+    (match-result (check-proofs (list (Pair String Json) (pair "hypothesis.risp" src)))
+      (ok _ (err Unit "accepted old type after rw-at"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))
+
+(def rewrite-trial () ((args Datum)) Datum
+  (cons args (quote ((El A) (Holds (app P x)) (Holds (app (app (app Eq A) z) y))))))
+
+(def missing-equality () () Datum (rewrite-trial (quote (h))))
+(def global-name () () Datum (rewrite-trial (quote (e e))))
+(def sort-hypothesis () () Datum (rewrite-trial (quote (x e))))
+(def unknown-lemma () () Datum (rewrite-trial (quote (h bogus))))
+(def no-match () () Datum (rewrite-trial (quote (h e))))
+
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok trial (stage-terms "lf/library/tests/hypothesis.risp" name))
+    (let steps (items (list-get-or trial 0 (json-null))))
+    (let locals (map-put (map-put (map-empty Json) "x" (list-get-or trial 1 (json-null)))
+      "h" (list-get-or trial 2 (json-null))))
+    (let env (map-put (map-empty Json) "e" (list-get-or trial 3 (json-null))))
+    (match-result (rewrite-hypothesis env locals (list-get-or trial 2 (json-null)) steps)
+      (ok _ (err Unit "unexpected hypothesis rewrite"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-rw-at-rejects-invalid-rewrites () () (Result Unit)
+  (begin
+    (let-ok missing (reject "missing-equality" "expects an equality"))
+    (let-ok global (reject "global-name" "unknown local hypothesis"))
+    (let-ok sort (reject "sort-hypothesis" "expects a Holds hypothesis"))
+    (let-ok unknown (reject "unknown-lemma" "unknown rewrite lemma"))
+    (reject "no-match" "no matching occurrence")))

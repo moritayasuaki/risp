@@ -1,0 +1,60 @@
+;; Load after axioms/choice.risp. A surjection supplies the existence of
+;; a preimage for every y. The selector returns an actual right inverse.
+(import "../stage.risp" stage-definitions)
+(import "../axioms.risp" choice)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol surj-section)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (pick (Pi (P (Pi (x (El A)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+             (El A))))
+         (onto (Pi (y (El B)) (Pi (p Prop)
+           (Pi (k (Pi (x (El A)) (Pi (h (Holds (apps Eq B (app f x) y))) (Holds p)))) (Holds p)))))
+         (y (El B))))
+      (quote (El A))
+      (quote
+        ((intro A B f pick onto)
+         (exact (apps Choice-select B A (lam y (lam x (apps Eq B (app f x) y)))
+           pick onto)))))
+
+    (invoke theorem (symbol surj-section-spec)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (pick (Pi (P (Pi (x (El A)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+             (El A))))
+         (spec (Pi (P (Pi (x (El A)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+             (Holds (app P (apps pick P ex))))))
+         (onto (Pi (y (El B)) (Pi (p Prop)
+           (Pi (k (Pi (x (El A)) (Pi (h (Holds (apps Eq B (app f x) y))) (Holds p)))) (Holds p)))))
+         (y (El B))))
+      (quote (Holds (apps Eq B (app f (apps surj-section A B f pick onto y)) y)))
+      (quote
+        ((intro A B f pick spec onto y)
+         (exact (apps Choice-select-spec B A (lam b (lam a (apps Eq B (app f a) b)))
+           pick spec onto y)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/choice.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok choice-lemmas (choice))
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) choice-lemmas client) #f #f))
+    (ok (print "Checked surj-section-spec"))))

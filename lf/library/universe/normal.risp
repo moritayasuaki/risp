@@ -1,0 +1,177 @@
+;; Internal normal forms are nameless. A var counts binders outwards
+;; from zero. Pi binds only in its range, lam only in its body.
+;; Sort carries a normalized level, never a term or a surface token.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items copy-map apply-term unapply)
+(import "levels.risp" level-substitute level-text level-equal)
+(export part unary variable index-of lift open-body apply-value specialize equivalent describe)
+
+(def part () ((fields (List Json)) (i U32)) Json
+  (list-get-or fields i (json-null)))
+
+(def unary () ((tag String) (child Json)) Json
+  (json-array (list Json (json-string tag) child)))
+
+(def variable () ((i U32)) Json
+  (unary "var" (json-string (format-u32 i))))
+
+(def index-of () ((node Json)) U32
+  (begin
+    (let n (parse-u32 (atom node)))
+    (field n 1)))
+
+;; A null replacement weakens the context by amount. Otherwise remove
+;; the binder at cutoff, lifting its replacement past any inner binders.
+(def walk () ((term Json) (cutoff U32) (amount U32) (arg Json)) Json
+  (begin
+    (let raw (json-as-array term))
+    (let fields (field raw 1))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (if (string-equal op "var")
+      (begin
+        (let i (index-of (part fields 1)))
+        (if (i64-lt (u32-to-i64 i) (u32-to-i64 cutoff)) term
+          (if (string-equal (json-kind arg) "null") (variable (add i amount))
+            (if (lex-equal i cutoff) (lift arg cutoff) (variable (lex-sub i 1))))))
+      (if (string-equal op "lam")
+        (unary "lam" (walk (part fields 1) (add cutoff 1) amount arg))
+        (if (if (string-equal op "Pi") #t (string-equal op "app"))
+          (begin
+            (let children (list Json arg))
+            (let left (walk (list-get-or fields 1 (json-null)) cutoff amount
+              (list-get-or children 0 (json-null))))
+            (let right (walk (part fields 2) (if (string-equal op "Pi") (add cutoff 1) cutoff)
+              amount (part children 0)))
+            (if (string-equal op "Pi") (json-array (list Json (json-string "Pi") left right))
+              (apply-value left right)))
+          term)))))
+
+(def lift () ((term Json) (amount U32)) Json
+  (if (is-zero amount) term (walk term 0 amount (json-null))))
+
+(def open-body () ((body Json) (arg Json)) Json
+  (walk body 0 0 arg))
+
+;; A closed primitive carries its globally unique name and optional
+;; reduction data. Its universe arguments are leading Sort nodes, so
+;; specialization and conversion traverse them like any other arguments.
+;; Positions below count from the head (position zero) of each spine.
+(def remove-indices () ((f Json) (count U32)) Json
+  (if (is-zero count) f
+    (remove-indices (part (items f) 1) (lex-sub count 1))))
+
+(def child-call () ((recursor Json) (positions (List Json)) (fields (List Json))) Json
+  (list-fold positions recursor
+    (lambda ((f Json) (pos Json)) Json
+      (apply-term f (list-get-or fields (index-of pos) (json-null))))))
+
+(def reduce-case () ((recursor Json) (branch Json) (fields (List Json))
+                     (start U32) (recursive (List Json))) Json
+  (begin
+    (let source (json-as-array recursor))
+    (let-mut result branch)
+    (let-mut hypotheses (list Json))
+    (let-mut i start)
+    (for-each flag recursive
+      (begin
+        (assign-root result (apply-value result (list-get-or fields i (json-null))))
+        (drop (if (string-equal (json-kind flag) "array")
+          (begin
+            (let call (child-call (json-array (field source 1)) (items flag) (items (json-array fields))))
+            (assign-root hypotheses (list-push hypotheses
+              (apply-value call (list-get-or fields i (json-null)))))
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (list-fold hypotheses result (fn-val apply-value))))
+
+;; Reduce only at a fully applied eliminator whose last argument is a
+;; constructor of this datatype. A neutral target can become a constructor
+;; later, when walk opens the enclosing binder.
+(def eliminate () ((f Json) (arg Json) (spine (List Json))) Json
+  (begin
+    (let fn (items (list-get-or spine 0 (json-null))))
+    (let rule (items (list-get-or fn 2 (json-null))))
+    (if (if (string-equal (atom (list-get-or fn 0 (json-null))) "prim")
+          (lex-equal (list-len spine) (index-of (list-get-or rule 1 (json-string "0")))) #f)
+      (begin
+        (let target (json-as-array arg))
+        (let fields (unapply (json-array (field target 1))))
+        (let ctor (items (list-get-or fields 0 (json-null))))
+        (let name (atom (list-get-or ctor 1 (json-null))))
+        (let offset (index-of (list-get-or rule 2 (json-null))))
+        (if (string-equal (atom (list-get-or ctor 0 (json-null))) "prim")
+          (if (string-equal (atom (list-get-or rule 0 (json-null))) "project")
+            (if (string-equal name (atom (part rule 3))) (part fields offset) (apply-term f arg))
+            (begin
+              (let branches (copy-map (list-get-or rule 3 (json-null))))
+              (if (map-has branches name)
+                (begin
+                  (let plan (items (map-get-or branches name (json-null))))
+                  (let branch (part spine (index-of (list-get-or plan 0 (json-null)))))
+                  (let rec (remove-indices f (index-of (part rule 4))))
+                  (reduce-case rec branch fields offset (items (part plan 1))))
+                (apply-term f arg))))
+          (apply-term f arg)))
+      (apply-term f arg))))
+
+;; Reducing applications exposed by substitution keeps both the inferred
+;; type and the value in normal form. Only checked arguments reach here.
+(def apply-value () ((f Json) (arg Json)) Json
+  (begin
+    (let raw (json-as-array f))
+    (let fields (field raw 1))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "lam")
+      (open-body (part fields 1) arg)
+      (eliminate f arg (unapply (json-array fields))))))
+
+;; Specialize a closed, previously checked normal form. Traverse only
+;; level slots, so no term variable can be captured by a level argument.
+(def specialize () ((term Json) (env (Map Json))) (Result Json)
+  (begin
+    (let raw (json-as-array term))
+    (let fields (field raw 1))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (if (string-equal op "Sort")
+      (begin
+        (let-ok level (level-substitute (part fields 1) env))
+        (ok (unary "Sort" level)))
+      (if (string-equal op "lam")
+        (begin
+          (let-ok child (specialize (part fields 1) env))
+          (ok (unary "lam" child)))
+        (if (if (string-equal op "Pi") #t (string-equal op "app"))
+          (begin
+            (let-ok left (specialize (list-get-or fields 1 (json-null)) (copy-map (json-object env))))
+            (let-ok right (specialize (part fields 2) env))
+            (ok (json-array (list Json (json-string op) left right))))
+          (ok term))))))
+
+;; Most terms compare directly. Two different normal forms may still
+;; contain extensionally equal levels with a symbolic imax.
+(def equivalent () ((a Json) (b Json)) Bool
+  (if (string-equal (json-stringify a) (json-stringify b)) #t
+    (begin
+      (let left (items a))
+      (let right (items b))
+      (let op (atom (list-get-or left 0 (json-null))))
+      (if (string-equal op (atom (list-get-or right 0 (json-null))))
+        (if (string-equal op "Sort") (level-equal (part left 1) (part right 1))
+          (if (string-equal op "lam") (equivalent (part left 1) (part right 1))
+            (if (if (string-equal op "Pi") #t (string-equal op "app"))
+              (if (equivalent (list-get-or left 1 (json-null)) (list-get-or right 1 (json-null)))
+                (equivalent (part left 2) (part right 2)) #f)
+              #f)))
+        #f))))
+
+(def describe () ((term Json)) String
+  (begin
+    (let fields (items term))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (if (string-equal op "prim") (atom (part fields 1))
+    (if (string-equal op "Sort") (string-concat "Sort " (level-text (part fields 1)))
+      (if (string-equal op "var") (string-concat "#" (atom (part fields 1)))
+        (if (string-equal op "lam") (string-concat "lam " (describe (part fields 1)))
+          (string-join (list String "(" op " " (describe (list-get-or fields 1 (json-null)))
+            " " (describe (part fields 2)) ")") "")))))))

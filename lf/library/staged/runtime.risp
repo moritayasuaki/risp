@@ -1,0 +1,46 @@
+;; Pure rewrite engine used as the base of a staged module. Only its
+;; final export prints a result. All input received here is data.
+(import "../tactic/rewrite.risp" try-rewrite)
+(import "../tactic/match.risp" beta)
+(import "../tactic/syntax.risp" items)
+(import "../data/terms.risp" holds)
+(import "std/test" expect)
+(export stage-attempt stage-run)
+
+;; Each spliced instruction handles one fixed equation. Stop at the first
+;; successful match, then restart the plan on the new goal.
+(def stage-attempt () ((prior (Result (Pair Json Json))) (root String) (lemma String) (signature Json))
+    (Result (Pair Json Json))
+  (begin
+    (let-ok state prior)
+    (if (if (string-equal (json-kind (field state 1)) "null")
+          (string-contains (json-stringify (field state 0)) (json-stringify (json-string root))) #f)
+      (begin
+        (let ctx (map-put (map-empty Json) (string-concat lemma "") signature))
+        (try-rewrite (field state 0) (json-string lemma) ctx))
+      (ok state))))
+
+;; Each application of eq-subst or eq-subst-rev is a function from the
+;; simplified goal back to the preceding one. Preserve them in order.
+(def normalize () ((goal Json) (step (Fn (Json) (Result (Pair Json Json))))
+                   (seen (Map Bool)) (proofs (List Json))) (Result Json)
+  (begin
+    (let key (json-stringify goal))
+    (let-ok fresh (expect (if (map-has seen key) #f #t) "stage-rw rewrite cycle"))
+    (let-ok result (invoke step goal))
+    (if (string-equal (json-kind (field result 1)) "null")
+      (begin
+        (let-ok progress (expect (if (is-zero (list-len proofs)) #f #t) "stage-rw made no progress"))
+        (ok (json-array (list Json (field result 0) (json-array proofs)))))
+      (begin
+        (let-ok limit (expect (i64-lt (u32-to-i64 (list-len proofs)) +48) "stage-rw rewrite limit"))
+        (let target (items (field result 0)))
+        (let next (holds (beta (list-get-or target 1 (json-null)))))
+        (normalize next step (map-put seen key #t) (list-push proofs (field result 1)))))))
+
+(def stage-run () ((goal Json) (step (Fn (Json) (Result (Pair Json Json))))) Unit
+  (begin
+    (let answer (normalize goal step (map-empty Bool) (list Json)))
+    (print (json-stringify (match-result answer
+      (ok result result)
+      (err why (json-string why)))))))

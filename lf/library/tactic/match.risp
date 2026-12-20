@@ -1,0 +1,153 @@
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" atom items head render copy-map apply-term)
+(import "../data/terms.risp" lams)
+(import "std/test" expect)
+(export infer-args substitute slots beta instantiate)
+
+;; Only parameters of the lemma are flexible. A solved term belongs to the
+;; caller's context, even when one of its names is also a parameter.
+(def infer-args () ((pattern Json) (target Json) (bindings (Map Json))) (Result (Map Json))
+  (if (string-equal (json-kind pattern) "string")
+    (begin
+      (let name (atom pattern))
+      (let expected (map-get-or bindings name (json-string name)))
+      (if (string-equal (json-kind expected) "null")
+        (ok (map-put bindings name target))
+        (if (string-equal (json-stringify expected) (json-stringify target))
+          (ok bindings)
+          (err (Map Json) (string-join
+            (list String "apply expected " (render expected) ", found " (render target)) "")))))
+    (begin
+      (let left (items pattern))
+      (let array (json-as-array target))
+      (let right (field array 1))
+      (if (if (field array 0) (i64-equal (u32-to-i64 (list-len left)) (u32-to-i64 (list-len right))) #f)
+        (begin
+          (let-ok matched (list-fold left (ok (pair 0 bindings))
+            (lambda ((prior (Result (Pair U32 (Map Json)))) (part Json)) (Result (Pair U32 (Map Json)))
+              (begin
+                (let-ok state prior)
+                (let index (field state 0))
+                (let-ok next (infer-args part (list-get-or right index (json-null)) (field state 1)))
+                (ok (pair (add index 1) next))))))
+          (ok (field matched 1)))
+        (err (Map Json) "apply found a different term shape")))))
+
+;; Quoted JSON tokens distinguish identifiers such as x and x2. Avoid all
+;; names in the body and environment, including any inner binder names.
+(def fresh-name () ((name String) (avoid String)) String
+  (if (string-contains avoid (json-stringify (json-string name)))
+    (fresh-name (string-concat name "_") avoid)
+    name))
+
+(def binder-name () ((name String) (body Json) (bindings (Map Json))) String
+  (begin
+    (let source (json-stringify body))
+    (let token (json-stringify (json-string name)))
+    (let-mut capture #f)
+    (for-each key (map-keys bindings)
+      (if (if (string-equal key name) #f (string-contains source (json-stringify (json-string key))))
+        (if (string-contains (json-stringify (map-get-or bindings key (json-null))) token)
+          (begin (assign-root capture #t) (unit)) (unit))
+        (unit)))
+    (if capture
+      (fresh-name (string-concat name "_") (string-concat source (json-stringify (json-object bindings))))
+      name)))
+
+;; Substitute simultaneously. The Pi domain precedes its binder's scope.
+;; Overriding the binder in the body also handles ordinary shadowing.
+(def substitute () ((expr Json) (bindings (Map Json))) Json
+  (if (string-equal (json-kind expr) "string")
+    (begin
+      (let name (atom expr))
+      (let value (map-get-or bindings name (json-null)))
+      (if (string-equal (json-kind value) "null") (json-string name) value))
+    (begin
+      (let fields (items expr))
+      (let op (atom (list-get-or fields 0 (json-null))))
+      (let pi (string-equal op "Pi"))
+      (if (if pi #t (string-equal op "lam"))
+        (begin
+          (let param (items (list-get-or fields 1 (json-null))))
+          (let name (atom (if pi (list-get-or param 0 (json-null)) (list-get-or fields 1 (json-null)))))
+          (let valid (if (string-equal name "") #f
+            (if (i64-equal (u32-to-i64 (list-len fields)) +3)
+              (if pi (i64-equal (u32-to-i64 (list-len param)) +2) #t) #f)))
+          (if valid
+            (begin
+              (let fresh (binder-name (string-concat name "") (list-get-or fields 2 (json-null))
+                (copy-map (json-object bindings))))
+              (let binder (if pi
+                (json-array (list Json (json-string fresh)
+                  (substitute (list-get-or param 1 (json-null)) (copy-map (json-object bindings)))))
+                (json-string fresh)))
+              (let inner (map-put bindings name (json-string fresh)))
+              (json-array (list Json (json-string op) binder (substitute (list-get-or fields 2 (json-null)) inner))))
+            (json-array fields)))
+        (json-array (list-map fields
+          (lambda ((part Json)) Json (substitute part (copy-map (json-object bindings))))))))))
+
+;; Contract applications of named definitions and lambda-valued branches.
+;; Only descend through the input tree, never recursively expand a redex.
+(def beta-pass () ((term Json)) Json
+  (begin
+    (let raw (json-as-array term))
+    (let xs (field raw 1))
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal op "app")
+      (begin
+        (let f (beta-pass (list-get-or xs 1 (json-null))))
+        (let a (beta-pass (list-get-or xs 2 (json-null))))
+        (let arr (json-as-array f))
+        (let fn (field arr 1))
+        (if (string-equal (atom (list-get-or fn 0 (json-null))) "lam")
+          (substitute (list-get-or fn 2 (json-null))
+            (map-put (map-empty Json) (atom (list-get-or fn 1 (json-null))) a))
+          (apply-term f a)))
+      (if (string-equal op "lam")
+        (lams (list String (atom (list-get-or xs 1 (json-null)))) (beta-pass (list-get-or xs 2 (json-null))))
+        term))))
+
+;; Substituting a function argument can expose applications inside the
+;; body of a lambda. Give them a second pass before constructing LF terms.
+;; Keep the traversal bounded even on input that has yet to be typed.
+(def beta () ((term Json)) Json
+  (if (string-contains (json-stringify term) "\"lam\"")
+    (begin
+      (let once (beta-pass term))
+      (if (string-contains (json-stringify once) "[\"app\",[\"lam\",")
+        (beta-pass once) once))
+    term))
+
+;; A missing parameter that never occurs on the source side (often a
+;; premise) must be supplied explicitly. Never turn it into a new rule.
+(def instantiate () ((name String) (params (List Json)) (bindings (Map Json))) (Result Json)
+  (list-fold params (ok (json-string name))
+    (lambda ((prior (Result Json)) (param Json)) (Result Json)
+      (begin
+        (let-ok f prior)
+        (let id (head param))
+        (let arg (map-get-or bindings id (json-null)))
+        (let-ok assigned (expect (if (string-equal (json-kind arg) "null") #f #t)
+          (string-concat "need an explicit argument for " id)))
+        (ok (apply-term f arg))))))
+
+;; A missing argument or an underscore leaves a slot for matching.
+(def slots () ((params (List Json)) (args (List Json))) (Result (Map Json))
+  (begin
+    (let-mut bindings (map-empty Json))
+    (let-mut i 0)
+    (for-each param params
+      (begin
+        (let binding (items param))
+        (let name (atom (list-get-or binding 0 (json-null))))
+        (let arg (list-get-or args i (json-null)))
+        (let text (json-as-string arg))
+        (assign-root bindings (map-put bindings name
+          (if (string-equal (field text 1) "_") (json-null) arg)))
+        (assign-root i (add i 1))
+        (unit)))
+    (if (i64-gt (u32-to-i64 (list-len args)) (u32-to-i64 i))
+      (err (Map Json) "too many arguments")
+      (if (lex-equal (map-len bindings) i) (ok bindings)
+        (err (Map Json) "apply requires distinct parameter names")))))

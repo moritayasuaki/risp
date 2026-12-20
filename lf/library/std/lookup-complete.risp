@@ -1,0 +1,67 @@
+;; A lookup by the key of a member returns that member's selection
+;; whenever the keys are pairwise distinct. The selection may be none.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol List-lookup-complete)
+      (quote
+        ((A Sort)
+         (Key Sort)
+         (B Sort)
+         (key (Pi (r (El A)) (El Key)))
+         (select (Pi (r (El A)) (El (app Option B))))
+         (equal (Pi (p (El Key)) (Pi (q (El Key)) (El Bool))))
+         (correct (Pi (p (El Key)) (Pi (q (El Key))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Key p q))))))
+         (x (El A))
+         (xs (El (app List A)))))
+      (quote
+        (Holds (apps Imp
+          (apps List-pairwise A (lam r (lam s (app Not (apps Eq Key (app key r) (app key s))))) xs)
+          (apps Imp (apps List-mem A x xs)
+            (apps Eq (app Option B)
+              (apps List-lookup A B (lam r (apps equal (app key x) (app key r))) select xs)
+              (app select x))))))
+      (quote
+        ((intro A Key B key select equal correct x xs)
+         (induction xs)
+           (apply imp-intro) (intro unique)
+           (apply imp-intro) (intro member)
+           (mp member List-mem-nil)
+           (apply false-elim) (exact member)
+
+           (intro first rest ih)
+           (apply imp-intro) (intro unique)
+           (apply imp-intro) (intro member)
+           (rw List-lookup-cons)
+           (mp member List-mem-cons)
+           (obtain member)
+             ;; At the head, equality of the rows gives equality of keys.
+             (intro same)
+             (have match (apps Eq Bool (apps equal (app key x) (app key first)) Bool-true))
+               (apply iff-backward _ (apps Eq Key (app key x) (app key first)))
+                 (exact (apps correct (app key x) (app key first)))
+                 (apply eq-congr A) (exact same)
+             (rw match Bool-ite-true same) (rfl)
+
+             ;; A member of the tail cannot have the head's key.
+             (intro later)
+             (mp unique List-pairwise-cons)
+             (obtain unique) (intro different tailUnique)
+             (specialize different x later)
+             (by-cases (apps equal (app key x) (app key first)))
+               (intro yes) (apply false-elim)
+               (apply not-elim (apps Eq Key (app key first) (app key x)))
+                 (exact different)
+                 (apply eq-symm)
+                 (apply iff-forward (app IsTrue (apps equal (app key x) (app key first))))
+                   (exact (apps correct (app key x) (app key first))) (exact yes)
+
+               ;; On a miss, both premises of the induction hypothesis hold.
+               (intro no) (rw no Bool-ite-false)
+               (specialize ih tailUnique)
+               (specialize ih later)
+               (exact ih))))))

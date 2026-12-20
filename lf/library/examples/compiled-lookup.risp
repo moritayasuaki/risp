@@ -1,0 +1,227 @@
+;; PathWard RulesProofs.lookup_eq. Table and Slice model publication
+;; slices and byte slices respectively. Both projections may lose data.
+(import "../stage.risp" stage-definitions)
+(import "../standard.risp" standard-modules)
+(import "valid-rules.risp" (proof as valid-rules-proof))
+(import "compile.risp" (proof as compile-proof))
+(import "lookup.risp" (proof as lookup-proof))
+(import "lookup-complete.risp" (proof as lookup-complete-proof))
+(import "../proof.risp" check-modular)
+(import "../sources.risp" append-files)
+(export declarations proof sources main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol lookup)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (Table Sort)
+         (rows (Pi (s (El Table)) (El (app List Publication))))
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (t (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (p (El Slice))
+         (out (El Table))))
+      (quote (El (app Result (app Option Slice))))
+      (quote
+        (apps Result-ok (app Option Slice)
+          (apps Bool-ite (app Option Slice)
+            (apps bAnd (apps Nat-leb (apps List-length Publication (app rows out)) Nat-4096)
+              (app canonical (app val p)))
+            (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+              (app val p) (app rows out))
+            (app Option-none Slice)))))
+
+    ;; For any table, a successful lookup requires both guards and an
+    ;; actual specification hit. Only compilation requires nonemptiness.
+    (invoke theorem (symbol lookup-hit-iff)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (Table Sort)
+         (rows (Pi (s (El Table)) (El (app List Publication))))
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (t (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (p (El Slice))
+         (target (El Slice))
+         (out (El Table))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result (app Option Slice))
+            (apps lookup Publication Bytes Slice Table rows path targetOf val
+              canonical targetCanonical equal p out)
+            (apps Result-ok (app Option Slice) (apps Option-some Slice target)))
+          (apps And
+            (apps And (apps Nat-le (apps List-length Publication (app rows out)) Nat-4096)
+              (app IsTrue (app canonical (app val p))))
+            (apps Eq (app Option Slice)
+              (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+                (app val p) (app rows out))
+              (apps Option-some Slice target))))))
+      (quote
+        ((intro Publication Bytes Slice Table rows path targetOf val canonical targetCanonical
+           equal p target out)
+         (apply iff-trans _ (apps And
+           (app IsTrue (apps bAnd
+             (apps Nat-leb (apps List-length Publication (app rows out)) Nat-4096)
+             (app canonical (app val p))))
+           (apps Eq (app Option Slice)
+             (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+               (app val p) (app rows out))
+             (apps Option-some Slice target))))
+           (exact (apps guarded-result-iff Slice
+             (apps bAnd (apps Nat-leb (apps List-length Publication (app rows out)) Nat-4096)
+               (app canonical (app val p)))
+             (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+               (app val p) (app rows out)) target))
+           (apply iff-and)
+             (apply iff-trans _ (apps And
+               (app IsTrue (apps Nat-leb (apps List-length Publication (app rows out)) Nat-4096))
+               (app IsTrue (app canonical (app val p)))))
+               (apply and-true-iff)
+               (apply iff-and) (apply Nat-leb-iff) (rfl)
+             (rfl))))
+
+    ;; On a valid list, the query is canonical and lookupSpec succeeds
+    ;; exactly when the input contains this path and whole target slice.
+    (invoke theorem (symbol lookup_spec_iff)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (t (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (correct (Pi (p (El Bytes)) (Pi (q (El Bytes))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Bytes p q))))))
+         (p (El Bytes))
+         (target (El Slice))
+         (rs (El (app List Publication)))
+         (valid (Holds (app IsTrue (apps validRules Publication Bytes path
+           (lam row (app val (app targetOf row))) canonical targetCanonical equal rs))))))
+      (quote
+        (Holds (apps Iff
+          (apps And (app IsTrue (app canonical p))
+            (apps Eq (app Option Slice)
+              (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal p rs)
+              (apps Option-some Slice target)))
+          (apps List-some Publication (lam r
+            (apps And (apps Eq Bytes p (app path r))
+              (apps Eq Slice (app targetOf r) target))) rs))))
+      (quote
+        ((intro Publication Bytes Slice path targetOf val canonical targetCanonical equal correct
+           p target rs valid)
+         (constructor)
+           (intro hit)
+           (rcases hit (_ specHit))
+           (have found from (apps lookup_spec_sound Publication Bytes Slice path targetOf val
+             targetCanonical equal correct p rs target specHit))
+           (rcases found (row member (pathEq (targetEq _))))
+           (exists row)
+             (exact member)
+             (constructor) (exact pathEq) (exact targetEq)
+
+           (intro declared)
+           (rcases declared (row member (pathEq targetEq)))
+           (constructor)
+             (mp valid valid_rules_contract _ _ _ _ _ _ _ correct)
+             (rcases valid (checks _))
+             (specialize checks row member)
+             (rcases checks (pathOK _))
+             (rw pathEq) (exact pathOK)
+
+             (rw pathEq (rev targetEq))
+             (exact (apps lookup_spec_complete Publication Bytes Slice path targetOf val
+               canonical targetCanonical equal correct rs valid row member)))))
+
+    ;; A compiled table resolves exactly the declared path/target pairs.
+    ;; The query is compared by bytes and the result by whole slice.
+    (invoke theorem (symbol compiled_lookup_iff)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (Table Sort)
+         (rows (Pi (s (El Table)) (El (app List Publication))))
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (t (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (correct (Pi (p (El Bytes)) (Pi (q (El Bytes))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Bytes p q))))))
+         (p (El Slice))
+         (target (El Slice))
+         (rs (El Table))
+         (out (El Table))
+         (compiled (Holds (apps Eq (app Result (app Option Table))
+           (apps compile Publication Table rows
+             (apps validRules Publication Bytes path (lam row (app val (app targetOf row)))
+               canonical targetCanonical equal) rs)
+           (apps Result-ok (app Option Table) (apps Option-some Table out)))))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result (app Option Slice))
+            (apps lookup Publication Bytes Slice Table rows path targetOf val
+              canonical targetCanonical equal p out)
+            (apps Result-ok (app Option Slice) (apps Option-some Slice target)))
+          (apps List-some Publication (lam r
+            (apps And (apps Eq Bytes (app val p) (app path r))
+              (apps Eq Slice (app targetOf r) target))) (app rows rs)))))
+      (quote
+        ((intro Publication Bytes Slice Table rows path targetOf val canonical targetCanonical
+           equal correct p target rs out compiled)
+         (mp compiled compile_contract _ _ _ _ _ _ _ _ _ correct)
+         (rcases compiled (preserved ((_ limit) rules)))
+         (rw preserved)
+         (have validation from (apps valid_rules_contract Publication Bytes path
+           (lam row (app val (app targetOf row))) canonical targetCanonical equal correct (app rows rs)))
+         (mpr rules validation)
+         (apply iff-discharge-guard _
+           (apps Nat-le (apps List-length Publication (app rows rs)) Nat-4096)
+           (app IsTrue (app canonical (app val p)))
+           (apps Eq (app Option Slice)
+             (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+               (app val p) (app rows rs))
+             (apps Option-some Slice target)))
+           (exact limit)
+           (apply lookup-hit-iff)
+           (exact (apps lookup_spec_iff Publication Bytes Slice path targetOf val
+             canonical targetCanonical equal correct (app val p) target (app rows rs) rules)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/compiled-lookup.risp"))
+
+(def sources () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok modules (standard-modules (list String "nat" "order" "bounds" "search" "option" "result"
+      "guarded-result" "lookup" "lookup-complete")))
+    (let-ok valid-rules (valid-rules-proof))
+    (let-ok compile (compile-proof))
+    (let-ok lookup (lookup-proof))
+    (let-ok lookup-complete (lookup-complete-proof))
+    (let-ok client (proof))
+    (ok (append-files modules
+      (list (Pair String Json) valid-rules compile lookup lookup-complete client)))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok checked (check-modular files))
+    (ok (print "Checked compiled_lookup_iff"))))

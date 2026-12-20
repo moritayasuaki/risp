@@ -1,0 +1,215 @@
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "../tree.risp" contains-term same-node)
+(import "../tactic/expand.risp" expand-files)
+(import "../proof.risp" check-proofs)
+(import "fixtures.risp" stage-native-input stage-input)
+(import "std/test" expect)
+
+(def source () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/tactics.risp" name))
+
+(def check-by () ((proof Json)) (Result Unit)
+  (check-proofs (list (Pair String Json) (pair "trial.risp" proof))))
+
+(def accept-by () ((name String)) (Result Unit)
+  (begin
+    (let-ok proof (source name))
+    (check-by proof)))
+
+(def reject-by () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok proof (source name))
+    (match-result (check-by proof)
+      (ok _ (err Unit (string-concat "unexpected acceptance, expected " reason)))
+      (err message (expect (string-contains message reason)
+        (string-join (list String "expected " reason ", got " message) ""))))))
+
+(def rename-binders () () Datum
+  (quote ((theorem trial (Pi (p Prop) (Pi (hp (Holds p)) (Holds p)))
+    (by (intro a proof) (exact proof))))))
+
+(def test-intro-renames-dependent-binders () () (Result Unit)
+  (accept-by "rename-binders"))
+
+(def renamed-term () () Datum
+  (quote ((theorem trial (Pi (p Prop) (Pi (hp (Holds p)) (Holds p)))
+    (lam a (lam proof proof))))))
+
+;; Compare the complete elaborated block before the native checker sees it.
+(def test-tactic-expansion-preserves-structure () () (Result Unit)
+  (begin
+    (let-ok script (source "rename-binders"))
+    (let-ok expected (source "renamed-term"))
+    (let-ok files (expand-files (list (Pair String Json) (pair "trial.risp" script))))
+    (let-ok one (expect (lex-equal (list-len files) 1) "expected one elaborated theorem"))
+    (let actual (list-get-or files 0 (pair "" (json-null))))
+    (expect (same-node (field actual 1) expected) "unexpected elaborated proof tree")))
+
+(def guide-step () () Datum (quote (apply iff-intro)))
+
+(def test-tactic-guide () () (Result Unit)
+  (begin
+    (let guide (read-file "lf/library/README.md"))
+    (let block (list-get-or (string-split guide "```lisp\n") 2 ""))
+    (let proof (list-get-or (string-split block "\n```") 0 ""))
+    (let-ok step (stage-input "lf/library/tests/tactics.risp" "guide-step"))
+    (let-ok forms (boot-read proof))
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one guide block"))
+    (let-ok found (expect (contains-term (list-get-or forms 0 (json-null)) step) "missing tactic example"))
+    (check-proofs (list (Pair String Json) (pair "README.md" (list-get-or forms 0 (json-null)))))))
+
+;; The first intro reuses the second binder's spelling. Its occurrences
+;; must still refer to the first proposition after introducing r.
+(def avoid-capture () () Datum
+  (quote ((theorem trial (Pi (p Prop) (Pi (q Prop) (Pi (hp (Holds p)) (Holds p))))
+    (by (intro q r hp) (apply hp))))))
+
+(def test-intro-avoids-capture () () (Result Unit)
+  (accept-by "avoid-capture"))
+
+(def intro-non-product () () Datum
+  (quote ((theorem trial (Holds True) (by (intro h) (exact h))))))
+
+(def test-intro-requires-product () () (Result Unit)
+  (reject-by "intro-non-product" "intro expects a Pi goal"))
+
+(def local-branches () () Datum
+  (quote ((theorem trial
+    (Holds (app (app And (app (app Imp True) True)) (app (app Imp True) True)))
+    (by (apply and-intro)
+      (apply imp-intro) (intro h) (exact h)
+      (apply imp-intro) (intro h) (exact h))))))
+
+(def test-hypotheses-stay-local-to-a-branch () () (Result Unit)
+  (accept-by "local-branches"))
+
+(def first-proof () () Datum
+  (quote ((theorem previous (Holds True) (by (exact true-intro))))))
+
+(def reuse-proof () () Datum
+  (quote ((theorem reuse (Holds True) (by (apply previous))))))
+
+(def test-apply-earlier-file () () (Result Unit)
+  (begin
+    (let-ok first (source "first-proof"))
+    (let-ok next (source "reuse-proof"))
+    (check-proofs (list (Pair String Json)
+      (pair "first.risp" first) (pair "next.risp" next)))))
+
+;; The goal fixes the destination of the implication. The remaining
+;; subgoal must be its source, including in the reverse direction.
+(def iff-directions () () Datum
+  (quote ((theorem trial
+    (Pi (p Prop) (Pi (q Prop) (Pi (e (Holds (apps Iff p q))) (Holds (apps Iff p q)))))
+    (by (intro p q e) (constructor)
+      (intro hp) (apply (mp e)) (exact hp)
+      (intro hq) (apply (mpr e)) (exact hq))))))
+
+(def test-apply-iff-both-directions () () (Result Unit)
+  (accept-by "iff-directions"))
+
+(def iff-parameters () () Datum
+  (quote ((theorem trial
+    (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+    (Pi (Q (Pi (x (El A)) Prop)) (Pi (e (Pi (x (El A)) (Holds (apps Iff (app P x) (app Q x)))))
+    (Pi (a (El A)) (Holds (apps Imp (app P a) (apps And (app Q a) True))))))))
+    (by (intro A P Q e a) (constructor) (intro h) (constructor)
+      (apply (mp e _)) (exact h) (constructor))))))
+
+(def test-apply-iff-parameters () () (Result Unit)
+  (accept-by "iff-parameters"))
+
+(def wrong-direction () () Datum
+  (quote ((theorem trial
+    (Pi (p Prop) (Pi (q Prop) (Pi (e (Holds (apps Iff p q))) (Holds p))))
+    (by (intro p q e) (apply (mp e)))))))
+
+(def test-apply-iff-rejects-wrong-direction () () (Result Unit)
+  (reject-by "wrong-direction" "does not match goal"))
+
+(def ambiguous-choice () () Datum
+  (quote ((theorem trial (Holds (apps Or True False)) (by (constructor))))))
+
+(def test-constructor-rejects-ambiguous-choice () () (Result Unit)
+  (reject-by "ambiguous-choice" "constructor expects"))
+
+(def local-function () () Datum
+  (quote ((theorem trial
+    (Pi (p Prop) (Pi (q Prop)
+    (Pi (f (Pi (h (Holds p)) (Holds q))) (Pi (hp (Holds p)) (Holds q)))))
+    (by (intro p q f hp) (apply f) (exact hp))))))
+
+(def test-apply-local-function () () (Result Unit)
+  (accept-by "local-function"))
+
+;; Finish the left branch of and-intro before the right branch.
+(def goal-order () () Datum
+  (quote ((theorem trial
+    (Pi (p Prop) (Pi (q Prop)
+    (Pi (hp (Holds p)) (Pi (hq (Holds q))
+    (Holds (app (app And (app (app Or q) p)) p))))))
+    (by (intro p q hp hq) (apply and-intro)
+      (apply or-left _ p) (exact hq) (exact hp))))))
+
+(def test-apply-infers-arguments-in-goal-order () () (Result Unit)
+  (accept-by "goal-order"))
+
+(def missing-name () () Datum
+  (quote ((theorem trial (Pi (p Prop) Prop) (by (intro))))))
+
+(def extra-evidence () () Datum
+  (quote ((theorem trial (Holds True) (by (exact true-intro true-intro))))))
+
+(def unknown-step () () Datum
+  (quote ((theorem trial (Holds True) (by (unknown))))))
+
+(def test-malformed-tactics () () (Result Unit)
+  (begin
+    (let-ok intro (reject-by "missing-name" "intro expects"))
+    (let-ok exact (reject-by "extra-evidence" "exact expects"))
+    (reject-by "unknown-step" "unknown tactic")))
+
+(def empty-proof () () Datum
+  (quote ((theorem trial (Holds True) (by)))))
+
+(def test-empty-proof () () (Result Unit)
+  (reject-by "empty-proof" "unsolved goal"))
+
+(def extra-step () () Datum
+  (quote ((theorem trial (Holds True) (by (exact true-intro) (exact true-intro))))))
+
+(def test-extra-step-after-exact () () (Result Unit)
+  (reject-by "extra-step" "no goals"))
+
+(def missing-branch () () Datum
+  (quote ((theorem trial (Holds (app (app And True) True))
+    (by (apply and-intro) (exact true-intro))))))
+
+(def test-missing-second-subgoal () () (Result Unit)
+  (reject-by "missing-branch" "unsolved goal"))
+
+(def wrong-evidence () () Datum
+  (quote ((theorem trial (Holds False) (by (exact true-intro))))))
+
+(def test-exact-checked-by-lf () () (Result Unit)
+  (reject-by "wrong-evidence" "StaticError"))
+
+(def unknown-lemma () () Datum
+  (quote ((theorem trial (Holds True) (by (apply missing))))))
+
+(def test-apply-rejects-unknown-name () () (Result Unit)
+  (reject-by "unknown-lemma" "unknown lemma or hypothesis missing"))
+
+(def extra-argument () () Datum
+  (quote ((theorem trial (Holds True) (by (apply true-intro True))))))
+
+(def test-apply-rejects-extra-arguments () () (Result Unit)
+  (reject-by "extra-argument" "too many arguments"))
+
+(def inconsistent-argument () () Datum
+  (quote ((theorem trial
+    (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A)) (Holds (app (app (app Eq A) x) y)))))
+    (by (intro A x y) (apply eq-refl))))))
+
+(def test-apply-requires-consistent-repeated-variable () () (Result Unit)
+  (reject-by "inconsistent-argument" "cannot apply"))

@@ -1,0 +1,55 @@
+;; A universe code is either Prop or Type with a level. The result of
+;; decoding can live in any LF sort. The tactic finds generated equations
+;; in the preceding declarations without treating the goal as a rule.
+(import "../stage.risp" stage-datatypes)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive SortCode (params A) (prop) (type A))))
+
+    (ok (quote (structure FunctionSort (params A) (domain (SortCode A)) (codomain (SortCode A)))))
+
+    ;; Projection exposes a constructor. Its fold selects the Type branch.
+    (invoke theorem (symbol staged-read-codomain)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (base (El B))
+         (decode (Pi (i (El A)) (El B)))
+         (d (El (app SortCode A)))
+         (u (El A))))
+      (quote
+        (Holds (apps Eq B
+          (apps SortCode-fold A B base decode
+            (apps FunctionSort-codomain A
+              (apps FunctionSort-mk A d (apps SortCode-type A u))))
+          (app decode u))))
+      (quote
+        ((intro A B base decode d u)
+         (stage-rw data)
+         (rfl))))
+
+    ;; The other constructor needs no argument and chooses the base case.
+    (invoke theorem (symbol staged-read-prop)
+      (quote ((A Sort) (B Sort) (base (El B)) (decode (Pi (i (El A)) (El B)))))
+      (quote
+        (Holds (apps Eq B
+          (apps SortCode-fold A B base decode (app SortCode-prop A))
+          base)))
+      (quote
+        ((intro A B base decode)
+         (stage-rw data)
+         (rfl))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-datatypes "lf/library/examples/staged-data.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) client) #f #f))
+    (ok (print "Checked staged-read-prop"))))

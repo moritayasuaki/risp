@@ -1,0 +1,40 @@
+;; Addition recurses on its first argument. Prove the right identity
+;; by induction, using the two fold equations and congruence.
+(import "../stage.risp" stage-inductives)
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Nat (zero) (succ Nat))))
+
+    (invoke define (symbol plus)
+      (quote ((x (El Nat)) (y (El Nat))))
+      (quote (El Nat))
+      (quote (app (app (app (app Nat-fold Nat) y) Nat-succ) x)))
+
+    (invoke theorem (symbol plus-zero-right)
+      (quote ((n (El Nat))))
+      (quote (Holds (app (app (app Eq Nat) (app (app plus n) Nat-zero)) n)))
+      (quote
+        ((intro n)
+         (induction n)
+           ;; zero + zero = zero
+           (exact (app (app (app Nat-fold-zero Nat) Nat-zero) Nat-succ))
+           ;; succ k + zero = succ (k + zero) = succ k
+           (intro k ih)
+           (apply eq-trans _ _ (app Nat-succ (app (app plus k) Nat-zero)))
+             (exact (app (app (app (app Nat-fold-succ Nat) Nat-zero) Nat-succ) k))
+             (apply eq-congr Nat)
+             (exact ih))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-inductives "lf/library/examples/nat.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) client)))
+    (ok (print "Checked plus-zero-right"))))

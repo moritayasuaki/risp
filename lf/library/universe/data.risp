@@ -1,0 +1,170 @@
+;; Declare a validated family atomically. Primitive values are constructed
+;; only here. Their signatures and all derived proofs go through the same
+;; universe checker as user terms.
+(import "../tactic/syntax.risp" atom items head tail copy-map apply-term)
+(import "../tactic/match.risp" substitute)
+(import "../data/terms.risp" apps pis push-binders)
+(import "kernel.risp" signature-env infer-type verify)
+(import "levels.risp" level-var)
+(import "normal.risp" unary)
+(import "validate.risp" validate-data)
+(import "derived.risp" bindings names indices constructors ctor-fields ctor-result self-args recursive-field applied recursor-type derived-declarations)
+(export declare-data)
+
+(def number () ((n U32)) Json (json-string (format-u32 n)))
+
+;; Universes are part of the identity of a primitive, even if its type
+;; does not mention every parameter. No unchecked proof enters the
+;; environment through the public surface syntax.
+(def register () ((globals (Map Json)) (name String) (levels (List Json))
+                  (signature Json) (rule Json)) (Result (Map Json))
+  (begin
+    (let-ok env (signature-env (copy-map (json-object globals)) (string-concat name "")
+      (items (json-array levels))))
+    (let source (list Json signature))
+    (let-ok ty (infer-type env 0 (list-get-or source 0 (json-null))))
+    (let primitive (json-array (list Json (json-string "prim") (json-string name) rule)))
+    (let value (list-fold (items (json-array levels)) primitive
+      (lambda ((f Json) (level Json)) Json
+        (apply-term f (unary "Sort" (level-var (atom level)))))))
+    (let entry (json-array (list Json (json-array levels) (field ty 1) value
+      (list-get-or source 0 (json-null)))))
+    (ok (map-put globals name entry))))
+
+(def constructor-type () ((decl Json) (ctor Json)) Json
+  (begin
+    (let xs (items decl))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let params (bindings (list-get-or xs 3 (json-null))))
+    (let raw (items ctor))
+    (let family (apps (applied (json-array xs) "") (ctor-result (json-array raw))))
+    (let instance (list Json (applied (json-array xs) "")))
+    (let fields (list-map (ctor-fields (json-array raw))
+      (lambda ((field-info (Pair String Json))) (Pair String Json)
+        (begin
+          (let ty (field field-info 1))
+          (let token (list Json ty))
+          (let self (recursive-field (string-concat name "") (list-get-or token 0 (json-null))))
+          (pair (field field-info 0) (if self
+            (apps (list-get-or instance 0 (json-null)) (self-args name (list-get-or token 0 (json-null))))
+            (list-get-or token 0 (json-null))))))))
+    (pis (push-binders params fields) family)))
+
+;; Constructor spines start with the name, level arguments and uniform
+;; parameters. Each child's indices refer to parameters or earlier fields.
+;; Record their positions, so a recursive call uses its child's indices.
+;; Null marks an ordinary field, an empty array an unindexed child.
+(def recursion-plan () ((decl Json) (ctor Json)) Json
+  (begin
+    (let xs (items decl))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let fields (items ctor))
+    (let base (add 1 (list-len (tail (list-get-or xs 2 (json-null))))))
+    (let params (bindings (list-get-or xs 3 (json-null))))
+    (let all (push-binders params (ctor-fields (json-array fields))))
+    (let positions (list-fold (names all) (map-empty Json)
+      (lambda ((acc (Map Json)) (key String)) (Map Json)
+        (begin
+          (let index (add base (map-len acc)))
+          (map-put acc key (number index))))))
+    (json-array (list-map (ctor-fields (json-array fields))
+      (lambda ((f (Pair String Json))) Json
+        (begin
+          (let token (list Json (field f 1)))
+          (if (recursive-field (string-concat name "") (list-get-or token 0 (json-null)))
+            (begin
+              (let table (copy-map (json-object positions)))
+              (json-array (list-map (self-args name (list-get-or token 0 (json-null)))
+                (lambda ((key Json)) Json (map-get-or table (atom key) (json-null))))))
+            (json-null))))))))
+
+;; The recursor has two extra arguments before the branches, namely
+;; the motive level and the motive. Indices precede the scrutinee.
+(def rec-rule () ((decl Json) (start U32)) Json
+  (begin
+    (let xs (items decl))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let cases (constructors (json-array xs)))
+    (let first (add start 2))
+    (let count (list-len (indices (json-array xs))))
+    (let size (add (add first (list-len cases)) count))
+    (let branches (list-fold cases (map-empty Json)
+      (lambda ((acc (Map Json)) (ctor Json)) (Map Json)
+        (begin
+          (let fields (items ctor))
+          (let label (atom (list-get-or fields 0 (json-null))))
+          (let flags (recursion-plan (json-array xs) (json-array fields)))
+          (let info (json-array (list Json (number (add first (map-len acc))) flags)))
+          (map-put acc (string-join (list String (string-concat name "") "-" label) "") info)))))
+    (json-array (list Json (json-string "rec") (number size) (number start) (json-object branches) (number count)))))
+
+;; Earlier fields in a dependent projection's result are projections
+;; from this same record. The generated signatures are checked in order.
+(def projections () ((globals (Map Json)) (decl Json) (start U32)) (Result (Map Json))
+  (begin
+    (let xs (items decl))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let ctor (list-get-or (constructors (json-array xs)) 0 (json-null)))
+    (let-mut earlier (map-empty Json))
+    (let-mut plans (list Json))
+    (for-each f (bindings ctor)
+      (begin
+        (let suffix (string-concat "-" (field f 0)))
+        (let id (string-concat name suffix))
+        (let domain (applied (json-array xs) ""))
+        (let params (bindings (list-get-or xs 3 (json-null))))
+        (let range (substitute (field f 1) (copy-map (json-object earlier))))
+        (let ty (pis (list-push params (pair "_dt" domain)) range))
+        (let rule (json-array (list Json (json-string "project") (number start)
+          (number (add start (map-len earlier))) (json-string (string-concat name "-mk")))))
+        (assign-root plans (list-push plans (json-array (list Json (json-string id) ty rule))))
+        (let proj (apply-term (applied (json-array xs) suffix) (json-string "_dt")))
+        (assign-root earlier (map-put earlier (field f 0) proj))
+        (unit)))
+    (list-fold plans (ok globals)
+      (lambda ((prior (Result (Map Json))) (node Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (let plan (items node))
+          (register acc (atom (list-get-or plan 0 (json-null))) (tail (list-get-or xs 2 (json-null)))
+            (list-get-or plan 1 (json-null)) (list-get-or plan 2 (json-null))))))))
+
+(def install-derived () ((globals (Map Json)) (decl Json)) (Result (Map Json))
+  (list-fold (derived-declarations decl) (ok globals)
+    (lambda ((prior (Result (Map Json))) (node Json)) (Result (Map Json))
+      (begin
+        (let-ok acc prior)
+        (let fields (items node))
+        (let name (atom (list-get-or fields 1 (json-null))))
+        (let-ok entry (verify (copy-map (json-object acc)) (string-concat name "")
+          (tail (list-get-or fields 2 (json-null))) (list-get-or fields 3 (json-null))
+          (list-get-or fields 4 (json-null))))
+        (ok (map-put acc name entry))))))
+
+(def declare-data () ((globals (Map Json)) (source Json)) (Result (Map Json))
+  (begin
+    (let raw (json-as-array source))
+    (let record (string-equal (head (json-array (field raw 1))) "structure"))
+    (let-ok decl (validate-data (copy-map (json-object globals)) source))
+    (let xs (items decl))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let levels (tail (list-get-or xs 2 (json-null))))
+    (let params (bindings (list-get-or xs 3 (json-null))))
+    (let start (add 1 (add (list-len levels) (list-len params))))
+    (let signature (pis (push-binders params (indices (json-array xs))) (list-get-or xs 4 (json-null))))
+    (let-ok family (register globals (string-concat name "") levels signature (json-null)))
+    (let label (string-concat name "-"))
+    (let cases (items (json-array xs)))
+    (let-ok ctors (list-fold (constructors (json-array xs)) (ok family)
+      (lambda ((prior (Result (Map Json))) (ctor Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (let fields (json-as-array ctor))
+          (let id (string-concat label (head (json-array (field fields 1)))))
+          (register acc id (tail (list-get-or cases 2 (json-null)))
+            (constructor-type (json-array cases) ctor) (json-null))))))
+    (let out (list-push (tail (list-get-or xs 2 (json-null))) (json-string "_dR")))
+    (let-ok rec (register ctors (string-concat name "-rec") out
+      (recursor-type (json-array xs) (json-string "_dR")) (rec-rule (json-array xs) start)))
+    (let-ok all (if record (projections rec (json-array xs) start) (ok rec)))
+    (install-derived all (json-array xs))))

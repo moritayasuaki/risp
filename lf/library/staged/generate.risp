@@ -1,0 +1,123 @@
+;; Compile selected LF equations into a typed Risp code template.
+;; The goal is a runtime argument. The stage has no access to the proof
+;; context beyond the selected equation names and their signatures.
+(import "../../../bootstrap/reader.risp" lex-identifier lex-equal)
+(import "../tactic/syntax.risp" atom head items copy-map telescope unapply)
+(import "code.risp" literal tree-code)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+(export stage-source staged-rewrite)
+
+;; Only decreasing orientations are automatic. In particular a commutative
+;; law must never be used in a loop in both directions.
+(def level-rules () () (List String)
+  (list String "Level-Prop-eq" "Level-Type-eq" "Level-Pi-eq"
+    "Level-imax-zero" "Level-imax-succ" "Level-imax-zero-left" "Level-imax-self"
+    "Level-max-zero-left" "Level-max-zero-right" "Level-max-succ" "Level-max-self"))
+
+;; Select computation equations by their actual left hand side, so a
+;; suffix alone never admits a constructor or an induction hypothesis.
+(def equation-root () ((signature Json)) String
+  (begin
+    (let split (telescope signature (list Json)))
+    (let target (items (field split 1)))
+    (let eq (unapply (list-get-or target 1 (json-null))))
+    (let root (atom (list-get-or (unapply (list-get-or eq 2 (json-null))) 0 (json-null))))
+    (let bound (list-fold (field split 0) (map-empty Bool)
+      (lambda ((seen (Map Bool)) (param Json)) (Map Bool)
+        (map-put seen (head param) #t))))
+    (if (string-equal (atom (list-get-or target 0 (json-null))) "Holds")
+      (if (if (lex-equal (list-len eq) 4) (string-equal (atom (list-get-or eq 0 (json-null))) "Eq") #f)
+        (if (map-has bound root) "" root) "")
+      "")))
+
+(def data-rules () ((ctx (Map Json))) (List String)
+  (list-filter (map-keys ctx)
+    (lambda ((name String)) Bool
+      (if (if (string-contains name "-fold-") #t
+            (if (string-contains name "-rec-") #t (string-contains name "-mk")))
+        (begin
+          (let root (equation-root (map-get-or ctx name (json-null))))
+          (if (string-equal root "") #f
+            (string-equal (list-get-or (string-split name (string-concat root "-")) 0 "?") "")))
+        #f))))
+
+;; A named lemma is allowed too. All of its arguments must be
+;; recoverable from the matched left-hand side. Deduplicate in order.
+(def select-rules () ((ctx (Map Json)) (args (List Json))) (Result (List String))
+  (begin
+    (let-ok selectors (expect (if (is-zero (list-len args)) #f #t)
+      "stage-rw expects levels, data or an equality lemma"))
+    (let-mut names (list String))
+    (let-mut seen (map-empty Bool))
+    (for-each arg args
+      (begin
+        (let token (atom arg))
+        (let selected (if (string-equal token "levels") (level-rules)
+          (if (string-equal token "data") (data-rules (copy-map (json-object ctx))) (list String token))))
+        (for-each name selected
+          (if (map-has seen name) (unit)
+            (begin
+              (assign-root names (list-push names (string-concat name "")))
+              (assign-root seen (map-put seen name #t))
+              (unit))))))
+    (let-ok nonempty (expect (if (is-zero (list-len names)) #f #t) "stage-rw found no equations"))
+    (ok names)))
+
+;; Each static equation wraps the preceding code value. Splicing yields
+;; one residual pass with fixed dispatch order, no search over the global
+;; signature and no dynamically interpreted tactic commands.
+(def specialize () ((ctx (Map Json)) (rules (List String))) (Result String)
+  (begin
+    (let initial "(code ((goal Json)) (Result (Pair Json Json)) (ok (pair goal (json-null))))")
+    (list-fold rules (ok initial)
+      (lambda ((prior (Result String)) (name String)) (Result String)
+        (begin
+          (let-ok plan prior)
+          (let-ok valid (expect (lex-identifier (string-concat name "")) "stage-rw expects a lemma name"))
+          (let-ok known (expect (map-has ctx name) (string-concat "unknown staged equation " name)))
+          (let root (equation-root (map-get-or ctx name (json-null))))
+          (let-ok rigid (expect (lex-identifier (string-concat root ""))
+            (string-concat "stage-rw expects a rigid Eq left side in " name)))
+          (let-ok signature (tree-code (map-get-or ctx name (json-null))))
+          (ok (string-join (list String
+            "(code ((goal Json)) (Result (Pair Json Json))"
+            "(stage-attempt (splice (Json) (Result (Pair Json Json))" plan "goal)"
+            (literal root) (literal name) signature "))") " ")))))))
+
+;; A staged base takes definitions, not file-relative imports. Link the
+;; fixed library module with the interpreter's residual command in memory.
+(def stage-source () ((ctx (Map Json)) (args (List Json))) (Result String)
+  (begin
+    (let-ok rules (select-rules (copy-map (json-object ctx)) args))
+    (let-ok plan (specialize ctx rules))
+    (let-ok base (risp-output (list String (risp-path) "residual" "lf/library/staged/runtime.risp")
+      "" "could not link stage-rw runtime"))
+    (ok (string-join (list String "(staged 1 (base" base ")"
+      "(emit rewrite (Json) Unit"
+      "(glet pass (Code (Json) (Result (Pair Json Json)))" plan
+      "(code ((input Json)) Unit (stage-run input"
+      "(lambda ((goal Json)) (Result (Pair Json Json))"
+      "(splice (Json) (Result (Pair Json Json)) pass goal)))))))") "\n"))))
+
+(def staged-rewrite () ((ctx (Map Json)) (goal Json) (args (List Json)))
+    (Result (Pair Json (List Json)))
+  (begin
+    (let-ok native (expect (if (map-has ctx "universe globals") #f #t)
+      "stage-rw requires a native LF proof"))
+    (let raw (json-as-array goal))
+    (let-ok holds (expect (string-equal (atom (list-get-or (field raw 1) 0 (json-null))) "Holds")
+      "stage-rw expects a Holds goal"))
+    (let-ok source (stage-source ctx args))
+    (let input (string-join (list String "(json " (literal (json-stringify goal)) ")") ""))
+    (let-ok output (risp-output (list String (risp-path) "run" "-" "rewrite" input)
+      source "could not run stage-rw"))
+    (let-ok reply (json-parse output))
+    (if (string-equal (json-kind reply) "string")
+      (err (Pair Json (List Json)) (atom reply))
+      (begin
+        (let fields (items reply))
+        (let wrappers (items (list-get-or fields 1 (json-null))))
+        (let-ok valid (expect (if (lex-equal (list-len fields) 2)
+          (if (is-zero (list-len wrappers)) #f #t) #f) "malformed stage-rw result"))
+        (ok (pair (list-get-or fields 0 (json-null)) wrappers))))))

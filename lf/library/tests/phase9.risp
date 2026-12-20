@@ -1,0 +1,121 @@
+(import "fixtures.risp" stage-native-input stage-input)
+(import "../proof.risp" check-proofs proof-source)
+(import "../examples/staged-rewrite.risp" (proof as level-rewrite))
+(import "../examples/staged-data.risp" (proof as data-rewrite))
+(import "../standard.risp" standard-modules)
+(import "../native.risp" verify-module)
+(import "../audit.risp" audit-json)
+(import "../tactic/syntax.risp" items atom)
+(import "../tree.risp" contains-term replace-one lf-block)
+(import "../data/terms.risp" theorem)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+;; Generate certificates through the library. Replay the actual emitted
+;; source directly with the native checker, without invoking the rewriter.
+(def emit-proofs () ((levels Bool)) (Result (List Json))
+  (begin
+    (let-ok files (if levels
+      (begin
+        (let-ok modules (standard-modules (list String "nat" "order" "universe")))
+        (let-ok client (level-rewrite))
+        (ok (list-push modules client)))
+      (begin
+        (let-ok client (data-rewrite))
+        (ok (list (Pair String Json) client)))))
+    (let-ok source (proof-source files levels #f))
+    (let-ok plain (expect (if (contains-term (json-array source) (json-string "stage-rw")) #f #t)
+      "tactic script left in emitted LF"))
+    (let-ok replay (verify-module "replay" (items (json-array source))))
+    (ok source)))
+
+;; Tactic expansion gives each client theorem its own named block.
+(def client-name () ((block Json)) String
+  (begin
+    (let decl (items (list-get-or (items block) 1 (json-null))))
+    (atom (list-get-or decl 1 (json-null)))))
+
+;; Edit only the specified theorem. For the endpoint test, keep its
+;; accepted evidence intact and change only the type.
+(def tamper () ((source (List Json)) (name String) (statement Bool)
+    (before Json) (after String)) (Result Unit)
+  (begin
+    (let id (string-concat name ""))
+    (let found (list-filter source (lambda ((block Json)) Bool
+      (string-equal (client-name block) id))))
+    (let-ok one (expect (lex-equal (list-len found) 1) "missing client theorem"))
+    (let target (items (list-get-or (items (list-get-or found 0 (json-null))) 1 (json-null))))
+    (let-ok changed (replace-one (list-get-or target (if statement 2 3) (json-null))
+      before (json-string after)))
+    (let modified (list Json (if statement
+      (theorem (string-concat name "") changed (list-get-or target 3 (json-null)))
+      (theorem (string-concat name "") (list-get-or target 2 (json-null)) changed))))
+    (let blocks (list-map source (lambda ((block Json)) Json
+      (begin
+        (let fields (items block))
+        (if (string-equal (client-name (json-array fields)) name)
+          (lf-block (list-get-or modified 0 (json-null)))
+          (json-array fields))))))
+    (match-result (verify-module "tampered" blocks)
+      (ok _ (err Unit "native LF accepted altered evidence"))
+      (err why (expect (if (string-contains why "StaticError LF type mismatch") #t
+        (string-contains why "StaticError application needs a Pi type")) why)))))
+
+(def symbolic-pi () () Datum
+  (quote (app (app Level-Pi (app Level-Type u))
+              (app Level-Type (app (app Level-max Level-Prop) v)))))
+
+(def type-endpoint () () Datum
+  (quote (app Level-Type u)))
+
+(def test-native-universe-and-fold () () (Result Unit)
+  (begin
+    (let-ok source (emit-proofs #t))
+    (let goal (list-filter source (lambda ((block Json)) Bool
+      (begin
+        (let name (client-name block))
+        (if (string-equal name "staged-pi-type") #t
+          (if (string-equal name "staged-pi-prop") #t (string-equal name "staged-fold-type")))))))
+    (let-ok original-pi (stage-input "lf/library/tests/phase9.risp" "symbolic-pi"))
+    (let-ok original (expect (contains-term (json-array goal) original-pi)
+      "emission lost the original symbolic product universe"))
+    (let-ok steps (list-fold (list String "Level-Pi-eq" "Level-imax-succ" "Level-max-succ"
+        "Level-imax-zero" "eq-subst-rev" "Nat-fold-succ") (ok (unit))
+      (lambda ((prior (Result Unit)) (step String)) (Result Unit)
+        (begin
+          (let-ok valid prior)
+          (expect (contains-term (json-array goal) (json-string (string-concat step ""))) (string-concat "missing proof step " step))))))
+    (let-ok wrong (tamper (items (json-array source)) "staged-fold-type" #f (json-string "Nat-fold-succ") "Nat-fold-zero"))
+    (let-ok endpoint (stage-input "lf/library/tests/phase9.risp" "type-endpoint"))
+    (tamper source "staged-fold-type" #t endpoint "Nat-zero")))
+
+(def test-native-projection-and-fold () () (Result Unit)
+  (begin
+    (let-ok source (emit-proofs #f))
+    (let proof (list-filter source (lambda ((block Json)) Bool
+      (string-equal (client-name block) "staged-read-codomain"))))
+    (let-ok proj (expect (contains-term (json-array proof) (json-string "FunctionSort-codomain-mk")) "missing projection evidence"))
+    (let-ok fold (expect (contains-term (json-array proof) (json-string "SortCode-fold-type")) "missing fold evidence"))
+    (let-ok data (audit-json (items (json-array source))))
+    (let-ok deps (from-checked (json-get data "staged-read-codomain") "missing audited proof"))
+    (let-ok used (expect (string-contains (json-stringify deps) "\"eq-subst\"") "transport did not use eq-subst"))
+    (tamper source "staged-read-prop" #f (json-string "SortCode-fold-prop") "SortCode-fold-type")))
+
+;; The rewritten goal still needs evidence. A term of the wrong type
+;; cannot pass by rewriting the original statement or dropping the goal.
+(def stale-evidence () () Datum
+  (quote
+    ((theorem broken
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Pi (y (El A))
+             (Pi (e (Holds (apps Eq A x y)))
+               (Pi (P (Pi (z (El A)) Prop)) (Pi (h (Holds (app P x))) (Holds (app P x))))))))
+       (by (intro A x y e P h) (stage-rw e) (exact h))))))
+
+(def test-wrong-proof-after-staged-rewrite () () (Result Unit)
+  (begin
+    (let-ok proof (stage-native-input "lf/library/tests/phase9.risp" "stale-evidence"))
+    (match-result (check-proofs (list (Pair String Json) (pair "broken.risp" proof)))
+      (ok _ (err Unit "accepted stale evidence for the rewritten goal"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))

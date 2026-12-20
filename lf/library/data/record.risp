@@ -1,0 +1,92 @@
+;; A projection is a fold that returns one constructor argument. Its
+;; computation theorem is the fold equation with exactly that branch.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "../tactic/syntax.risp" apply-term items)
+(import "terms.risp" el holds equal-at apps pis lams theorem sort-binders refs push-binders)
+(export projections)
+
+(def keep () ((s String)) String s)
+(def keep-field () ((b (Pair String Json))) (Pair String Json) b)
+
+(def define () ((id String) (binders (List (Pair String Json))) (ty Json) (body Json)) Json
+  (begin
+    (let names (list-map binders (lambda ((b (Pair String Json))) String (field b 0))))
+    (theorem id (pis binders ty) (lams names body))))
+
+(def replace-at () ((xs (List Json)) (index U32) (value Json)) (List Json)
+  (list-fold xs (list Json)
+    (lambda ((row (List Json)) (x Json)) (List Json)
+      (begin
+        (let at (lex-equal (list-len row) index))
+        (list-push row (if at value x))))))
+
+;; For the induction case start at mk xs = mk xs. Rewrite the fields of
+;; the left side one at a time using the projection equations backwards.
+(def eta-case () ((specialize (Fn (String) Json)) (xs (List String))
+    (fields (List (Pair String Json)))) Json
+  (begin
+    (let args (refs (list-map xs (fn-val keep))))
+    (let mk (lambda () Json (apps (invoke specialize "-mk") (items (json-array args)))))
+    (let-mut row (refs (list-map xs (fn-val keep))))
+    (let-mut proof (apps (json-string "eq-refl") (list Json (invoke specialize "") (invoke mk))))
+    (let-mut index 0)
+    (for-each member fields
+      (begin
+        (let suffix (string-concat "-" (field member 0)))
+        (let partial (replace-at (items (json-array row)) index (json-string "_dz")))
+        (let predicate (lams (list String "_dz") (apps (json-string "Eq")
+          (list Json (invoke specialize "") (apps (invoke specialize "-mk") partial) (invoke mk)))))
+        (let equation (apps (invoke specialize (string-concat suffix "-mk")) (refs (list-map xs (fn-val keep)))))
+        (assign-root row (replace-at row index (apply-term (invoke specialize suffix) (invoke mk))))
+        (assign-root proof (apps (json-string "eq-subst-rev") (list Json
+          (field member 1) (list-get-or row index (json-null))
+          (json-string (list-get-or xs index "")) predicate equation proof)))
+        (assign-root index (add index 1))
+        (unit)))
+    (lams xs proof)))
+
+(def projections () ((name String) (params (List String)) (fields (List (Pair String Json))))
+    (List Json)
+  (begin
+    ;; Specialize every generated symbol to the same sort parameters.
+    (let prefix (string-concat name ""))
+    (let args (refs (list-map params (fn-val keep))))
+    (let specialize (lambda ((suffix String)) Json
+      (apps (json-string (string-concat prefix suffix)) (items (json-array args)))))
+    (let inputs (list-fold fields (list (Pair String Json))
+      (lambda ((bs (List (Pair String Json))) (f (Pair String Json))) (List (Pair String Json))
+        (begin
+          (let x (string-concat "_dx" (format-u32 (list-len bs))))
+          (list-push bs (pair x (el (field f 1))))))))
+    (let xs (list-map inputs (lambda ((b (Pair String Json))) String (field b 0))))
+    (let record (list-push (sort-binders (list-map params (fn-val keep))) (pair "_dv" (el (invoke specialize "")))))
+    (let constructor (push-binders (sort-binders params) inputs))
+    (let sorts (list-map fields (lambda ((f (Pair String Json))) Json (field f 1))))
+    (let-mut defs (list Json))
+    (let-mut projected (list Json))
+    (for-each member (list-map fields (fn-val keep-field))
+      (begin
+        (let i (list-len projected))
+        (let suffix (string-concat "-" (field member 0)))
+        (let id (string-concat name suffix))
+        (let names (list-map xs (fn-val keep)))
+        (let x (json-string (list-get-or xs i "")))
+        (let select (lambda () Json (lams names x)))
+        (let fold (apps (invoke specialize "-fold")
+          (list Json (list-get-or sorts i (json-null)) (invoke select) (json-string "_dv"))))
+        (let proj (define (string-concat id "") (list-map record (fn-val keep-field)) (el (field member 1)) fold))
+        (let value (apps (invoke specialize "-mk") (refs (list-map xs (fn-val keep)))))
+        (let law (equal-at (list-get-or sorts i (json-null))
+          (apply-term (invoke specialize (string-concat suffix "")) value) (json-string (list-get-or xs i ""))))
+        (let proof (apps (apps (invoke specialize "-fold-mk")
+          (list Json (list-get-or sorts i (json-null)) (invoke select))) (refs (list-map xs (fn-val keep)))))
+        (let equation (define (string-concat id "-mk") (list-map constructor (fn-val keep-field)) law proof))
+        (assign-root defs (list-push (list-push defs proj) equation))
+        (assign-root projected (list-push projected (apply-term (invoke specialize suffix) (json-string "_dv"))))
+        (unit)))
+    (let rebuilt projected)
+    (let goal (lambda () Json (apps (json-string "Eq") (list Json (invoke specialize "")
+      (apps (invoke specialize "-mk") (items (json-array rebuilt))) (json-string "_dv")))))
+    (let motive (lams (list String "_dv") (invoke goal)))
+    (let eta (apps (invoke specialize "-ind") (list Json motive (eta-case specialize xs fields) (json-string "_dv"))))
+    (list-push defs (define (string-concat name "-eta") record (holds (invoke goal)) eta))))

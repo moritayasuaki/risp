@@ -1,0 +1,122 @@
+;; Membership is propositional. It needs no Boolean comparison on A.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol List-mem-step)
+      (quote ((A Sort) (y (El A)) (x (El A)) (xs (El (app List A))) (rest Prop)))
+      (quote Prop)
+      (quote (apps Or (apps Eq A y x) rest)))
+
+    (invoke define (symbol List-mem)
+      (quote ((A Sort) (y (El A))))
+      (quote (Pi (xs (El (app List A))) Prop))
+      (quote (apps List-prop-rec A False (apps List-mem-step A y))))
+
+    (invoke define (symbol List-mem-nil)
+      (quote ((A Sort) (y (El A))))
+      (quote (Holds (apps Iff (apps List-mem A y (app List-nil A)) False)))
+      (quote (apps List-prop-rec-nil A False (apps List-mem-step A y))))
+
+    (invoke define (symbol List-mem-cons)
+      (quote ((A Sort) (y (El A))))
+      (quote
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (apps Iff (apps List-mem A y (apps List-cons A x xs))
+            (apps Or (apps Eq A y x) (apps List-mem A y xs)))))))
+      (quote (apps List-prop-rec-cons A False (apps List-mem-step A y))))
+
+    ;; List-all A P xs means that P holds at every member of xs.
+    (invoke define (symbol List-all)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop)) (xs (El (app List A)))))
+      (quote Prop)
+      (quote (apps Forall A (lam y (apps Imp (apps List-mem A y xs) (app P y))))))
+
+    (invoke define (symbol List-all-intro)
+      (quote
+        ((A Sort)
+         (P (Pi (y (El A)) Prop))
+         (xs (El (app List A)))
+         (f (Pi (y (El A)) (Pi (m (Holds (apps List-mem A y xs))) (Holds (app P y)))))))
+      (quote (Holds (apps List-all A P xs)))
+      (quote
+        (apps forall-intro A (lam y (apps Imp (apps List-mem A y xs) (app P y)))
+          (lam y (apps imp-intro (apps List-mem A y xs) (app P y) (app f y))))))
+
+    (invoke define (symbol List-all-elim)
+      (quote
+        ((A Sort)
+         (P (Pi (y (El A)) Prop))
+         (xs (El (app List A)))
+         (h (Holds (apps List-all A P xs)))
+         (y (El A))))
+      (quote (Pi (m (Holds (apps List-mem A y xs))) (Holds (app P y))))
+      (quote
+        (apps imp-elim (apps List-mem A y xs) (app P y)
+          (apps forall-elim A (lam z (apps Imp (apps List-mem A z xs) (app P z))) h y))))
+
+    (invoke define (symbol List-all-nil)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop))))
+      (quote (Holds (apps List-all A P (app List-nil A))))
+      (quote
+        (apps List-all-intro A P (app List-nil A)
+          (lam y (lam m (apps false-elim (app P y)
+            (apps iff-forward (apps List-mem A y (app List-nil A)) False
+              (apps List-mem-nil A y) m)))))))
+
+    (invoke define (symbol List-all-cons)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop)) (x (El A)) (xs (El (app List A)))))
+      (quote
+        (Holds (apps Iff (apps List-all A P (apps List-cons A x xs))
+          (apps And (app P x) (apps List-all A P xs)))))
+      (quote
+        (apps iff-intro (apps List-all A P (apps List-cons A x xs))
+          (apps And (app P x) (apps List-all A P xs))
+          ;; The head and every member of the tail belong to the whole list.
+          (lam h (apps and-intro (app P x) (apps List-all A P xs)
+            (apps List-all-elim A P (apps List-cons A x xs) h x
+              (apps iff-backward (apps List-mem A x (apps List-cons A x xs))
+                (apps Or (apps Eq A x x) (apps List-mem A x xs))
+                (apps List-mem-cons A x x xs)
+                (apps or-left (apps Eq A x x) (apps List-mem A x xs) (apps eq-refl A x))))
+            (apps List-all-intro A P xs
+              (lam y (lam m (apps List-all-elim A P (apps List-cons A x xs) h y
+                (apps iff-backward (apps List-mem A y (apps List-cons A x xs))
+                  (apps Or (apps Eq A y x) (apps List-mem A y xs))
+                  (apps List-mem-cons A y x xs)
+                  (apps or-right (apps Eq A y x) (apps List-mem A y xs) m))))))))
+          ;; Conversely, transport P x along equality or use the tail hypothesis.
+          (lam h (apps List-all-intro A P (apps List-cons A x xs)
+            (lam y (lam m (apps or-elim (apps Eq A y x) (apps List-mem A y xs) (app P y)
+              (apps iff-forward (apps List-mem A y (apps List-cons A x xs))
+                (apps Or (apps Eq A y x) (apps List-mem A y xs))
+                (apps List-mem-cons A y x xs) m)
+              (lam e (apps eq-subst-rev A y x P e
+                (apps and-left (app P x) (apps List-all A P xs) h)))
+              (apps List-all-elim A P xs
+                (apps and-right (app P x) (apps List-all A P xs) h) y)))))))))
+
+    (invoke theorem (symbol List-mem-head)
+      (quote ((A Sort) (x (El A)) (xs (El (app List A)))))
+      (quote (Holds (apps List-mem A x (apps List-cons A x xs))))
+      (quote
+        ((intro A x xs)
+           (apply iff-backward _ (apps Or (apps Eq A x x) (apps List-mem A x xs)))
+             (apply List-mem-cons)
+             (apply or-left) (rfl))))
+
+    (invoke theorem (symbol List-mem-tail)
+      (quote
+        ((A Sort)
+         (x (El A))
+         (xs (El (app List A)))
+         (y (El A))
+         (m (Holds (apps List-mem A y xs)))))
+      (quote (Holds (apps List-mem A y (apps List-cons A x xs))))
+      (quote
+        ((intro A x xs y m)
+           (apply iff-backward _ (apps Or (apps Eq A y x) (apps List-mem A y xs)))
+             (apply List-mem-cons)
+             (apply or-right) (exact m))))))

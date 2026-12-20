@@ -1,0 +1,170 @@
+(import "../proof.risp" proof-source replay-proofs)
+(import "../native.risp" verify-module)
+(import "../modules.risp" check-modules)
+(import "../audit.risp" declarations)
+(import "../tactic/syntax.risp" atom items head)
+(import "fixtures.risp" stage-native-input)
+(import "std/test" expect)
+
+(def module-input () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/modules.risp" name))
+
+;; Small signature to exercise the native verifier independently of the standard library.
+(def signature () () Datum
+  (quote
+    ((family Prop type)
+     (family Holds (Pi (p Prop) type))
+     (rule P Prop)
+     (rule Q Prop)
+     (rule h (Holds P)))))
+
+(def check () ((name String)) (Result Unit)
+  (begin
+    (let-ok base (module-input "signature"))
+    (let-ok extra (module-input name))
+    (let signature (list Json base))
+    (check-modules (list-push (items (json-array signature)) extra) signature (fn-val verify-module))))
+
+(def reject () ((name String) (expected String)) (Result Unit)
+  (match-result (check name)
+    (ok _ (err Unit (string-concat "expected rejection for " expected)))
+    (err why (expect (string-contains why expected) why))))
+
+(def shadowing () () Datum
+  (quote
+    ((theorem prior (Holds P) h)
+     (theorem shadow (Pi (prior (Holds Q)) (Holds Q)) (lam prior prior))
+     (theorem use (Holds P) prior)
+     (theorem apply-use (Pi (f (Pi (x (Holds P)) (Holds Q))) (Holds Q))
+       (lam f (app shadow (app f use)))))))
+
+(def test-modular-imports-preserve-scope () () (Result Unit)
+  (check "shadowing"))
+
+(def invalid-dependency () () Datum
+  (quote ((theorem invalid (Holds Q) h) (theorem use (Holds Q) invalid))))
+
+(def test-modular-verifies-earlier-bodies () () (Result Unit)
+  (reject "invalid-dependency" "module invalid:"))
+
+(def wrong-statement () () Datum
+  (quote ((theorem earlier (Holds P) h) (theorem wrong (Holds Q) earlier))))
+
+(def test-modular-imports-exact-statements () () (Result Unit)
+  (reject "wrong-statement" "StaticError LF type mismatch"))
+
+(def cycle () () Datum
+  (quote ((theorem self (Holds Q) self))))
+
+(def forward-reference () () Datum
+  (quote ((theorem first (Holds P) later) (theorem later (Holds P) h))))
+
+(def test-modular-rejects-cycles-and-forward-references () () (Result Unit)
+  (begin
+    (let-ok cyclic (reject "cycle" "unresolved LF term"))
+    (reject "forward-reference" "unresolved LF term")))
+
+(def unused-invalid () () Datum
+  (quote ((theorem good (Holds P) h) (theorem bad Prop h))))
+
+(def untrusted-rule () () Datum
+  (quote ((rule extra (Holds Q)))))
+
+(def same-name () () Datum
+  (quote ((theorem same (Holds P) h) (theorem same (Holds P) h))))
+
+(def test-modular-checks-whole-signature () () (Result Unit)
+  (begin
+    (let-ok unused (reject "unused-invalid" "LF type mismatch"))
+    (let-ok assumption (reject "untrusted-rule" "outside the trusted foundation"))
+    (reject "same-name" "duplicate LF declaration")))
+
+(def proof-dependent () () Datum
+  (quote
+    ((theorem prior (Holds P) h)
+     (theorem bad
+       (Pi (f (Pi (x (Holds P)) Prop)) (Pi (hf (Holds (app f prior))) (Holds (app f prior))))
+       (lam f (lam hf hf))))))
+
+(def test-modular-rejects-proof-dependent-signatures () () (Result Unit)
+  (reject "proof-dependent" "signature depends on proof prior"))
+
+(def test-replay-refuses-missing-foundation () () (Result Unit)
+  (match-result (replay-proofs (list Json) #f)
+    (ok _ (err Unit "accepted replay without a foundation"))
+    (err why (expect (string-contains why "original library prefix") why))))
+
+(def truth () () Datum
+  (quote ((theorem truth (Holds True) (by (exact true-intro))))))
+
+(def forged-rule () () Datum
+  (quote ((rule forged (Holds False)))))
+
+(def test-replay-checks-the-expanded-signature () () (Result Unit)
+  (begin
+    (let-ok proof (module-input "truth"))
+    (let-ok forged (module-input "forged-rule"))
+    (let files (list (Pair String Json) (pair "truth.risp" proof)))
+    (let-ok source (proof-source files #f #f))
+    (let-ok valid (replay-proofs (items (json-array source)) #f))
+    (match-result (replay-proofs (list-push source forged) #f)
+      (ok _ (err Unit "accepted a new rule after the foundation"))
+      (err why (expect (string-contains why "outside the trusted foundation forged") why)))))
+
+(def retry-signature () () Datum
+  (quote
+    ((family Sort type) (family El (Pi (T Sort) type))
+     (family Prop type) (family Holds (Pi (p Prop) type))
+     (rule A Sort) (rule x (El A)) (rule _general Prop) (rule bad (Holds _general))
+     (rule R (Pi (T Sort) (Pi (t (El T)) Prop)))
+     (rule introR (Pi (T Sort) (Pi (t (El T)) (Holds (app (app R T) t))))))))
+
+(def with-definitions () ((trial Datum)) Datum
+  (cons (quote (theorem D Sort A))
+    (cons (quote (theorem y (El D) x))
+      (cons trial (quote ())))))
+
+(def valid-trial () () Datum
+  (with-definitions (quote (theorem trial (Holds (app (app R D) y)) (app (app introR D) y)))))
+
+(def invalid-trial () () Datum
+  (with-definitions (quote (theorem trial (Holds (app (app R D) y)) bad))))
+
+;; Simulate only the initial conversion limit on this small example. Both
+;; resulting obligations still go to the native verifier. The second
+;; definition depends on the first, and _general is already taken.
+(def retry-case () ((fixture String) (reject-instance Bool)) (Result Unit)
+  (begin
+    (let-ok base (module-input "retry-signature"))
+    (let-ok trial (module-input fixture))
+    (let signature (list Json base))
+    (let src (list-push (items (json-array signature)) trial))
+    (let verify (lambda ((name String) (task (List Json))) (Result Unit)
+      (begin
+        (let-ok rows (declarations (items (json-array task))))
+        (let trials (list-filter rows (lambda ((row Json)) Bool
+          (string-equal (atom (list-get-or (items row) 1 (json-null))) "trial"))))
+        (let row (items (list-get-or trials 0 (json-null))))
+        (let goal (items (list-get-or row 2 (json-null))))
+        (if (string-equal (atom (list-get-or goal 0 (json-null))) "Holds")
+          (err Unit "module trial:1:1 Limit Limit(proof): LF checking or conversion budget exhausted")
+          (begin
+            (let binder (list-get-or goal 1 (json-null)))
+            (let special (string-equal (head binder) "_general_"))
+            (let-ok checked (verify-module name task))
+            (if (if reject-instance special #f)
+              (err Unit "specialization refused") (ok (unit))))))))
+    (check-modules src signature verify)))
+
+(def test-modular-abstracts-dependent-definitions () () (Result Unit)
+  (retry-case "valid-trial" #f))
+
+(def test-modular-checks-general-proof () () (Result Unit)
+  (match-result (retry-case "invalid-trial" #f)
+    (ok _ (err Unit "accepted an invalid generalized proof"))
+    (err why (expect (string-contains why "StaticError LF type mismatch") why))))
+
+(def test-modular-requires-specialization () () (Result Unit)
+  (match-result (retry-case "valid-trial" #t)
+    (ok _ (err Unit "accepted a proof without its specialization"))
+    (err why (expect (string-contains why "specialization refused") why))))

@@ -4,7 +4,12 @@
 (import "std/test" expect)
 (import "forms.risp" forms children quote-lean)
 (import "elaborate.risp" declarations)
-(import "util.risp" cat rows starts replace-all)
+(import "util.risp" cat rows starts replace-all replace-one)
+(import "../../../lf/library/native.risp" emit-contract)
+(import "../../../lf/contracts/word-contract.risp" (proof as word-contract))
+(import "../../../lf/contracts/write-text.risp" (proof as text-contract))
+(import "../../../lf/contracts/writer-factory.risp" (proof as factory-contract))
+(import "../../../lf/contracts/file-write.risp" (proof as file-contract))
 (export contracts)
 
 (def is-lf () ((s String)) Bool (starts s "( lf "))
@@ -22,16 +27,16 @@
     (let-ok same (equal (string-join (forms code) "\n") (string-join (forms residual) "\n")))
     (equal actual visible)))
 
-(def lf-case () ((dir String) (lean String) (row (List String))) (Result Unit)
+(def lf-case () ((dir String) (lean String) (inputs (List (Pair String String)))
+    (row (List String))) (Result Unit)
   (begin
     (let writer (string-equal (list-get-or row 0 "") "writer"))
     (let wanted (string-equal (list-get-or row 1 "") "yes"))
-    (let source (list-fold (list String "lf/return-proof.risp" "lf/word-property.risp" "examples/generated-inc.risp" "lf/write-text.risp" "lf/write-text.lf" "examples/factory-io.risp" "lf/writer-factory.lf" "lf/file-write.risp" "lf/file-write.lf")
-      (list-get-or row 2 "")
-      (lambda ((text String) (path String)) String
+    (let source (list-fold inputs (list-get-or row 2 "")
+      (lambda ((text String) (input (Pair String String))) String
         (begin
-          (let marker (cat (list String "@" (string-concat path "") "@")))
-          (if (string-contains text marker) (replace-all text marker (read-file path)) text)))))
+          (let marker (cat (list String "@" (field input 0) "@")))
+          (if (string-contains text marker) (replace-all text marker (field input 1)) text)))))
     (let file (path-join dir "law.risp"))
     (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
     (let-ok checked (run "target/debug/risp" (list String "check" (string-concat file ""))))
@@ -52,19 +57,36 @@
       "\n#eval compareLF " (if writer "true " "false ") (if wanted "true" "false")
       " [" (string-join names ", ") "] " (quote-lean residual) " [\n  " (string-join decls ",\n  ") "]\n"))))))
 
+(def contract-input () ((staged (Result (Pair String Json)))) (Result (Pair String String))
+  (begin
+    (let-ok file staged)
+    (let-ok source (emit-contract (field file 1)))
+    (ok (pair (field file 0) source))))
+
 (def contracts () ((dir String)) (Result Unit)
   (begin
+    ;; Stage each contract once. Only program markers use raw file contents.
+    (let-ok word (contract-input (word-contract)))
+    (let-ok text (contract-input (text-contract)))
+    (let-ok factory (contract-input (factory-contract)))
+    (let-ok file (contract-input (file-contract)))
     (let src "lf/file-write.risp")
-    (let law "lf/file-write.lf")
+    (let law (path-join dir "notes.lf"))
+    (let-ok saved (try-write-file (string-concat law "") (string-concat (field file 1) "")))
     (let-ok proved (command "target/debug/risp" (list String "prove" (string-concat src "") (string-concat law ""))))
     (let broken (path-join dir "damaged.lf"))
-    (let-ok bad (try-write-file (string-concat broken "")
-      (replace-all (read-file law) "(str \"note: \")" "(str \"other\")")))
+    (let-ok damaged (replace-one (string-concat (field file 1) "") "(str \"note: \")" "(str \"other\")"))
+    (let-ok bad (try-write-file (string-concat broken "") damaged))
     (let-ok rejected (reject "target/debug/risp" (list String "prove" src broken) "StaticError"))
+    (let inputs (list-fold (list String "lf/return-proof.risp" "lf/word-property.risp"
+        "examples/generated-inc.risp" "lf/write-text.risp" "examples/factory-io.risp" "lf/file-write.risp")
+      (list (Pair String String) word text factory file)
+      (lambda ((files (List (Pair String String))) (path String)) (List (Pair String String))
+        (list-push files (pair (string-concat path "") (read-file path))))))
     (let lean (path-join dir "Proofs.lean"))
     (let-ok init (try-write-file (string-concat lean "") (read-file "tools/verify/artifact/Contracts.lean.in")))
     (let proof (string-concat lean ""))
     (let-ok checked (rows "contracts.jsonl" 58
-      (lambda ((row (List String))) (Result Unit) (lf-case dir lean row))))
+      (lambda ((row (List String))) (Result Unit) (lf-case dir lean inputs row))))
     (let-ok verified (command "lake" (list String "env" "lean" proof)))
     (ok (print "Lean and Rust agreed on 58 LF modules including 23 indexed file-write contracts."))))

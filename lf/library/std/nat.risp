@@ -1,0 +1,151 @@
+;; Unary natural numbers are lists over a singleton. A successor adds
+;; exactly one star. No natural number rules are needed.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Nat-unit (star))))
+
+    (invoke define (symbol Nat)
+      (quote ())
+      (quote Sort)
+      (quote (app List Nat-unit)))
+
+    (invoke define (symbol Nat-zero)
+      (quote ())
+      (quote (El Nat))
+      (quote (app List-nil Nat-unit)))
+
+    (invoke define (symbol Nat-succ)
+      (quote ())
+      (quote (Pi (n (El Nat)) (El Nat)))
+      (quote (apps List-cons Nat-unit Nat-unit-star)))
+
+    ;; In the cons branch the head can only be star, so the step for
+    ;; Nat-succ suffices for every list of units.
+    (invoke define (symbol Nat-ind)
+      (quote
+        ((P (Pi (n (El Nat)) Prop))
+         (base (Holds (app P Nat-zero)))
+         (step (Pi (k (El Nat)) (Pi (ih (Holds (app P k))) (Holds (app P (app Nat-succ k))))))))
+      (quote (Pi (n (El Nat)) (Holds (app P n))))
+      (quote
+        (apps List-ind Nat-unit P base (lam head (lam xs (lam ih
+          (apps Nat-unit-ind (lam u (app P (apps List-cons Nat-unit u xs)))
+            (apps step xs ih) head)))))))
+
+    (invoke define (symbol Nat-cases)
+      (quote
+        ((P (Pi (n (El Nat)) Prop))
+         (base (Holds (app P Nat-zero)))
+         (step (Pi (k (El Nat)) (Holds (app P (app Nat-succ k)))))))
+      (quote (Pi (n (El Nat)) (Holds (app P n))))
+      (quote (apps Nat-ind P base (lam k (lam ih (app step k))))))
+
+    (invoke define (symbol Nat-fold)
+      (quote ((B Sort) (base (El B)) (step (Pi (x (El B)) (El B)))))
+      (quote (Pi (n (El Nat)) (El B)))
+      (quote (apps List-rec Nat-unit B base (lam head (lam xs step)))))
+
+    (invoke define (symbol Nat-fold-zero)
+      (quote ((B Sort) (base (El B)) (step (Pi (x (El B)) (El B)))))
+      (quote (Holds (apps Eq B (apps Nat-fold B base step Nat-zero) base)))
+      (quote (apps List-rec-nil Nat-unit B base (lam head (lam xs step)))))
+
+    (invoke define (symbol Nat-fold-succ)
+      (quote ((B Sort) (base (El B)) (step (Pi (x (El B)) (El B)))))
+      (quote
+        (Pi (n (El Nat))
+          (Holds (apps Eq B (apps Nat-fold B base step (app Nat-succ n))
+            (app step (apps Nat-fold B base step n))))))
+      (quote (apps List-rec-cons Nat-unit B base (lam head (lam xs step)) Nat-unit-star)))
+
+    ;; Count one successor per element, regardless of its value.
+    (invoke define (symbol List-length)
+      (quote ((A Sort)))
+      (quote (Pi (xs (El (app List A))) (El Nat)))
+      (quote (apps List-rec A Nat Nat-zero (lam x (lam xs Nat-succ)))))
+
+    (invoke define (symbol List-length-nil)
+      (quote ((A Sort)))
+      (quote (Holds (apps Eq Nat (apps List-length A (app List-nil A)) Nat-zero)))
+      (quote (apps List-rec-nil A Nat Nat-zero (lam x (lam xs Nat-succ)))))
+
+    (invoke define (symbol List-length-cons)
+      (quote ((A Sort)))
+      (quote
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (apps Eq Nat (apps List-length A (apps List-cons A x xs))
+            (app Nat-succ (apps List-length A xs)))))))
+      (quote (apps List-rec-cons A Nat Nat-zero (lam head (lam tail Nat-succ)))))
+
+    ;; Recurse on the left argument, starting at the right argument.
+    (invoke define (symbol Nat-add)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote (El Nat))
+      (quote (apps Nat-fold Nat n Nat-succ m)))
+
+    (invoke theorem (symbol Nat-zero-add)
+      (quote ((n (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-add Nat-zero n) n)))
+      (quote ((intro n) (simp Nat-add))))
+
+    (invoke theorem (symbol Nat-succ-add)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote
+        (Holds (apps Eq Nat (apps Nat-add (app Nat-succ m) n)
+          (app Nat-succ (apps Nat-add m n)))))
+      (quote ((intro m n) (simp Nat-add))))
+
+    (invoke theorem (symbol Nat-add-zero)
+      (quote ((m (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-add m Nat-zero) m)))
+      (quote
+        ((intro m)
+         (induction m)
+           (apply Nat-zero-add)
+           (intro k ih)
+           (rw Nat-succ-add ih)
+           (rfl))))
+
+    (invoke theorem (symbol Nat-add-succ)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote
+        (Holds (apps Eq Nat (apps Nat-add m (app Nat-succ n))
+          (app Nat-succ (apps Nat-add m n)))))
+      (quote
+        ((intro m n)
+         (induction m)
+           (rw Nat-zero-add Nat-zero-add)
+           (rfl)
+           (intro k ih)
+           (rw Nat-succ-add Nat-succ-add ih)
+           (rfl))))
+
+    (invoke theorem (symbol Nat-add-assoc)
+      (quote ((m (El Nat)) (n (El Nat)) (p (El Nat))))
+      (quote
+        (Holds (apps Eq Nat (apps Nat-add (apps Nat-add m n) p)
+          (apps Nat-add m (apps Nat-add n p)))))
+      (quote
+        ((intro m n p)
+         (induction m)
+           (rw Nat-zero-add Nat-zero-add)
+           (rfl)
+           (intro k ih)
+           (rw Nat-succ-add Nat-succ-add Nat-succ-add ih)
+           (rfl))))
+
+    (invoke theorem (symbol Nat-add-comm)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-add m n) (apps Nat-add n m))))
+      (quote
+        ((intro m n)
+         (induction m)
+           (rw Nat-zero-add Nat-add-zero)
+           (rfl)
+           (intro k ih)
+           (rw Nat-succ-add Nat-add-succ ih)
+           (rfl))))))

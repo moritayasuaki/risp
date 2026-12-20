@@ -1,0 +1,61 @@
+;; Derive T-cases from T-ind. A case proof uses the constructor fields
+;; and ignores the induction hypotheses. For a simultaneous principle,
+;; assign True to every other member and prove its cases immediately.
+(import "../tactic/syntax.risp" atom items head unapply telescope)
+(import "terms.risp" apps lams pis theorem)
+(export cases-principle)
+
+(def starts () ((name String) (prefix String)) Bool
+  (string-equal (list-get-or (string-split name prefix) 0 "?") ""))
+
+;; Holds (P indices... value) identifies the member a branch belongs to.
+(def owner () ((conclusion Json)) String
+  (head (json-array (unapply (list-get-or (items conclusion) 1 (json-null))))))
+
+(def binding () ((param Json)) (Pair String Json)
+  (begin
+    (let xs (items param))
+    (pair (atom (list-get-or xs 0 (json-null))) (list-get-or xs 1 (json-null)))))
+
+(def cases-principle () ((decl Json)) Json
+  (begin
+    (let parts (items decl))
+    (let name (atom (list-get-or parts 1 (json-null))))
+    (let principle (telescope (list-get-or parts 2 (json-null)) (list Json)))
+    (let conclusion (list Json (field principle 1)))
+    (let selected (owner (list-get-or conclusion 0 (json-null))))
+    (let-mut parameters (list (Pair String Json)))
+    (let-mut arguments (list Json))
+    (for-each b (field principle 0)
+      (begin
+        (let param (binding b))
+        (let id (field param 0))
+        (let other (if (starts (string-concat id "") "_dP")
+          (if (string-equal id selected) #f #t) #f))
+        (if other
+          (begin
+            (assign-root arguments (list-push arguments (lams (list String "_dz") (json-string "True"))))
+            (unit))
+          (if (starts (string-concat id "") "_dc")
+            (begin
+              (let arm (telescope (field param 1) (list Json)))
+              (let result (list Json (field arm 1)))
+              (let mine (string-equal (owner (list-get-or result 0 (json-null))) selected))
+              (let fields (list-filter (field arm 0) (lambda ((x Json)) Bool
+                (if (starts (head x) "_dih") #f #t))))
+              (let proof (if mine (apps (json-string id) (list-map fields
+                (lambda ((x Json)) Json (json-string (head x))))) (json-string "true-intro")))
+              (assign-root parameters (if mine (list-push parameters
+                (pair id (pis (list-map fields (fn-val binding)) (list-get-or result 0 (json-null)))))
+                parameters))
+              (assign-root arguments (list-push arguments (lams (list-map (field arm 0) (fn-val head)) proof)))
+              (unit))
+            (begin
+              (assign-root arguments (list-push arguments (json-string id)))
+              (assign-root parameters (list-push parameters (pair id (field param 1))))
+              (unit))))))
+    (let names (list-map parameters (lambda ((p (Pair String Json))) String (field p 0))))
+    (let cases-name (match-result (regex-replace "-ind$" (string-concat name "") "-cases")
+      (ok result result) (err _ (string-concat name "-cases"))))
+    (theorem cases-name (pis parameters (list-get-or conclusion 0 (json-null)))
+      (lams names (apps (json-string name) arguments)))))

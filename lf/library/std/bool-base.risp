@@ -1,0 +1,44 @@
+;; Two constructors, case analysis, computation and disjointness.
+;; Bool-fold takes the false branch first, in constructor order.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol Bool)
+      (quote Sort))
+
+    (invoke rule (symbol Bool-false)
+      (quote (El Bool)))
+
+    (invoke rule (symbol Bool-true)
+      (quote (El Bool)))
+
+    (invoke rule (symbol Bool-ind)
+      (quote
+        (Pi (P (Pi (x (El Bool)) Prop))
+          (Pi (off (Holds (app P Bool-false)))
+          (Pi (on (Holds (app P Bool-true)))
+          (Pi (x (El Bool)) (Holds (app P x))))))))
+
+    (invoke rule (symbol Bool-fold)
+      (quote
+        (Pi (A Sort) (Pi (off (El A)) (Pi (on (El A))
+          (Pi (x (El Bool)) (El A)))))))
+
+    (invoke rule (symbol Bool-fold-false)
+      (quote
+        (Pi (A Sort) (Pi (off (El A)) (Pi (on (El A))
+          (Holds (app (app (app Eq A)
+            (app (app (app (app Bool-fold A) off) on) Bool-false)) off)))))))
+
+    (invoke rule (symbol Bool-fold-true)
+      (quote
+        (Pi (A Sort) (Pi (off (El A)) (Pi (on (El A))
+          (Holds (app (app (app Eq A)
+            (app (app (app (app Bool-fold A) off) on) Bool-true)) on)))))))
+
+    (invoke rule (symbol Bool-apart)
+      (quote
+        (Pi (e (Holds (app (app (app Eq Bool) Bool-false) Bool-true)))
+          (Holds False))))))

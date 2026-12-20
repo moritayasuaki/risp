@@ -1,0 +1,143 @@
+;; A field may use parameters, earlier sorts and uniform recursive references.
+;; No arbitrary LF expression is a field sort.
+(import "../../../bootstrap/reader.risp" lex-identifier lex-equal)
+(import "../tactic/syntax.risp" atom items head tail apply-term)
+(import "std/test" expect)
+(export parse-data field-sort distinct-names check-members)
+
+(def distinct-names () ((names (List String)) (role String) (seen (Map Bool))) (Result (Map Bool))
+  (list-fold names (ok seen)
+    (lambda ((prior (Result (Map Bool))) (name String)) (Result (Map Bool))
+      (begin
+        (let-ok used prior)
+        (let-ok valid (expect (lex-identifier (string-concat name ""))
+          (string-concat "expected an identifier for " role)))
+        (let-ok private (regex-test "^_d" name))
+        (let-ok available (expect (if private #f (if (string-equal name "params") #f #t))
+          (string-join (list String "reserved" (string-concat role "") (string-concat name "")) " ")))
+        (let-ok fresh (expect (if (map-has used name) #f #t)
+          (string-join (list String "duplicate" role (string-concat name "")) " ")))
+        (ok (map-put used name #t))))))
+
+;; Member names are local to one declaration. Check both the member
+;; suffixes and the equation suffixes before generating any rules.
+(def check-members () ((names (List String)) (inductive Bool)) (Result Unit)
+  (begin
+    (let role (if inductive "constructor" "field"))
+    (let-ok members (distinct-names names (string-concat role "") (map-empty Bool)))
+    (let reserved (if inductive " ind cases fold " " mk ind cases fold fold-mk eta "))
+    (list-fold (map-keys members) (ok (unit))
+      (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let suffix (if inductive (string-concat "fold-" id) (string-concat id "-mk")))
+          (let token (string-join (list String "" (string-concat id "") "") " "))
+          (let-ok fresh (expect (if (string-contains reserved token) #f #t)
+            (string-join (list String "reserved" role id) " ")))
+          (expect (if (map-has members suffix) #f #t)
+            (string-concat "generated equation conflicts with " suffix)))))))
+
+;; Earlier sort applications must be saturated. Their parameters occur
+;; positively by construction, so they can contain recursive occurrences.
+(def field-sort () ((node Json) (self String) (recursive Bool)
+    (resolve (Fn (String U32) (Result Json)))) (Result Json)
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (items node))
+      (let name (atom (list-get-or fields 0 (json-null))))
+      (let args (tail (json-array fields)))
+      (let-ok shape (expect (if (is-zero (list-len args)) #f #t)
+        "expected a sort name or a sort with arguments"))
+      (let-ok earlier (expect (if (string-equal name self) #f #t)
+        "recursive fields must use the bare inductive name"))
+      (let-ok base (invoke resolve name (list-len args)))
+      (list-fold args (ok base)
+        (lambda ((prior (Result Json)) (arg Json)) (Result Json)
+          (begin
+            (let-ok f prior)
+            (let-ok x (field-sort arg self recursive resolve))
+            (ok (apply-term f x))))))
+    (begin
+      (let name (atom node))
+      (if (string-equal name self)
+        (if recursive (ok (json-string name))
+          (err Json "recursive fields require an inductive declaration"))
+        (invoke resolve name 0)))))
+
+(def structure-fields () ((rows (List Json)) (parse (Fn (Json) (Result Json))))
+    (Result (List (Pair String Json)))
+  (list-fold rows (ok (list (Pair String Json)))
+    (lambda ((prior (Result (List (Pair String Json)))) (row Json))
+        (Result (List (Pair String Json)))
+      (begin
+        (let-ok fields prior)
+        (let xs (items row))
+        (let-ok shape (expect (lex-equal (list-len xs) 2) "expected (field Sort)"))
+        (let-ok ty (invoke parse (list-get-or xs 1 (json-null))))
+        (ok (list-push fields (pair (atom (list-get-or xs 0 (json-null))) ty)))))))
+
+(def constructors () ((rows (List Json)) (parse (Fn (Json) (Result Json))))
+    (Result (List (Pair String (List (Pair String Json)))))
+  (list-fold rows (ok (list (Pair String (List (Pair String Json)))))
+    (lambda ((prior (Result (List (Pair String (List (Pair String Json)))))) (row Json))
+        (Result (List (Pair String (List (Pair String Json)))))
+      (begin
+        (let-ok ctors prior)
+        (let xs (items row))
+        (let name (atom (list-get-or xs 0 (json-null))))
+        (let-ok fields (list-fold (tail (json-array xs)) (ok (list (Pair String Json)))
+          (lambda ((acc (Result (List (Pair String Json)))) (arg Json))
+              (Result (List (Pair String Json)))
+            (begin
+              (let-ok args acc)
+              (let-ok ty (invoke parse arg))
+              (ok (list-push args (pair "_" ty)))))))
+        (ok (list-push ctors (pair name fields)))))))
+
+(def parse-data () ((decl Json) (sorts (Map U32)))
+    (Result (Pair (List String) (List (Pair String (List (Pair String Json))))))
+  (begin
+    (let xs (items decl))
+    (let tag (atom (list-get-or xs 0 (json-null))))
+    (let inductive (string-equal tag "inductive"))
+    (let-ok kind (expect (if inductive #t (string-equal tag "structure"))
+      "expected structure or inductive"))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let known (list-fold (map-keys sorts) (map-empty Bool)
+      (lambda ((m (Map Bool)) (key String)) (Map Bool) (map-put m key #t))))
+    (let-ok declared (distinct-names (list String (string-concat name "")) "sort" known))
+    (let entries (tail (json-array (tail (json-array xs)))))
+    (let generic (string-equal (head (list-get-or entries 0 (json-null))) "params"))
+    (let params (if generic (list-map (tail (list-get-or entries 0 (json-null))) (fn-val atom))
+      (list String)))
+    (let-ok nonempty (expect (if generic (if (is-zero (list-len params)) #f #t) #t)
+      "params requires at least one name"))
+    (let-ok scope (distinct-names (list-map params (lambda ((p String)) String p)) "parameter" declared))
+    (let rows (if generic (tail (json-array entries)) entries))
+    (let-ok has-rows (expect (if (is-zero (list-len rows)) #f #t)
+      (if inductive "inductive requires a constructor" "structure requires a field")))
+    (let-ok distinct (check-members (list-map rows (fn-val head)) inductive))
+
+    ;; Keep the parameter order independent of the map's key order.
+    (let-mut fresh (list String))
+    (let-mut aliases (map-empty String))
+    (for-each p params
+      (begin
+        (let local (string-concat "_dT" (format-u32 (list-len fresh))))
+        (assign-root aliases (map-put aliases p (string-concat local "")))
+        (assign-root fresh (list-push fresh local))
+        (unit)))
+    (let env aliases)
+    (let resolve (lambda ((id String) (arity U32)) (Result Json)
+      (if (if (map-has env id) (is-zero arity) #f)
+        (ok (json-string (map-get-or env id "")))
+        (if (map-has sorts id)
+          (if (lex-equal arity (map-get-or sorts id 0)) (ok (json-string id))
+            (err Json (string-concat "wrong number of sort arguments for " id)))
+          (err Json (string-concat "unknown field sort " id))))))
+    (let parse (lambda ((node Json)) (Result Json) (field-sort node name inductive resolve)))
+    (let-ok result (if inductive (constructors rows parse)
+      (begin
+        (let-ok fields (structure-fields rows parse))
+        (ok (list (Pair String (List (Pair String Json))) (pair "mk" fields))))))
+    (ok (pair fresh result))))

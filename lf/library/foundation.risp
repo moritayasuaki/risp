@@ -1,0 +1,19 @@
+;; One import graph for the native library. Only the two signature modules
+;; may introduce rules. The other definitions receive the staged constructor.
+(import "core.risp" core)
+(import "rules.risp" rules)
+(import "data/foundation.risp" datatype-rules)
+(import "connectives.risp" connectives)
+(import "logic.risp" logic)
+(import "equality.risp" equality)
+(export foundation)
+
+(def foundation () ((define (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (List (Result Datum)))
+  (list (List (Result Datum))
+    (core define)
+    (rules)
+    (datatype-rules)
+    (connectives define)
+    (logic define)
+    (equality define)))

@@ -1,0 +1,44 @@
+;; Load after axioms/universe-propext.risp.
+(import "../stage.risp" stage-universes)
+(import "../axioms.risp" universe-propext)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Propext-True)
+      (quote ())
+      (quote Prop)
+      (quote (Pi (p Prop) (Pi (hp p) p))))
+
+    (invoke universe (symbol Propext-And)
+      (quote ())
+      (quote (Pi (p Prop) (Pi (q Prop) Prop)))
+      (quote
+        (lam p (lam q
+          (Pi (R Prop) (Pi (k (Pi (hp p) (Pi (hq q) R))) R))))))
+
+    ;; First show both directions, then apply the extensionality premise.
+    (invoke universe (symbol Propext-and-true)
+      (quote ())
+      (quote
+        (Pi (ext Propext) (Pi (p Prop)
+          (apps Propext-Eq (apps Propext-And p Propext-True) p))))
+      (quote
+        (by
+          (intro ext p)
+          (exact (apps ext (apps Propext-And p Propext-True) p
+            (apps Propext-iff-intro (apps Propext-And p Propext-True) p
+              (lam both (apps both p (lam hp (lam ht hp))))
+              (lam hp (lam R (lam k (apps k hp (lam t (lam x x))))))))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-propext.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universe-propext-lemmas (universe-propext))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universe-propext-lemmas client)))
+    (ok (print "Checked Propext-and-true"))))

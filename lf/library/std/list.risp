@@ -1,0 +1,105 @@
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol List-cases)
+      (quote
+        ((A Sort)
+         (P (Pi (xs (El (app List A))) Prop))
+         (base (Holds (app P (app List-nil A))))
+         (step (Pi (x (El A)) (Pi (xs (El (app List A)))
+           (Holds (app P (apps List-cons A x xs))))))))
+      (quote (Pi (xs (El (app List A))) (Holds (app P xs))))
+      (quote (apps List-ind A P base (lam x (lam xs (lam ih (apps step x xs)))))))
+
+    (invoke define (symbol List-pairwise-step)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (x (El A))
+         (xs (El (app List A)))
+         (rest Prop)))
+      (quote Prop)
+      (quote (apps And (apps List-all A (app R x) xs) rest)))
+
+    ;; Every element is related to each element strictly later in the list.
+    (invoke define (symbol List-pairwise)
+      (quote ((A Sort) (R (Pi (x (El A)) (Pi (y (El A)) Prop)))))
+      (quote (Pi (xs (El (app List A))) Prop))
+      (quote (apps List-prop-rec A True (apps List-pairwise-step A R))))
+
+    (invoke theorem (symbol List-pairwise-nil)
+      (quote ((A Sort) (R (Pi (x (El A)) (Pi (y (El A)) Prop)))))
+      (quote (Holds (apps List-pairwise A R (app List-nil A))))
+      (quote
+        ((intro A R)
+           (apply iff-backward _ True)
+             (exact (apps List-prop-rec-nil A True (apps List-pairwise-step A R)))
+             (exact true-intro))))
+
+    (invoke define (symbol List-pairwise-cons)
+      (quote ((A Sort) (R (Pi (x (El A)) (Pi (y (El A)) Prop)))))
+      (quote
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (apps Iff (apps List-pairwise A R (apps List-cons A x xs))
+            (apps And (apps List-all A (app R x) xs) (apps List-pairwise A R xs)))))))
+      (quote (apps List-prop-rec-cons A True (apps List-pairwise-step A R))))
+
+    (invoke define (symbol List-any-step)
+      (quote ((A Sort) (p (Pi (x (El A)) (El Bool))) (x (El A)) (xs (El (app List A)))))
+      (quote (Pi (rest (El Bool)) (El Bool)))
+      (quote (app bOr (app p x))))
+
+    (invoke define (symbol List-any)
+      (quote ((A Sort) (p (Pi (x (El A)) (El Bool)))))
+      (quote (Pi (xs (El (app List A))) (El Bool)))
+      (quote (apps List-rec A Bool Bool-false (apps List-any-step A p))))
+
+    (invoke define (symbol List-any-nil)
+      (quote ((A Sort) (p (Pi (x (El A)) (El Bool)))))
+      (quote (Holds (apps Eq Bool (apps List-any A p (app List-nil A)) Bool-false)))
+      (quote (apps List-rec-nil A Bool Bool-false (apps List-any-step A p))))
+
+    (invoke define (symbol List-any-cons)
+      (quote ((A Sort) (p (Pi (x (El A)) (El Bool)))))
+      (quote
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (apps Eq Bool (apps List-any A p (apps List-cons A x xs))
+            (apps bOr (app p x) (apps List-any A p xs)))))))
+      (quote (apps List-rec-cons A Bool Bool-false (apps List-any-step A p))))
+
+    ;; A Boolean search misses iff every member fails the reflected predicate.
+    (invoke theorem (symbol List-not-any-iff-all)
+      (quote
+        ((A Sort)
+         (p (Pi (x (El A)) (El Bool)))
+         (P (Pi (x (El A)) Prop))
+         (reflect (Pi (x (El A)) (Holds (apps Iff (app IsTrue (app p x)) (app P x)))))
+         (xs (El (app List A)))))
+      (quote
+        (Holds (apps Iff (app Not (app IsTrue (apps List-any A p xs)))
+          (apps List-all A (lam y (app Not (app P y))) xs))))
+      (quote
+        ((intro A p P reflect xs)
+         (induction xs)
+           (rw List-any-nil)
+           (apply iff-intro)
+             (intro miss) (apply List-all-nil)
+             (intro all) (exact false-not-true)
+           (intro x tail ih)
+           (rw List-any-cons)
+           (apply iff-trans _
+             (app Not (apps Or (app IsTrue (app p x)) (app IsTrue (apps List-any A p tail)))))
+             (apply iff-not) (apply or-true-iff)
+           (apply iff-trans _
+             (apps And (app Not (app IsTrue (app p x))) (app Not (app IsTrue (apps List-any A p tail)))))
+             (apply not-or-iff)
+           (apply iff-trans _
+             (apps And (app Not (app P x)) (apps List-all A (lam y (app Not (app P y))) tail)))
+             (apply iff-and)
+               (apply iff-not) (exact (app reflect x))
+               (exact ih)
+             (apply iff-symm)
+             (exact (apps List-all-cons A (lam y (app Not (app P y))) x tail)))))))

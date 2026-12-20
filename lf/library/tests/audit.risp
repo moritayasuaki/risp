@@ -1,0 +1,141 @@
+(import "../audit.risp" audit check-foundation audit-strict)
+(import "../tactic/syntax.risp" items)
+(import "../data/terms.risp" join-args)
+(import "../tree.risp" lf-block)
+(import "fixtures.risp" stage-terms)
+(import "std/test" expect)
+
+;; Each fixture supplies ordered LF blocks. The audit must follow
+;; dependencies across those boundaries.
+(def blocks () ((name String)) (Result (List Json))
+  (stage-terms "lf/library/tests/audit.risp" name))
+
+(def inventory () ((name String) (expected String)) (Result Unit)
+  (begin
+    (let-ok source (blocks name))
+    (let-ok actual (audit source))
+    (expect (string-equal actual expected)
+      (string-join (list String "expected" expected "got" actual) " "))))
+
+(def diamond () () Datum
+  (quote
+    ((lf (family T type) (rule seed T) (rule unused T)
+       (rule join (Pi (a T) (Pi (b T) T)))
+       (theorem left T seed))
+     (lf (theorem right T seed)
+       (theorem both T (app (app join left) right))))))
+
+(def test-transitive-diamond () () (Result Unit)
+  (inventory "diamond"
+    "{\"both\":[\"join\",\"seed\"],\"left\":[\"seed\"],\"right\":[\"seed\"]}"))
+
+;; A is visible only in the rule's signature, B only in the family's
+;; kind and D only in a proof annotation. A term binder named Tag does
+;; not affect the interpretation of the type family Tag.
+(def signatures () () Datum
+  (quote
+    ((lf (family T type) (family El (Pi (t T) type))
+       (rule A T) (rule B T) (rule C T) (rule D T)
+       (rule take (Pi (f (Pi (x (El A)) T)) T))
+       (theorem from-rule T (app take (lam x C)))
+       (family Tag (Pi (f (Pi (x (El B)) T)) type))
+       (theorem from-family (Pi (Tag T) (Pi (h (Tag (lam x C))) (Tag (lam x C))))
+         (lam Tag (lam h h)))
+       (theorem typed (Pi (h (El C)) (El C)) (lam h h))
+       (theorem annotation T (app (the (Pi (f (Pi (x (El D)) T)) T) (lam f C)) (lam x C)))))))
+
+(def test-signature-dependencies () () (Result Unit)
+  (inventory "signatures"
+    (string-concat "{\"annotation\":[\"C\",\"D\"],\"from-family\":[\"B\",\"C\"],"
+      "\"from-rule\":[\"A\",\"C\",\"take\"],\"typed\":[\"C\"]}")))
+
+(def shadowing () () Datum
+  (quote
+    ((lf (family T type) (family El (Pi (t T) type)) (rule X T) (rule Y T)
+       (theorem local (Pi (X T) (Pi (h (El X)) (El X))) (lam X (lam X X)))
+       (theorem domain (Pi (X (El X)) T) (lam X Y))
+       (theorem sibling T (app (the (Pi (X T) T) (lam X X)) X))))))
+
+(def test-shadowing-and-binder-scope () () (Result Unit)
+  (inventory "shadowing"
+    "{\"domain\":[\"X\",\"Y\"],\"local\":[],\"sibling\":[\"X\"]}"))
+
+(def foundation () () Datum
+  (quote ((lf (family T type) (rule x T)))))
+
+(def separate-blocks () () Datum
+  (quote
+    ((lf (family T type))
+     (lf (rule x ; Comments are consumed by the Risp reader.
+           T))
+     (lf (theorem alias T x)))))
+
+(def test-foundation-compares-parsed-types () () (Result Unit)
+  (begin
+    (let-ok base (blocks "foundation"))
+    (let-ok source (blocks "separate-blocks"))
+    (check-foundation source base)))
+
+(def two-families () () Datum
+  (quote ((lf (family T type) (family U type) (rule x T)))))
+
+(def rejects () ((name String) (expected String)) (Result Unit)
+  (begin
+    (let-ok source (blocks name))
+    (let-ok base (blocks "two-families"))
+    (match-result (check-foundation source base)
+      (ok _ (err Unit (string-concat "expected rejection for " expected)))
+      (err why (expect (string-contains why expected) why)))))
+
+(def unused-rule () () Datum
+  (quote ((lf (family T type) (rule x T) (theorem law T x)) (lf (rule extra T)))))
+
+(def changed-rule () () Datum
+  (quote ((lf (family U type) (rule x U)))))
+
+(def duplicate-rule () () Datum
+  (quote ((lf (family U type) (family T type) (rule x U) (rule x T)))))
+
+(def test-strict-rejects-unused-and-changed-rules () () (Result Unit)
+  (begin
+    (let-ok extra (rejects "unused-rule" "foundation extra"))
+    (let-ok changed (rejects "changed-rule" "foundation x"))
+    (rejects "duplicate-rule" "duplicate")))
+
+(def unexpanded-data () () Datum
+  (quote ((lf (inductive Nat (zero))))))
+
+(def mixed-blocks () () Datum
+  (quote ((def test () () U32 0) (lf (family T type)))))
+
+(def test-audit-requires-expanded-lf () () (Result Unit)
+  (begin
+    (let-ok unexpanded (rejects "unexpanded-data" "expanded LF declarations"))
+    (rejects "mixed-blocks" "expanded LF blocks")))
+
+(def witness () () Datum
+  (quote ((lf (theorem witness T x)))))
+
+(def extra-rule () () Datum
+  (quote ((lf (rule y T)))))
+
+(def test-combined-audit-and-strict () () (Result Unit)
+  (begin
+    (let-ok base (blocks "foundation"))
+    (let-ok proof (blocks "witness"))
+    (let-ok extra (blocks "extra-rule"))
+    (let source (join-args (items (json-array base)) proof))
+    (let-ok checked (audit-strict (items (json-array source)) (items (json-array base))))
+    (let-ok report (expect (string-equal checked "{\"witness\":[\"x\"]}") checked))
+    (match-result (audit-strict (join-args source extra) base)
+      (ok _ (err Unit "strict audit accepted an extra rule"))
+      (err why (expect (string-contains why "foundation y") why)))))
+
+;; A hand-built atom cannot introduce another declaration at emission.
+(def test-audit-rejects-embedded-syntax () () (Result Unit)
+  (begin
+    (let injected (json-array (list Json (json-string "rule") (json-string "x")
+      (json-string "T) (rule hidden T"))))
+    (match-result (audit (list Json (lf-block injected)))
+      (ok _ (err Unit "accepted syntax embedded in a rule type"))
+      (err why (expect (string-contains why "invalid syntax atom") why)))))

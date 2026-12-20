@@ -1,0 +1,8 @@
+;; Explicit opt-in for native LF. Only this signature postulates EM.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol Classical-em)
+      (quote (Pi (p Prop) (Holds (app (app Or p) (app Not p))))))))

@@ -1,0 +1,198 @@
+;; PathWard, RulesProofs.valid_rules_contract. Publication and Bytes are
+;; arbitrary sorts. path and target return the underlying byte sequences.
+;; The only hypothesis about the tests is that equal reflects equality.
+(import "../stage.risp" stage-definitions)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol contains)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (p (El Bytes))))
+      (quote (Pi (rs (El (app List Publication))) (El Bool)))
+      (quote (apps List-any Publication (lam r (apps equal p (app path r))))))
+
+    ;; The recursive result is computed for the tail. Search that same
+    ;; tail for the head's path, even if the targets differ.
+    (invoke define (symbol validRules-step)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (r (El Publication))
+         (rest (El (app List Publication)))
+         (ok (El Bool))))
+      (quote (El Bool))
+      (quote
+        (apps bAnd (apps bAnd
+          (apps bAnd (app canonical (app path r)) (app targetCanonical (app target r)))
+          (app bNot (apps contains Publication Bytes path equal (app path r) rest))) ok)))
+
+    (invoke define (symbol validRules)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))))
+      (quote (Pi (rs (El (app List Publication))) (El Bool)))
+      (quote
+        (apps List-rec Publication Bool Bool-true
+          (apps validRules-step Publication Bytes path target canonical targetCanonical equal))))
+
+    (invoke theorem (symbol validRules-nil)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))))
+      (quote
+        (Holds (apps Eq Bool
+          (apps validRules Publication Bytes path target canonical targetCanonical equal
+            (app List-nil Publication)) Bool-true)))
+      (quote
+        ((intro Publication Bytes path target canonical targetCanonical equal)
+           (exact (apps List-rec-nil Publication Bool Bool-true
+             (apps validRules-step Publication Bytes path target canonical targetCanonical equal))))))
+
+    (invoke theorem (symbol validRules-cons)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (r (El Publication))
+         (rest (El (app List Publication)))))
+      (quote
+        (Holds (apps Eq Bool
+          (apps validRules Publication Bytes path target canonical targetCanonical equal
+            (apps List-cons Publication r rest))
+          (apps bAnd (apps bAnd
+            (apps bAnd (app canonical (app path r)) (app targetCanonical (app target r)))
+            (app bNot (apps contains Publication Bytes path equal (app path r) rest)))
+            (apps validRules Publication Bytes path target canonical targetCanonical equal rest)))))
+      (quote
+        ((intro Publication Bytes path target canonical targetCanonical equal r rest)
+           (exact (apps List-rec-cons Publication Bool Bool-true
+             (apps validRules-step Publication Bytes path target canonical targetCanonical equal) r rest)))))
+
+    (invoke theorem (symbol valid_rules_contract)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (correct (Pi (p (El Bytes)) (Pi (q (El Bytes))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Bytes p q))))))
+         (rs (El (app List Publication)))))
+      (quote
+        (Holds (apps Iff
+          (app IsTrue (apps validRules Publication Bytes path target canonical targetCanonical equal rs))
+          (apps And
+            (apps List-all Publication (lam r
+              (apps And (app IsTrue (app canonical (app path r)))
+                        (app IsTrue (app targetCanonical (app target r))))) rs)
+            (apps List-pairwise Publication (lam r (lam s
+              (app Not (apps Eq Bytes (app path r) (app path s))))) rs)))))
+      (quote
+        ((intro Publication Bytes path target canonical targetCanonical equal correct rs)
+         (induction rs)
+           (rw validRules-nil)
+           (apply iff-intro)
+             (intro accepted) (apply and-intro)
+               (apply List-all-nil)
+               (apply List-pairwise-nil)
+             (intro spec) (exact true-is-true)
+           (intro r rest ih)
+           (rw validRules-cons)
+           ;; Use the search lemma once. Only its result is needed to
+           ;; convert the Boolean tests in both directions.
+           (apply via (apps Iff
+             (app Not (app IsTrue (apps contains Publication Bytes path equal (app path r) rest)))
+             (apps List-all Publication (lam s
+               (app Not (apps Eq Bytes (app path r) (app path s)))) rest)))
+           (intro miss)
+           ;; Break the final conjunction into the head tests and the tail.
+           (apply iff-trans _ (apps And
+             (app IsTrue (apps bAnd
+               (apps bAnd (app canonical (app path r)) (app targetCanonical (app target r)))
+               (app bNot (apps contains Publication Bytes path equal (app path r) rest))))
+             (app IsTrue (apps validRules Publication Bytes path target canonical targetCanonical equal rest))))
+             (apply and-true-iff)
+           (apply iff-trans _ (apps And
+             (apps And
+               (apps And (app IsTrue (app canonical (app path r)))
+                         (app IsTrue (app targetCanonical (app target r))))
+               (apps List-all Publication (lam s (app Not (apps Eq Bytes (app path r) (app path s)))) rest))
+             (apps And
+               (apps List-all Publication (lam x
+                 (apps And (app IsTrue (app canonical (app path x)))
+                           (app IsTrue (app targetCanonical (app target x))))) rest)
+               (apps List-pairwise Publication (lam x (lam y
+                 (app Not (apps Eq Bytes (app path x) (app path y))))) rest))))
+             (apply iff-and)
+               (apply iff-trans _ (apps And
+                 (app IsTrue (apps bAnd (app canonical (app path r)) (app targetCanonical (app target r))))
+                 (app IsTrue (app bNot (apps contains Publication Bytes path equal (app path r) rest)))))
+                 (apply and-true-iff)
+                 (apply iff-and)
+                   (apply and-true-iff)
+                   (apply iff-trans _
+                     (app Not (app IsTrue (apps contains Publication Bytes path equal (app path r) rest))))
+                     (apply not-true-iff) (exact miss)
+               (exact ih)
+           ;; Group canonicality together, then group the two parts of Pairwise.
+           (apply iff-trans _ (apps And
+             (apps And
+               (apps And (app IsTrue (app canonical (app path r)))
+                         (app IsTrue (app targetCanonical (app target r))))
+               (apps List-all Publication (lam x
+                 (apps And (app IsTrue (app canonical (app path x)))
+                           (app IsTrue (app targetCanonical (app target x))))) rest))
+             (apps And
+               (apps List-all Publication (lam s (app Not (apps Eq Bytes (app path r) (app path s)))) rest)
+               (apps List-pairwise Publication (lam x (lam y
+                 (app Not (apps Eq Bytes (app path x) (app path y))))) rest))))
+             (apply iff-interleave)
+             (apply iff-symm) (apply iff-and)
+               (exact (apps List-all-cons Publication (lam x
+                 (apps And (app IsTrue (app canonical (app path x)))
+                           (app IsTrue (app targetCanonical (app target x))))) r rest))
+               (exact (apps List-pairwise-cons Publication (lam x (lam y
+                 (app Not (apps Eq Bytes (app path x) (app path y))))) r rest))
+           ;; Discharge the search equivalence by reflecting path equality.
+           (exact (apps List-not-any-iff-all Publication
+             (lam s (apps equal (app path r) (app path s)))
+             (lam s (apps Eq Bytes (app path r) (app path s)))
+             (lam s (apps correct (app path r) (app path s))) rest)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/valid-rules.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) client) #t #f))
+    (ok (print "Checked valid_rules_contract"))))

@@ -1,0 +1,128 @@
+;; Process the same ordered declaration prefix as the native LF checker.
+;; Expand data before tactics so that the latter can see generated names.
+;; Every resulting declaration is checked by Risp.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+(import "../tree.risp" contains-term lf-block)
+(import "../data/expand.risp" expand-data)
+(import "syntax.risp" atom head tail copy-map telescope apply-term)
+(import "proof.risp" prove-by)
+(export expand-files)
+
+;; (apps f x y ...) is left-associated application. Lower it before goal
+;; matching so theorem statements and tactic arguments use the same AST.
+;; Only terms use this notation. A type may name a family called apps.
+(def applications () ((node Json) (ty Bool)) Json
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let children (json-as-array node))
+      (let xs (field children 1))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (let three (lex-equal (list-len xs) 3))
+      (if (if three (if ty (string-equal op "Pi") (string-equal op "the")) #f)
+        (begin
+          (let param (list-get-or xs 1 (json-null)))
+          (let raw (json-as-array param))
+          (let binding (field raw 1))
+          (let arg (if ty
+            (if (lex-equal (list-len binding) 2)
+              (json-array (list Json (list-get-or binding 0 (json-null))
+                (applications (list-get-or binding 1 (json-null)) #t))) param)
+            (applications param #t)))
+          (json-array (list Json (json-string op) arg (applications (list-get-or xs 2 (json-null)) ty))))
+        (begin
+          (let parts (list-map xs (lambda ((x Json)) Json (applications x #f))))
+          (if (if ty #f (if (string-equal op "apps") (i64-gt (u32-to-i64 (list-len parts)) +2) #f))
+            (list-fold (tail (json-array (tail (json-array parts))))
+              (list-get-or parts 1 (json-null)) (fn-val apply-term))
+            (json-array parts)))))
+    node))
+
+(def expand-file () ((file (Pair String Json)) (state (Pair (Map Json) (Map Json))))
+    (Result (Pair (Pair (Map Json) (Map Json)) (List (Pair String Json))))
+  (begin
+    (let name (string-concat (field file 0) ""))
+    ;; A module contains exactly one LF block. Keep the original block
+    ;; for untampered replay when no declarations require expansion.
+    (let blocks (list Json (field file 1)))
+    (let-ok block (expect (string-equal (head (list-get-or blocks 0 (json-null))) "lf")
+      "expected an LF block"))
+    (let compact (contains-term (list-get-or blocks 0 (json-null)) (json-string "apps")))
+    (let before (map-len (field state 1)))
+    (let-ok data (expand-data (list Json (list-get-or blocks 0 (json-null))) (field state 1)))
+    (let-mut ctx (field state 0))
+    (let-mut changed (i64-gt (u32-to-i64 (map-len (field data 0))) (u32-to-i64 before)))
+    (let-mut chunks (list (Pair String Json)))
+    (let-mut problem "")
+    (for-each raw (tail (list-get-or (field data 1) 0 (json-null)))
+      (if (string-equal problem "")
+        (begin
+          (let row (json-as-array raw))
+          (let fields (field row 1))
+          (let lower (if compact (if (lex-equal (list-len fields) 4)
+            (string-equal (atom (list-get-or fields 0 (json-null))) "theorem") #f) #f))
+          (let decl (if lower
+            (json-array (list Json (json-string "theorem") (list-get-or fields 1 (json-null))
+              (applications (list-get-or fields 2 (json-null)) #t)
+              (applications (list-get-or fields 3 (json-null)) #f))) raw))
+          (assign-root changed (if lower #t changed))
+          (let d (json-as-array decl))
+          (let xs (field d 1))
+          (let tag (atom (list-get-or xs 0 (json-null))))
+          (let id (atom (list-get-or xs 1 (json-null))))
+          (let theorem (string-equal tag "theorem"))
+          (let by (if (if theorem (lex-equal (list-len xs) 4) #f)
+            (string-equal (head (list-get-or xs 3 (json-null))) "by") #f))
+          (let label (string-join (list String (string-concat name "") (string-concat id "") "(expanded LF)") " "))
+          (let expanded (if by
+            (begin
+              (assign-root changed #t)
+              (let-ok proof (prove-by (copy-map (json-object ctx)) (list-get-or xs 2 (json-null))
+                (tail (list-get-or xs 3 (json-null)))))
+              (ok (json-array (list Json (json-string "theorem") (list-get-or xs 1 (json-null))
+                (list-get-or xs 2 (json-null)) proof))))
+            (ok decl)))
+          (drop (match-result expanded
+            (ok node (begin
+              (assign-root chunks (list-push chunks (pair label (lf-block node))))
+              (unit)))
+            (err why (begin (assign-root problem (string-join (list String (string-concat id "") why) " ")) (unit)))))
+          ;; Keep transparent definitions available for explicit simp
+          ;; unfolding. A space cannot occur in an LF identifier.
+          (drop (if (if theorem (if by #f #t) #f)
+            (begin
+              (let split (telescope (list-get-or xs 2 (json-null)) (list Json)))
+              (assign-root ctx (if (string-equal (head (field split 1)) "Holds") ctx
+                (map-put ctx (string-concat "body " id) (list-get-or xs 3 (json-null)))))
+              (unit))
+            (unit)))
+          (assign-root ctx (if (if theorem #t (string-equal tag "rule"))
+            (map-put ctx id (list-get-or xs 2 (json-null))) ctx))
+          (unit))
+        (unit)))
+    (if (string-equal problem "")
+      (ok (pair (pair ctx (field data 0))
+        (if changed chunks (list (Pair String Json) (pair name (list-get-or blocks 0 (json-null)))))))
+      (err (Pair (Pair (Map Json) (Map Json)) (List (Pair String Json))) problem))))
+
+(def expand-files () ((files (List (Pair String Json)))) (Result (List (Pair String Json)))
+  (begin
+    (let-mut ctx (pair (map-empty Json) (map-empty Json)))
+    (let-mut output (list (Pair String Json)))
+    (let-mut problem "")
+    (for-each file files
+      (if (string-equal problem "")
+        (begin
+          (let name (string-concat (field file 0) ""))
+          (match-result (expand-file file ctx)
+            (ok next (begin
+              (assign-root ctx (field next 0))
+              (for-each chunk (field next 1)
+                (begin (assign-root output (list-push output chunk)) (unit)))
+              (unit)))
+            (err why (begin
+              (assign-root ctx (pair (map-empty Json) (map-empty Json)))
+              (assign-root problem (string-join (list String name why) " "))
+              (unit)))))
+        (unit)))
+    (if (string-equal problem "") (ok output) (err (List (Pair String Json)) problem))))

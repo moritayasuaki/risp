@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/contracts.rs"]
+mod contracts;
+
 struct Workspace(PathBuf);
 impl Workspace {
     fn new() -> Self {
@@ -57,7 +60,7 @@ fn rejects(output: Output, part: &str) {
 fn prove_reports_independent_goals_and_the_contract_location() {
     let ws = Workspace::new();
     let program = "(def twice-plus-one () ((x U32)) U32 (add (add x x) 1))";
-    let contract = include_str!("../../lf/word-contract.lf");
+    let contract = contracts::emit("word-contract");
     fs::write(ws.0.join("program.risp"), program).unwrap();
     fs::write(ws.0.join("contract.lf"), contract).unwrap();
     let args = ["prove", "--json", "program.risp", "contract.lf"];
@@ -75,7 +78,7 @@ fn prove_reports_independent_goals_and_the_contract_location() {
 fn writer_factory_contract_checks_the_destination_even_with_identical_effect_rows() {
     let ws = Workspace::new();
     let source = include_str!("../../examples/factory-io.risp");
-    let contract = include_str!("../../lf/writer-factory.lf");
+    let contract = contracts::emit("writer-factory");
     let program = ws.0.join("factory.risp");
     fs::write(&program, source).unwrap();
     fs::write(ws.0.join("contract.lf"), contract).unwrap();

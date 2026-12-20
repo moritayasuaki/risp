@@ -1,0 +1,32 @@
+;; These two clients use only the default staged logic library.
+(import "../stage.risp" stage-theorems)
+(import "../proof.risp" proof-source)
+(export theorems logic-examples main)
+
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    ;; Given p or q and a refutation of q, conclude p.
+    (invoke theorem (symbol or-resolve-right)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (apps Or p q))) (hn (Holds (app Not q)))))
+      (quote (Holds p))
+      (quote ((intro p q h)
+              (exact (apps or-resolve-left q p (apps or-swap p q h))))))
+
+    ;; Supply one proof for each direction of the equivalence.
+    (invoke theorem (symbol and-comm)
+      (quote ((p Prop) (q Prop)))
+      (quote (Holds (apps Iff (apps And p q) (apps And q p))))
+      (quote ((intro p q)
+              (apply iff-intro)
+                (exact (apps and-swap p q))
+                (exact (apps and-swap q p)))))))
+
+(def logic-examples () () (Result (Pair String Json))
+  (stage-theorems "lf/library/examples/logic.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok file (logic-examples))
+    (let-ok checked (proof-source (list (Pair String Json) file) #f #f))
+    (ok (print "Checked or-resolve-right and and-comm"))))

@@ -1,0 +1,38 @@
+;; Use the standard Exists rules and the optional native choice signature.
+;; exists-elim converts an existential proof to the eliminator the selector
+;; needs. Reuse that exact argument in the correctness proof.
+(import "../stage.risp" stage-definitions)
+(import "../standard.risp" standard-module)
+(import "../axioms.risp" assume-choice native-source)
+(import "../native.risp" verify-module)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol choose-existing)
+      (quote ((A Sort) (P (Pi (x (El A)) Prop)) (ex (Holds (apps Exists A P)))))
+      (quote (El A))
+      (quote
+        ((intro A P ex)
+         (exact (apps Classical-choose A P (lam p (apps exists-elim A P p ex)))))))
+
+    (invoke theorem (symbol choose-existing-spec)
+      (quote ((A Sort) (P (Pi (x (El A)) Prop)) (ex (Holds (apps Exists A P)))))
+      (quote (Holds (app P (apps choose-existing A P ex))))
+      (quote
+        ((intro A P ex)
+         (exact (apps Classical-choose-spec A P (lam p (apps exists-elim A P p ex)))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/choice-exists.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok quantifiers (standard-module "quantifier-base"))
+    (let-ok choice (assume-choice))
+    (let-ok client (proof))
+    (let-ok text (native-source (list (Pair String Json) quantifiers choice client)))
+    (let-ok checked (verify-module "choice-exists" text))
+    (ok (print "Checked choose-existing-spec"))))

@@ -1,0 +1,105 @@
+;; Direct imports, a staged theorem producer and its ordinary residual.
+(import "../examples/imports.risp" lemmas)
+(import "../stage.risp" stage-library)
+(import "fixtures.risp" stage-terms)
+(import "../tactic/syntax.risp" tail)
+(import "../tree.risp" replace-one)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "../binary.risp" risp-path risp-output)
+(import "../proof.risp" proof-audit)
+(import "../axioms.risp" assume-classical universe-propext)
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+
+;; Exercise ordinary module resolution and the public export. The client
+;; gets the bundled declarations through the imported proofs function.
+(def consume () ((files (List (Pair String Json))) (client String)) (Result String)
+  (begin
+    (let-ok module (stage-library files))
+    ((inst with-temp-file String) (lambda ((path String)) (Result String)
+      (begin
+        (let-ok written (try-write-file (string-concat path "") module))
+        (let program (string-join (list String
+          "(import " (json-stringify (json-string path)) " proofs)\n" client) ""))
+        (risp-output (list String (risp-path) "-") program "could not import staged library"))))))
+
+;; A second client imports the bundle and appends this staged theorem.
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol local-lemma)
+      (quote ((em (Pi (x Prop) (Holds (app Classical-EM x)))) (p Prop) (q Prop)
+              (h (Holds (app Not (app Not (apps And p q)))))))
+      (quote (Holds p))
+      (quote ((intro em p q h) (exact (apps and-left p q (apps dne-And em p q h))))))))
+
+(def test-import-staged-lemmas () () (Result Unit)
+  (begin
+    (let-ok files (lemmas))
+    (let-ok output (consume files (string-join (list String
+      "(import \"lf/library/proof.risp\" proof-audit)"
+      "(import \"lf/library/stage.risp\" stage-theorems)"
+      "(def main () ((args (List String))) (Result Unit) (begin"
+      " (let-ok client (stage-theorems \"lf/library/tests/imports.risp\"))"
+      " (let-ok report (proof-audit (list-push (proofs) client) #f #f))"
+      " (let-ok deps (from-checked (json-get report \"local-lemma\") \"missing client\"))"
+      " (let-ok second (from-checked (json-get report \"dne-Or\") \"missing second instance\"))"
+      " (ok (print (json-stringify deps)))))") " ")))
+    (let-ok used (expect (string-contains output "or-elim") (string-concat output "")))
+    (expect (if (string-contains output "Classical-em") #f #t) "silently imported a postulate")))
+
+(def test-import-universe-lemmas () () (Result Unit)
+  (begin
+    (let-ok prop (universe-propext))
+    (let-ok output (consume (list (Pair String Json) prop) (string-join (list String
+      "(import \"lf/library/universe/library.risp\" check-universes)"
+      "(import \"lf/library/examples/universe-propext.risp\" proof)"
+      "(def main () ((args (List String))) (Result Unit) (begin"
+      " (let-ok client (proof))"
+      " (let-ok valid (check-universes (list-push (proofs) client)))"
+      " (ok (print \"verified\"))))") " ")))
+    (expect (string-contains output "verified") "missing universe verification")))
+
+(def test-staged-source-remains-data () () (Result Unit)
+  (begin
+    (let name "sample\" )) (code () String \"name\")")
+    (let body "; quote \" newline\n; backslash \\ tab\t controls \u{c}\u{0}\u{7f}\u{90} end")
+    (let payload (list Json (json-string body)))
+    (let-ok output (consume (list (Pair String Json)
+      (pair (string-concat name "") (json-array payload))) (string-join (list String
+        "(def main () ((args (List String))) (Result Unit) (begin"
+        " (let file (list-get-or (proofs) 0 (pair \"\" (json-null))))"
+        " (print (field file 0)) (ok (print (json-stringify (field file 1))))))") " ")))
+    (expect (string-equal output (string-join (list String name (json-stringify (json-array payload)) "") "\n"))
+      "stage changed a source name or body")))
+
+(def wrong-evidence () () Datum
+  (quote ((exact h) (exact true-intro))))
+
+(def test-staged-lemmas-require-their-evidence () () (Result Unit)
+  (begin
+    (let-ok files (lemmas))
+    (let generated (list-get-or files 1 (pair "" (json-null))))
+    (let-ok terms (stage-terms "lf/library/tests/imports.risp" "wrong-evidence"))
+    (let declarations (tail (field generated 1)))
+    (let-ok both (expect (lex-equal (list-len declarations) 2) "expected two proofs"))
+    (let-ok changed (list-fold declarations (ok (list Json (json-string "lf")))
+      (lambda ((prior (Result (List Json))) (decl Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let-ok damaged (replace-one decl
+            (list-get-or terms 0 (json-null)) (list-get-or terms 1 (json-null))))
+          (ok (list-push acc damaged))))))
+    (let wrong (json-array changed))
+    (let broken (list (Pair String Json) (list-get-or files 0 (pair "" (json-null))) (pair "wrong.risp" wrong)))
+    (match-result (proof-audit broken #f #f)
+      (ok _ (err Unit "accepted a bad staged proof"))
+      (err why (expect (string-contains why "LF type mismatch") why)))))
+
+(def test-import-cannot-grant-assumptions () () (Result Unit)
+  (begin
+    (let-ok files (lemmas))
+    (let-ok global (assume-classical))
+    (match-result (proof-audit (list-push files global) #f #f)
+      (ok _ (err Unit "accepted an assumption in the strict library"))
+      (err why (expect (string-contains why "introduces a rule") why)))))

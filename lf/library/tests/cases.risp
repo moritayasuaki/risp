@@ -1,0 +1,109 @@
+(import "../proof.risp" check-proofs)
+(import "../audit.risp" audit-json)
+(import "../sources.risp" joined-sources)
+(import "../tactic/expand.risp" expand-files)
+(import "../tree.risp" contains-term)
+(import "fixtures.risp" stage-native-input)
+(import "std/test" expect)
+
+(def cases-input () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/cases.risp" name))
+
+(def check-cases () ((name String)) (Result Unit)
+  (begin
+    (let-ok source (cases-input name))
+    (check-proofs (list (Pair String Json) (pair "cases.risp" source)))))
+
+(def naturals () () Datum
+  (quote ((inductive Nat (zero) (succ Nat)))))
+
+(def test-cases-derived-from-induction () () (Result Unit)
+  (begin
+    (let-ok nat (cases-input "naturals"))
+    (let-ok chunks (expand-files (list (Pair String Json) (pair "nat.risp" nat))))
+    (let source (joined-sources chunks))
+    (let-ok lowered (expect (if (contains-term (json-array source) (json-string "inductive")) #f #t)
+      "inductive syntax survived expansion"))
+    ;; Audit reports only theorems and rejects duplicate declaration names.
+    (let-ok proofs (audit-json source))
+    (let derived (json-get proofs "Nat-cases"))
+    (expect (field derived 0)
+      "case analysis must be derived from the existing induction rule")))
+
+(def tree-cases () () Datum
+  (quote
+    ((inductive Tree (params A) (leaf A) (node Tree Tree))
+     (theorem trial
+       (Pi (A Sort) (Pi (t (El (app Tree A)))
+         (Holds (app (app (app Eq (app Tree A)) t) t))))
+       (by (intro A t) (cases t)
+         (intro value) (apply eq-refl)
+         (intro left right) (apply eq-refl))))))
+
+(def test-cases-constructor-fields-only () () (Result Unit)
+  (check-cases "tree-cases"))
+
+(def box-cases () () Datum
+  (quote
+    ((structure Box (params A) (val A))
+     (theorem trial
+       (Pi (A Sort) (Pi (b (El (app Box A)))
+         (Holds (app (app (app Eq (app Box A)) (app (app Box-mk A) (app (app Box-val A) b))) b))))
+       (by (intro A b) (cases b)
+         (intro x) (apply eq-congr A) (apply Box-val-mk))))))
+
+(def test-cases-derived-for-a-record () () (Result Unit)
+  (check-cases "box-cases"))
+
+(def forest-cases () () Datum
+  (quote
+    ((mutual (params A)
+       (inductive Tree (leaf A) (node Forest))
+       (inductive Forest (empty) (cons Tree Forest)))
+     (theorem trial (Pi (A Sort) (Pi (xs (El (app Forest A))) (Holds True)))
+       (by (intro A xs) (cases xs)
+         (exact true-intro)
+         (intro t ts) (exact true-intro))))))
+
+(def test-cases-mutual-second-member () () (Result Unit)
+  (check-cases "forest-cases"))
+
+(def rose-cases () () Datum
+  (quote
+    ((inductive Seq (params A) (nil) (cons A Seq))
+     (inductive Rose (params A) (node A (Seq Rose)))
+     (theorem trial (Pi (A Sort) (Pi (r (El (app Rose A))) (Holds True)))
+       (by (intro A r) (cases r)
+         (intro a children) (exact true-intro))))))
+
+(def test-cases-nested-only-exposes-root () () (Result Unit)
+  (check-cases "rose-cases"))
+
+(def vector-cases () () Datum
+  (quote
+    ((inductive Nat (zero) (succ Nat))
+     (inductive Vec (params A) (indices (n Nat))
+       (nil (result Nat-zero))
+       (cons (k Nat) (x A) (xs (Vec k)) (result (app Nat-succ k))))
+     (theorem trial
+       (Pi (A Sort) (Pi (n (El Nat)) (Pi (v (El (app (app Vec A) n)))
+         (Holds (app (app (app Eq Nat) n) n)))))
+       (by (intro A n v) (cases v)
+         (exact (app (app eq-refl Nat) Nat-zero))
+         (intro k x xs) (exact (app (app eq-refl Nat) (app Nat-succ k))))))))
+
+(def test-cases-indexed-specializes-result () () (Result Unit)
+  (check-cases "vector-cases"))
+
+(def invalid-hypothesis () () Datum
+  (quote
+    ((inductive Nat (zero) (succ Nat))
+     (theorem wrong (Pi (n (El Nat)) (Holds True))
+       (by (intro n) (cases n)
+         (exact true-intro)
+         (intro k ih) (exact ih))))))
+
+(def test-cases-have-no-induction-hypothesis () () (Result Unit)
+  (match-result (check-cases "invalid-hypothesis")
+    (ok _ (err Unit "case analysis unexpectedly exposed an induction hypothesis"))
+    (err why (expect (string-contains why "intro expects a Pi goal") why))))

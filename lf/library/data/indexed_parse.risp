@@ -1,0 +1,161 @@
+;; A constructor has named fields and a final (result index ...) row.
+;; Each recursive field supplies just the indices. The uniform parameters
+;; are implicit in the declaration and explicit in the generated LF.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom head items tail apply-term copy-map)
+(import "parse.risp" field-sort distinct-names check-members)
+(import "terms.risp" join-args)
+(import "std/test" expect)
+(export parse-indexed)
+
+(def starts () ((text String) (prefix String)) Bool
+  (string-equal (list-get-or (string-split text prefix) 0 "?") ""))
+
+;; Allow earlier data names and applications, never embedded binders,
+;; recursive values or the family being defined. LF checks all indices
+;; at their declared sorts, including the argument types of applications.
+(def index-term () ((term Json) (lookup (Fn (String) (Result Json)))) (Result Json)
+  (if (string-equal (json-kind term) "string")
+    (invoke lookup (atom term))
+    (begin
+      (let parts (items term))
+      (let-ok app (expect (if (lex-equal (list-len parts) 3)
+        (string-equal (atom (list-get-or parts 0 (json-null))) "app") #f)
+        "expected an index name or (app function argument)"))
+      (let-ok f (index-term (list-get-or parts 1 (json-null)) lookup))
+      (let-ok x (index-term (list-get-or parts 2 (json-null)) lookup))
+      (ok (apply-term f x)))))
+
+(def positions () ((args (List Json)) (arity U32) (locals (Map Json))
+    (global (Fn (String) Bool))) (Result (List Json))
+  (begin
+    (let-ok count (expect (lex-equal (list-len args) arity) "wrong number of indices"))
+    (let lookup (lambda ((id String)) (Result Json)
+      (if (map-has locals id)
+        (begin
+          (let value (map-get-or locals id (json-null)))
+          (if (string-equal (json-kind value) "null")
+            (err Json (string-concat "an index cannot refer to a recursive or later field " id))
+            (ok value)))
+        (if (invoke global (string-concat id "")) (ok (json-string id))
+          (err Json (string-concat "unknown index name " id))))))
+    (list-fold args (ok (list Json))
+      (lambda ((prior (Result (List Json))) (arg Json)) (Result (List Json))
+        (begin
+          (let-ok xs prior)
+          (let-ok x (index-term arg lookup))
+          (ok (list-push xs x)))))))
+
+;; Nonrecursive fields carry their LF sort. A recursive field is marked
+;; with the family name followed by its checked index expressions.
+(def constructor () ((row Json) (name String) (arity U32) (aliases (Map Json))
+    (ordinary (Fn (Json) (Result Json))) (global (Fn (String) Bool)))
+    (Result (Pair (List Json) (List Json)))
+  (begin
+    (let entries (tail row))
+    (let count (list-len entries))
+    (let index (if (is-zero count) 0 (lex-sub count 1)))
+    (let-ok end (expect (string-equal (head (list-get-or entries index (json-null))) "result")
+      "indexed constructor must end with (result index ...)"))
+    (let fields (list-filter entries (lambda ((x Json)) Bool (if (string-equal (head x) "result") #f #t))))
+    (let-ok once (expect (lex-equal (add (list-len fields) 1) count) "duplicate result clause"))
+    (let names (list-map fields (fn-val head)))
+    (let seen (list-fold (map-keys aliases) (map-put (map-empty Bool) (string-concat name "") #t)
+      (lambda ((table (Map Bool)) (key String)) (Map Bool) (map-put table key #t))))
+    (let-ok valid-names (distinct-names (list-map names (lambda ((s String)) String s)) "field" seen))
+    (let locals (list-fold names aliases
+      (lambda ((bs (Map Json)) (key String)) (Map Json) (map-put bs key (json-null)))))
+    (let-ok parsed (list-fold fields (ok (pair locals (list Json)))
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (entry Json))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok state prior)
+          (let bs (field state 0))
+          (let xs (field state 1))
+          (let parts (items entry))
+          (let-ok shape (expect (lex-equal (list-len parts) 2) "expected (field Sort)"))
+          (if (string-equal (head (list-get-or parts 1 (json-null))) name)
+            (begin
+              (let-ok args (positions (tail (list-get-or parts 1 (json-null))) arity
+                (copy-map (json-object bs)) global))
+              (let self (join-args (list Json (json-string name)) args))
+              (ok (pair bs (list-push xs (json-array self)))))
+            (begin
+              (let-ok ty (invoke ordinary (list-get-or parts 1 (json-null))))
+              (let key (atom (list-get-or parts 0 (json-null))))
+              (let fresh (json-string (string-concat "_dx" (format-u32 (list-len xs)))))
+              (ok (pair (map-put bs key fresh) (list-push xs ty)))))))))
+    (let-ok result (positions (tail (list-get-or entries index (json-null))) arity (field parsed 0) global))
+    (ok (pair (field parsed 1) result))))
+
+(def parse-indexed () ((decl Json) (sorts (Map U32)))
+    (Result (Pair (List String) (Pair (List Json) (List (Pair String (Pair (List Json) (List Json)))))))
+  (begin
+    (let raw (json-as-array decl))
+    (let parts (field raw 1))
+    (let-ok tag (expect (string-equal (atom (list-get-or parts 0 (json-null))) "inductive")
+      "indices require an inductive declaration"))
+    (let name (atom (list-get-or parts 1 (json-null))))
+    (let entries (tail (json-array (tail decl))))
+    (let generic (string-equal (head (list-get-or entries 0 (json-null))) "params"))
+    (let params (if generic (list-map (tail (list-get-or entries 0 (json-null))) (fn-val atom))
+      (list String)))
+    (let-ok present (expect (if generic (if (is-zero (list-len params)) #f #t) #t)
+      "params requires at least one name"))
+    (let rest (if generic (tail (json-array entries)) entries))
+    (let-ok indexed (expect (string-equal (head (list-get-or rest 0 (json-null))) "indices")
+      "expected (indices (name Sort) ...)"))
+    (let indices (tail (list-get-or rest 0 (json-null))))
+    (let arity (list-len indices))
+    (let-ok nonempty (expect (if (is-zero arity) #f #t) "indices requires at least one index"))
+    (let ctors (tail (json-array rest)))
+    (let-ok cases (expect (if (is-zero (list-len ctors)) #f #t) "inductive requires a constructor"))
+    (let-ok members (check-members (list-map ctors (fn-val head)) #t))
+    (let prior (map-keys sorts))
+    (let used (list-fold prior (map-empty Bool)
+      (lambda ((m (Map Bool)) (key String)) (Map Bool) (map-put m key #t))))
+    (let-ok declared (distinct-names (list String (string-concat name "")) "sort" used))
+    (let-ok scope (distinct-names (list-map params (lambda ((p String)) String p)) "parameter" declared))
+    (let-ok ids (distinct-names (list-map indices (fn-val head)) "index" scope))
+    (let-mut names (list String))
+    (let-mut renaming (map-empty Json))
+    (for-each p params
+      (begin
+        (let fresh (string-concat "_dT" (format-u32 (list-len names))))
+        (assign-root renaming (map-put renaming p (json-string fresh)))
+        (assign-root names (list-push names fresh))
+        (unit)))
+    (let aliases renaming)
+    (let env (copy-map (json-object aliases)))
+    (let resolve (lambda ((id String) (n U32)) (Result Json)
+      (if (if (map-has env id) (is-zero n) #f) (ok (map-get-or env id (json-null)))
+        (if (if (map-has sorts id) (lex-equal (map-get-or sorts id 0) n) #f)
+          (ok (json-string id)) (err Json (string-concat "unknown or unsaturated field sort " id))))))
+    (let self (string-concat name ""))
+    (let ordinary (lambda ((x Json)) (Result Json) (field-sort x self #f resolve)))
+    (let-ok types (list-fold indices (ok (list Json))
+      (lambda ((acc (Result (List Json))) (entry Json)) (Result (List Json))
+        (begin
+          (let-ok xs acc)
+          (let pair-info (items entry))
+          (let-ok shape (expect (lex-equal (list-len pair-info) 2) "expected (index Sort)"))
+          (let-ok sort (invoke ordinary (list-get-or pair-info 1 (json-null))))
+          (ok (list-push xs sort))))))
+    (let family (string-concat name ""))
+    ;; A global must be an earlier sort or use its Name- prefix.
+    ;; The final LF pass resolves the full name against the signature.
+    (let global (lambda ((id String)) Bool
+      (if (if (string-equal id family) #t (starts (string-concat id "") (string-concat family "-"))) #f
+        (list-fold prior #f (lambda ((found Bool) (sort String)) Bool
+          (if found #t (if (string-equal id sort) #t (starts id (string-concat sort "-")))))))))
+    (let-ok rows (list-fold ctors (ok (list (Pair String (Pair (List Json) (List Json)))))
+      (lambda ((acc (Result (List (Pair String (Pair (List Json) (List Json)))))) (row Json))
+          (Result (List (Pair String (Pair (List Json) (List Json)))))
+        (begin
+          (let-ok rows acc)
+          (let raw (json-as-array row))
+          (let id (atom (list-get-or (field raw 1) 0 (json-null))))
+          (let-ok valid (expect (if (string-equal id "indices") #f #t) "duplicate indices clause"))
+          (let-ok ctor (constructor row name arity (copy-map (json-object aliases)) ordinary global))
+          (ok (list-push rows (pair id ctor)))))))
+    (ok (pair names (pair types rows)))))

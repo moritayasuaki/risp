@@ -1,0 +1,37 @@
+;; Quantifiers inside propositions. The introduction and elimination rules
+;; use LF's Pi binder for arbitrary elements and fresh witnesses.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol Forall)
+      (quote (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop)) Prop))))
+
+    (invoke rule (symbol forall-intro)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+          (Pi (f (Pi (x (El A)) (Holds (app P x))))
+            (Holds (app (app Forall A) P)))))))
+
+    (invoke rule (symbol forall-elim)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+          (Pi (h (Holds (app (app Forall A) P)))
+            (Pi (x (El A)) (Holds (app P x))))))))
+
+    (invoke rule (symbol Exists)
+      (quote (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop)) Prop))))
+
+    (invoke rule (symbol exists-intro)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+          (Pi (x (El A)) (Pi (h (Holds (app P x)))
+            (Holds (app (app Exists A) P))))))))
+
+    (invoke rule (symbol exists-elim)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop)) (Pi (q Prop)
+          (Pi (h (Holds (app (app Exists A) P)))
+            (Pi (f (Pi (x (El A)) (Pi (hx (Holds (app P x))) (Holds q))))
+              (Holds q))))))))))

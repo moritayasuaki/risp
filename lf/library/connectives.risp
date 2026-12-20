@@ -1,0 +1,72 @@
+;; Conjunction and disjunction from the introduction and elimination rules.
+(export connectives)
+
+(def connectives () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    ;; Eliminate a conjunction by supplying both components to a continuation.
+    (invoke define (symbol and-elim)
+      (quote ((p Prop) (q Prop) (r Prop)
+              (h (Holds (app (app And p) q)))
+              (f (Pi (hp (Holds p)) (Pi (hq (Holds q)) (Holds r))))))
+      (quote (Holds r))
+      (quote
+        (app (app f (app (app (app and-left p) q) h))
+          (app (app (app and-right p) q) h))))
+
+    ;; p and q implies q and p.
+    (invoke define (symbol and-swap)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (app (app And p) q)))))
+      (quote (Holds (app (app And q) p)))
+      (quote
+        (app (app (app (app and-intro q) p)
+          (app (app (app and-right p) q) h))
+          (app (app (app and-left p) q) h))))
+
+    ;; Regroup (p and q) and r as p and (q and r).
+    (invoke define (symbol and-assoc)
+      (quote ((p Prop) (q Prop) (r Prop)
+              (h (Holds (app (app And (app (app And p) q)) r)))))
+      (quote (Holds (app (app And p) (app (app And q) r))))
+      (quote
+        (app (app (app (app and-intro p) (app (app And q) r))
+          (app (app (app and-left p) q)
+            (app (app (app and-left (app (app And p) q)) r) h)))
+          (app (app (app (app and-intro q) r)
+            (app (app (app and-right p) q)
+              (app (app (app and-left (app (app And p) q)) r) h)))
+            (app (app (app and-right (app (app And p) q)) r) h)))))
+
+    ;; Exchange the alternatives by cases.
+    (invoke define (symbol or-swap)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (app (app Or p) q)))))
+      (quote (Holds (app (app Or q) p)))
+      (quote
+        (app (app (app (app (app (app or-elim p) q) (app (app Or q) p)) h)
+          (app (app or-right q) p))
+          (app (app or-left q) p))))
+
+    ;; Transform both components of a conjunction.
+    (invoke define (symbol and-map)
+      (quote ((p Prop) (q Prop) (r Prop) (s Prop)
+              (f (Pi (hp (Holds p)) (Holds r)))
+              (g (Pi (hq (Holds q)) (Holds s)))
+              (h (Holds (app (app And p) q)))))
+      (quote (Holds (app (app And r) s)))
+      (quote
+        (app (app (app (app and-intro r) s)
+          (app f (app (app (app and-left p) q) h)))
+          (app g (app (app (app and-right p) q) h)))))
+
+    ;; Transform whichever alternative holds.
+    (invoke define (symbol or-map)
+      (quote ((p Prop) (q Prop) (r Prop) (s Prop)
+              (f (Pi (hp (Holds p)) (Holds r)))
+              (g (Pi (hq (Holds q)) (Holds s)))
+              (h (Holds (app (app Or p) q)))))
+      (quote (Holds (app (app Or r) s)))
+      (quote
+        (app (app (app (app (app (app or-elim p) q) (app (app Or r) s)) h)
+          (lam hp (app (app (app or-left r) s) (app f hp))))
+          (lam hq (app (app (app or-right r) s) (app g hq))))))))

@@ -1,0 +1,138 @@
+;; Each constructor picks one summand. Its fields are packed from left
+;; to right, with the unit value terminating every product.
+(import "../../../bootstrap/reader.risp" lex-sub lex-equal)
+(import "../tactic/syntax.risp" atom items tail apply-term unapply)
+(import "terms.risp" apps el holds equal-at pis lams theorem sort-binders push-binders join-args)
+(export encode constructor-laws)
+
+(def node-sort () ((node Json)) Json
+  (list-get-or (items node) 1 (json-null)))
+
+(def encode () ((tree Json) (tag Json) (index U32) (fields (List Json))) Json
+  (begin
+    (let node (items tree))
+    (let kind (atom (list-get-or node 0 (json-null))))
+    (if (string-equal kind "one") (apply-term (json-string "_dStar") tag)
+      (begin
+        (let product (string-equal kind "pair"))
+        (let left (list-get-or node 3 (json-null)))
+        (let right (list-get-or node 4 (json-null)))
+        (let args (list Json tag (if product left (node-sort left)) (node-sort right)))
+        (let inner-tag (list-get-or args 0 (json-null)))
+        (if product
+          (begin
+            (let x (list-get-or fields 0 (json-null)))
+            (let rest (encode (list-get-or node 4 (json-null)) inner-tag 0 (tail (json-array fields))))
+            (apps (json-string "_dPairMk") (list-push (list-push args x) rest)))
+          (begin
+            (let first (is-zero index))
+            (let branch (list-get-or node (if first 3 4) (json-null)))
+            (let payload (encode branch inner-tag (if first 0 (lex-sub index 1)) fields))
+            (apps (json-string (if first "_dLeft" "_dRight")) (list-push args payload))))))))
+
+;; Strip matching injections until the first different summand (apartness)
+;; or the requested field (injectivity). Different constructors are passed
+;; in increasing order so the first mismatch is always left versus right.
+(def eliminate () ((left Json) (right Json) (eq Json) (field-index U32)) Json
+  (begin
+    (let xs (unapply left))
+    (let ys (unapply right))
+    (let ctor (atom (list-get-or xs 0 (json-null))))
+    (let args (list Json (list-get-or xs 1 (json-null))
+      (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+    (let x (list-get-or xs 4 (json-null)))
+    (let y (list-get-or ys 4 (json-null)))
+    (if (string-equal ctor "_dPairMk")
+      (begin
+        (let first (is-zero field-index))
+        (let lemma (json-string (if first "_dFstInj" "_dSndInj")))
+        (let proof (apps lemma (join-args args (list Json
+          x (list-get-or xs 5 (json-null)) y (list-get-or ys 5 (json-null)) eq))))
+        (if first proof
+          (eliminate (list-get-or xs 5 (json-null)) (list-get-or ys 5 (json-null))
+            proof (lex-sub field-index 1))))
+      (begin
+        (let same (string-equal ctor (atom (list-get-or ys 0 (json-null)))))
+        (let lemma (if same (if (string-equal ctor "_dLeft") "_dLeftInj" "_dRightInj") "_dApart"))
+        (let proof (apps (json-string lemma) (join-args args (list Json x y eq))))
+        (if same
+          (eliminate (list-get-or xs 4 (json-null)) (list-get-or ys 4 (json-null)) proof field-index)
+          proof)))))
+
+(def fields () ((ctor (List Json)) (prefix String)) (List (Pair String Json))
+  (list-fold (items (list-get-or ctor 2 (json-null))) (list (Pair String Json))
+    (lambda ((xs (List (Pair String Json))) (ty Json)) (List (Pair String Json))
+      (begin
+        (let x (string-concat prefix (format-u32 (list-len xs))))
+        (list-push xs (pair x (el ty)))))))
+
+(def binder-name () ((binding (Pair String Json))) String (field binding 0))
+(def keep () ((binding (Pair String Json))) (Pair String Json) binding)
+(def var () ((binding (Pair String Json))) Json (json-string (field binding 0)))
+
+(def prove () ((id String) (bindings (List (Pair String Json))) (goal Json) (proof Json)) Json
+  (begin
+    (let names (list-map bindings (fn-val binder-name)))
+    (theorem id (pis bindings goal) (lams names proof))))
+
+(def constructor-laws () ((params (List String)) (member Json) (tag Json) (tree Json)) (List Json)
+  (begin
+    (let m (items member))
+    (let prefix (string-concat (atom (list-get-or m 0 (json-null))) "-"))
+    (let constructors (items (list-get-or m 2 (json-null))))
+    (let binders (sort-binders params))
+    (let pack (lambda ((i U32) (args (List Json))) Json (encode tree tag i args)))
+    (let-mut laws (list Json))
+    (let-mut i 0)
+    (for-each lhs (items (json-array constructors))
+      (begin
+        (let l (items lhs))
+        (let lname (string-concat prefix (atom (list-get-or l 1 (json-null)))))
+        (let xs (fields (items (json-array l)) "_dx"))
+        (let left (list-map xs (fn-val var)))
+        (let-mut j 0)
+        (for-each rhs (items (json-array constructors))
+          (begin
+            (let r (items rhs))
+            (let ys (fields (items (json-array r)) "_dy"))
+            (let right (list-map ys (fn-val var)))
+            (let bindings (push-binders (list-map binders (fn-val keep))
+              (push-binders (list-map xs (fn-val keep)) ys)))
+            (let ends (list Json (list-get-or m 1 (json-null))
+              (apps (list-get-or l 0 (json-null)) (items (json-array left)))
+              (apps (list-get-or r 0 (json-null)) (items (json-array right)))))
+            (let prop (apps (json-string "Eq") (items (json-array ends))))
+            (drop (if (lex-equal i j)
+              (begin
+                (let bs (list-push bindings (pair "_deq" (holds prop))))
+                (let-mut k 0)
+                (for-each ty (items (list-get-or l 2 (json-null)))
+                  (begin
+                    (let id (string-concat lname (string-concat "-inj-" (format-u32 k))))
+                    (let goal (equal-at ty (list-get-or left k (json-null)) (list-get-or right k (json-null))))
+                    (let proof (eliminate (invoke pack i (items (json-array left)))
+                      (invoke pack j (items (json-array right))) (json-string "_deq") k))
+                    (assign-root laws (list-push laws (prove id (list-map bs (fn-val keep)) goal proof)))
+                    (assign-root k (add k 1))
+                    (unit)))
+                (unit))
+              (begin
+                (let rname (string-concat prefix (atom (list-get-or r 1 (json-null)))))
+                (let id (string-join (list String (string-concat lname "") rname) "-ne-"))
+                (let x (invoke pack i (items (json-array left))))
+                (let y (invoke pack j right))
+                (let h (json-string "_deq"))
+                (let contradiction (if (i64-gt (u32-to-i64 i) (u32-to-i64 j))
+                  (eliminate y x (apps (json-string "eq-symm") (list-push ends h)) 0)
+                  (eliminate x y h 0)))
+                (let predicate (list Json prop))
+                (let goal (holds (apps (json-string "Not") (items (json-array predicate)))))
+                (let proof (apps (json-string "not-intro")
+                  (list-push predicate (lams (list String "_deq") contradiction))))
+                (assign-root laws (list-push laws (prove id bindings goal proof)))
+                (unit))))
+            (assign-root j (add j 1))
+            (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    laws))

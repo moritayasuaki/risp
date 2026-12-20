@@ -1,0 +1,57 @@
+;; Load after axioms/universe-choice.risp. Surjectivity supplies an
+;; existential proof at each y. Choice picks a preimage for every y.
+(import "../stage.risp" stage-universes)
+(import "../axioms.risp" universe-choice)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Choice-Eq)
+      (quote (v))
+      (quote (Pi (B (Type v)) (Pi (x B) (Pi (y B) Prop))))
+      (quote
+        (lam B (lam x (lam y
+          (Pi (P (Pi (z B) Prop)) (Pi (px (app P x)) (app P y))))))))
+
+    (invoke universe (symbol usurj-section)
+      (quote (u v))
+      (quote
+        (Pi (c (inst Choice (succ u))) (Pi (A (Type u)) (Pi (B (Type v))
+        (Pi (f (Pi (x A) B))
+        (Pi (onto (Pi (y B) (apps (inst Choice-Exists u) A
+          (lam x (apps (inst Choice-Eq v) B (app f x) y)))))
+        (Pi (y B) A)))))))
+      (quote
+        (by
+          (intro c A B f onto)
+          (exact (apps (inst choose-family v u) c B (lam y A)
+            (lam y (lam x (apps (inst Choice-Eq v) B (app f x) y))) onto)))))
+
+    ;; The selected function is a pointwise right inverse of f.
+    (invoke universe (symbol usurj-section-spec)
+      (quote (u v))
+      (quote
+        (Pi (c (inst Choice (succ u))) (Pi (A (Type u)) (Pi (B (Type v))
+        (Pi (f (Pi (x A) B))
+        (Pi (onto (Pi (y B) (apps (inst Choice-Exists u) A
+          (lam x (apps (inst Choice-Eq v) B (app f x) y)))))
+        (Pi (y B)
+          (apps (inst Choice-Eq v) B
+            (app f (apps (inst usurj-section u v) c A B f onto y)) y))))))))
+      (quote
+        (by
+          (intro c A B f onto y)
+          (exact (apps (inst choose-family-spec v u) c B (lam b A)
+            (lam b (lam x (apps (inst Choice-Eq v) B (app f x) b))) onto y)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-choice.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universe-choice-lemmas (universe-choice))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universe-choice-lemmas client)))
+    (ok (print "Checked usurj-section-spec"))))

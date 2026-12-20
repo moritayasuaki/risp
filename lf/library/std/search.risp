@@ -1,0 +1,124 @@
+;; A successful Boolean search gives a member satisfying the predicate.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol List-some)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop)) (xs (El (app List A)))))
+      (quote Prop)
+      (quote (apps Exists A (lam y (apps And (apps List-mem A y xs) (app P y))))))
+
+    (invoke theorem (symbol List-some-intro)
+      (quote
+        ((A Sort)
+         (P (Pi (y (El A)) Prop))
+         (xs (El (app List A)))
+         (y (El A))
+         (m (Holds (apps List-mem A y xs)))
+         (h (Holds (app P y)))))
+      (quote (Holds (apps List-some A P xs)))
+      (quote
+        ((intro A P xs y m h)
+           (exact (apps exists-intro A (lam z (apps And (apps List-mem A z xs) (app P z))) y
+             (apps and-intro (apps List-mem A y xs) (app P y) m h))))))
+
+    (invoke theorem (symbol List-some-elim)
+      (quote
+        ((A Sort)
+         (P (Pi (y (El A)) Prop))
+         (xs (El (app List A)))
+         (q Prop)
+         (h (Holds (apps List-some A P xs)))
+         (f (Pi (y (El A)) (Pi (m (Holds (apps List-mem A y xs)))
+                  (Pi (hy (Holds (app P y))) (Holds q)))))))
+      (quote (Holds q))
+      (quote
+        ((intro A P xs q h f)
+           (exact (apps exists-elim A (lam z (apps And (apps List-mem A z xs) (app P z))) q h
+             (lam y (lam both (apps f y
+               (apps and-left (apps List-mem A y xs) (app P y) both)
+               (apps and-right (apps List-mem A y xs) (app P y) both)))))))))
+
+    (invoke theorem (symbol List-some-nil)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop))))
+      (quote (Holds (app Not (apps List-some A P (app List-nil A)))))
+      (quote
+        ((intro A P)
+           (apply not-intro) (intro h)
+           (apply List-some-elim A P (app List-nil A) _ h)
+           (intro y m hy)
+           (apply iff-forward (apps List-mem A y (app List-nil A)))
+             (apply List-mem-nil)
+             (exact m))))
+
+    (invoke theorem (symbol List-some-cons)
+      (quote ((A Sort) (P (Pi (y (El A)) Prop)) (x (El A)) (xs (El (app List A)))))
+      (quote
+        (Holds (apps Iff (apps List-some A P (apps List-cons A x xs))
+          (apps Or (app P x) (apps List-some A P xs)))))
+      (quote
+        ((intro A P x xs)
+         (apply iff-intro)
+           ;; A witness is equal to the head or comes from the tail.
+           (intro h)
+           (apply List-some-elim A P (apps List-cons A x xs) _ h)
+           (intro y m hy)
+           (apply or-elim (apps Eq A y x) (apps List-mem A y xs))
+             (apply iff-forward (apps List-mem A y (apps List-cons A x xs)))
+               (apply List-mem-cons) (exact m)
+             (intro e) (apply or-left) (exact (apps eq-subst A y x P e hy))
+             (intro mt) (apply or-right) (exact (apps List-some-intro A P xs y mt hy))
+           ;; Both kinds of witness belong to the whole list.
+           (intro h)
+           (apply or-elim (app P x) (apps List-some A P xs) _ h)
+             (intro hx)
+             (apply List-some-intro _ _ _ x _ hx)
+             (apply iff-backward _ (apps Or (apps Eq A x x) (apps List-mem A x xs)))
+               (apply List-mem-cons) (apply or-left) (rfl)
+             (intro ht)
+             (apply List-some-elim A P xs _ ht)
+             (intro y m hy)
+             (apply List-some-intro _ _ _ y _ hy)
+             (apply iff-backward _ (apps Or (apps Eq A y x) (apps List-mem A y xs)))
+               (apply List-mem-cons) (apply or-right) (exact m))))
+
+    (invoke theorem (symbol iff-or)
+      (quote
+        ((p Prop)
+         (q Prop)
+         (r Prop)
+         (s Prop)
+         (h (Holds (apps Iff p r)))
+         (k (Holds (apps Iff q s)))))
+      (quote (Holds (apps Iff (apps Or p q) (apps Or r s))))
+      (quote
+        ((intro p q r s h k)
+           (apply iff-intro)
+             (exact (apps or-map p q r s (apps iff-forward p r h) (apps iff-forward q s k)))
+             (exact (apps or-map r s p q (apps iff-backward p r h) (apps iff-backward q s k))))))
+
+    (invoke theorem (symbol List-any-iff-exists)
+      (quote
+        ((A Sort)
+         (p (Pi (x (El A)) (El Bool)))
+         (P (Pi (x (El A)) Prop))
+         (reflect (Pi (x (El A)) (Holds (apps Iff (app IsTrue (app p x)) (app P x)))))
+         (xs (El (app List A)))))
+      (quote (Holds (apps Iff (app IsTrue (apps List-any A p xs)) (apps List-some A P xs))))
+      (quote
+        ((intro A p P reflect xs)
+         (induction xs)
+           (rw List-any-nil)
+           (apply iff-intro)
+             (intro h) (apply absurd (app IsTrue Bool-false) _ h) (exact false-not-true)
+             (intro h) (apply absurd (apps List-some A P (app List-nil A)) _ h)
+               (apply List-some-nil)
+           (intro x tail ih)
+           (rw List-any-cons)
+           (apply iff-trans _ (apps Or (app IsTrue (app p x)) (app IsTrue (apps List-any A p tail))))
+             (apply or-true-iff)
+           (apply iff-trans _ (apps Or (app P x) (apps List-some A P tail)))
+             (apply iff-or) (exact (app reflect x)) (exact ih)
+             (apply iff-symm) (apply List-some-cons))))))

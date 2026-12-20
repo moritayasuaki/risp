@@ -1,0 +1,50 @@
+;; Native LF quantifies over propositions with Pi. Each theorem takes
+;; excluded middle as a local hypothesis, visible in its type.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Classical-EM)
+      (quote ((p Prop)))
+      (quote Prop)
+      (quote (apps Or p (app Not p))))
+
+    ;; Split on any proposition, with a proof or a refutation in each branch.
+    (invoke theorem (symbol Classical-by-cases)
+      (quote
+        ((em (Pi (p Prop) (Holds (app Classical-EM p))))
+         (p Prop)
+         (q Prop)
+         (yes (Pi (hp (Holds p)) (Holds q)))
+         (no (Pi (hn (Holds (app Not p))) (Holds q)))))
+      (quote (Holds q))
+      (quote
+        ((intro em p q yes no)
+         (exact (apps or-elim p (app Not p) q (app em p) yes no)))))
+
+    (invoke theorem (symbol Classical-by-contradiction)
+      (quote
+        ((em (Pi (p Prop) (Holds (app Classical-EM p))))
+         (p Prop)
+         (refute (Pi (hn (Holds (app Not p))) (Holds False)))))
+      (quote (Holds p))
+      (quote
+        ((intro em p refute)
+         (apply Classical-by-cases em p)
+           (intro hp)
+           (exact hp)
+           (intro hn)
+           (exact (apps false-elim p (app refute hn))))))
+
+    (invoke theorem (symbol Classical-dne)
+      (quote
+        ((em (Pi (p Prop) (Holds (app Classical-EM p))))
+         (p Prop)
+         (hnn (Holds (app Not (app Not p))))))
+      (quote (Holds p))
+      (quote
+        ((intro em p hnn)
+         (apply Classical-by-contradiction em)
+         (exact (apps not-elim (app Not p) hnn)))))))

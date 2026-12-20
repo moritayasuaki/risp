@@ -1,0 +1,240 @@
+(import "../universe/levels.risp" parse-level level-var level-succ level-max level-imax
+  level-equal level-substitute level-text)
+(import "fixtures.risp" stage-terms stage-table)
+(import "../tactic/syntax.risp" items render)
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "std/test" expect)
+
+(def read-level () ((node Json)) (Result Json)
+  (begin
+    (let-ok present (expect (if (string-equal (json-kind node) "null") #f #t) "missing level fixture"))
+    (let scoped (map-put (map-put (map-empty Json) "u" (level-var "u")) "v" (level-var "v")))
+    (parse-level node scoped)))
+
+;; Signed tokens are deliberately outside the quoted universe grammar.
+(def read-signed () ((token String)) (Result Json)
+  (begin
+    (let-ok nodes (boot-read token))
+    (read-level (list-get-or nodes 0 (json-null)))))
+
+(def same () ((row Json)) (Result Unit)
+  (begin
+    (let terms (items row))
+    (let-ok two (expect (lex-equal (list-len terms) 2) "expected two level expressions"))
+    (let-ok a (read-level (list-get-or terms 0 (json-null))))
+    (let-ok b (read-level (list-get-or terms 1 (json-null))))
+    (expect (level-equal a b) (string-concat "unequal levels " (render (json-array terms))))))
+
+(def equalities () ((name String) (count U32)) (Result Unit)
+  (begin
+    (let-ok rows (stage-terms "lf/library/tests/levels.risp" name))
+    (let-ok all (expect (lex-equal (list-len rows) count) "missing level comparison"))
+    (list-fold rows (ok (unit)) (lambda ((prior (Result Unit)) (row Json)) (Result Unit)
+      (begin
+        (let-ok checked prior)
+        (same row))))))
+
+(def normal-forms-pairs () () Datum
+  (quote
+    (((succ (max 0 2 1)) 3)
+     ((max 0 u u) u)
+     ((succ (max u v)) (max (succ v) (succ u)))
+     ((max (max v u) (succ v) 1 0) (max (succ v) u))
+     ((max 2 u (succ u) (succ (succ u))) (succ (succ u)))
+     ((max u (max v 3)) (max 3 v u)))))
+
+(def test-normal-forms () () (Result Unit)
+  (equalities "normal-forms-pairs" 6))
+
+(def independent-parameters-terms () () Datum
+  (quote ((m (max 2 (succ u)))
+          (n (succ u)))))
+
+(def test-independent-parameters () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "independent-parameters-terms"))
+    (let-ok u1 (level-succ (level-var "u")))
+    (let-ok v1 (level-succ (level-var "v")))
+    (let-ok independent (expect
+      (if (level-equal (level-max u1 (level-var "v")) (level-max v1 (level-var "u"))) #f #t)
+      "conflated parameter offsets"))
+    (let-ok m (read-level (map-get-or inputs "m" (json-null))))
+    (let-ok n (read-level (map-get-or inputs "n" (json-null))))
+    (expect (if (level-equal m n) #f #t) "dropped a necessary constant")))
+
+(def simultaneous-substitution-terms () () Datum
+  (quote ((original (max 2 (succ u) v))
+          (image (max 1 (succ v)))
+          (expected (succ (succ v)))
+          (mixed (max u (succ v)))
+          (merged (succ u)))))
+
+(def test-simultaneous-substitution () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "simultaneous-substitution-terms"))
+    (let-ok original (read-level (map-get-or inputs "original" (json-null))))
+    (let-ok image (read-level (map-get-or inputs "image" (json-null))))
+    (let-ok zero (read-level (json-string "0")))
+    (let env (map-put (map-put (map-empty Json) "u" image) "v" zero))
+    (let-ok actual (level-substitute original env))
+    (let-ok expected (read-level (map-get-or inputs "expected" (json-null))))
+    (let-ok check (expect (level-equal actual expected) "substitution was recursive or lost an offset"))
+    (let-ok mixed (read-level (map-get-or inputs "mixed" (json-null))))
+    (let-ok lowered (level-substitute mixed (map-put (map-empty Json) "v" (level-var "u"))))
+    (let-ok merged (read-level (map-get-or inputs "merged" (json-null))))
+    (expect (level-equal lowered merged) "substitution failed to merge offsets")))
+
+(def concrete-instantiation-terms () () Datum
+  (quote ((original (max 3 (succ u) v))
+          (syntax (max 3 (succ u))))))
+
+(def test-concrete-instantiation () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "concrete-instantiation-terms"))
+    (let-ok original (read-level (map-get-or inputs "original" (json-null))))
+    (let-ok zero (read-level (json-string "0")))
+    (let-ok one (read-level (json-string "1")))
+    (let low (map-put (map-put (map-empty Json) "u" zero) "v" one))
+    (let-ok actual (level-substitute original low))
+    (let-ok three (read-level (json-string "3")))
+    (let-ok check (expect (level-equal actual three) "lost constant after instantiation"))
+    (let-ok four (read-level (json-string "4")))
+    (let-ok high (parse-level (map-get-or inputs "syntax" (json-null)) (map-put (map-empty Json) "u" four)))
+    (let-ok five (read-level (json-string "5")))
+    (expect (level-equal high five) "ignored a concrete universe argument")))
+
+(def reject () ((result (Result Json)) (reason String)) (Result Unit)
+  (match-result result
+    (ok level (err Unit (string-concat "accepted universe level " (level-text level))))
+    (err why (expect (string-contains why reason) why))))
+
+(def malformed-levels-terms () () Datum
+  (quote ((unbound (max u (succ w)))
+          (extra (succ u v))
+          (missing (succ))
+          (unary (max u))
+          (bogus (min u v)))))
+
+(def test-malformed-levels () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "malformed-levels-terms"))
+    (let-ok unbound (reject (read-level (map-get-or inputs "unbound" (json-null))) "unknown universe"))
+    (let-ok extra (reject (read-level (map-get-or inputs "extra" (json-null))) "succ expects"))
+    (let-ok missing (reject (read-level (map-get-or inputs "missing" (json-null))) "succ expects"))
+    (let-ok unary (reject (read-level (map-get-or inputs "unary" (json-null))) "max expects"))
+    (let-ok bogus (reject (read-level (map-get-or inputs "bogus" (json-null))) "invalid universe"))
+    (let-ok signed (reject (read-signed "+1") "invalid universe"))
+    (let-ok negative (reject (read-signed "-1") "invalid universe"))
+    (let-ok foreign (reject (parse-level (json-null) (map-empty Json)) "invalid universe"))
+    (let bad-env (map-put (map-empty Json) "@" (level-var "u")))
+    (reject (parse-level (json-string "@") bad-env) "invalid universe")))
+
+(def checked-arithmetic-pairs () () Datum
+  (quote
+    (((succ 4294967294) 4294967295))))
+
+(def checked-arithmetic-terms () () Datum
+  (quote ((succ (succ 4294967295))
+          (symbolic (succ u)))))
+
+(def test-checked-arithmetic () () (Result Unit)
+  (begin
+    (let-ok comparisons (equalities "checked-arithmetic-pairs" 1))
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "checked-arithmetic-terms"))
+    (let-ok numeral (reject (parse-level (json-string "4294967296") (map-empty Json)) "invalid universe"))
+    (let-ok big (reject (parse-level (json-string "999999999999999999999999999999999999999")
+      (map-empty Json)) "invalid universe"))
+    (let-ok succ (reject (read-level (map-get-or inputs "succ" (json-null))) "overflow"))
+    (let-ok largest (read-level (json-string "4294967295")))
+    (let-ok symbolic (read-level (map-get-or inputs "symbolic" (json-null))))
+    (reject (level-substitute symbolic (map-put (map-empty Json) "u" largest)) "overflow")))
+
+(def level-text-terms () () Datum
+  (quote ((level (max v 4 (succ (succ u)))))))
+
+(def test-level-text () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "level-text-terms"))
+    (let-ok level (read-level (map-get-or inputs "level" (json-null))))
+    (expect (string-equal (level-text level) "(max 4 u+2 v)") "unexpected level rendering")))
+
+(def imax-computation-pairs () () Datum
+  (quote
+    (((imax (succ u) 0) 0)
+     ((imax u 2) (max 2 u))
+     ((imax u (succ v)) (max u (succ v)))
+     ((imax u (succ (imax 2 v))) (max u (succ (imax 2 v)))))))
+
+(def imax-computation-terms () () Datum
+  (quote ((low (imax u)) (high (imax u v 2)))))
+
+(def test-imax-computation () () (Result Unit)
+  (begin
+    (let-ok comparisons (equalities "imax-computation-pairs" 4))
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "imax-computation-terms"))
+    (let-ok low (reject (read-level (map-get-or inputs "low" (json-null))) "imax expects"))
+    (reject (read-level (map-get-or inputs "high" (json-null))) "imax expects")))
+
+(def imax-semantic-equality-pairs () () Datum
+  (quote
+    (((imax u u) u)
+     (v (imax 1 v))
+     ((imax u (imax 2 v)) (imax 2 (imax u v)))
+     ((imax 3 (max u v)) (max (imax 3 u) (imax 3 v)))
+     ((max (imax u v) (imax v u)) (max (imax v u) (imax u v)))
+     ((succ (max (imax u v) u)) (max (succ u) (succ v))))))
+
+(def test-imax-semantic-equality () () (Result Unit)
+  (equalities "imax-semantic-equality-pairs" 6))
+
+(def imax-both-branches-required-terms () () Datum
+  (quote ((plain (max u v))
+          (high (imax 4 u)))))
+
+(def test-imax-both-branches-required () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "imax-both-branches-required-terms"))
+    (let-ok plain (read-level (map-get-or inputs "plain" (json-null))))
+    (let-ok zero (expect (if (level-equal (level-imax (level-var "u") (level-var "v")) plain) #f #t)
+      "ignored the zero case for the codomain"))
+    (let-ok high (read-level (map-get-or inputs "high" (json-null))))
+    (expect (if (level-equal high (level-var "u")) #f #t)
+      "ignored a positive codomain below the domain level")))
+
+(def imax-specialization-terms () () Datum
+  (quote ((level (succ (max 2 (imax 4 u))))
+          (shifted (succ (succ u)))
+          (image (imax 4 v)))))
+
+(def test-imax-specialization () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "imax-specialization-terms"))
+    (let-ok level (read-level (map-get-or inputs "level" (json-null))))
+    (let terms (list Json level))
+    (let-ok text-ok (expect (string-equal (level-text (list-get-or terms 0 (json-null))) (render (map-get-or inputs "level" (json-null))))
+      "lost suspended operators in a diagnostic"))
+    (let-ok zero (read-level (json-string "0")))
+    (let-ok low (level-substitute (list-get-or terms 0 (json-null)) (map-put (map-empty Json) "u" zero)))
+    (let-ok three (read-level (json-string "3")))
+    (let-ok erased (expect (level-equal low three) "zero codomain retained the domain level"))
+    (let-ok shifted (read-level (map-get-or inputs "shifted" (json-null))))
+    (let-ok image (read-level (map-get-or inputs "image" (json-null))))
+    (let-ok symbolic (level-substitute shifted (map-put (map-empty Json) "u" image)))
+    (let-ok one (read-level (json-string "1")))
+    (let-ok high (level-substitute symbolic (map-put (map-empty Json) "v" one)))
+    (let-ok six (read-level (json-string "6")))
+    (expect (level-equal high six) "failed to reduce a suspended offset after specialization")))
+
+(def imax-overflow-terms () () Datum
+  (quote ((term (succ (imax 4294967295 u)))
+          (left (succ (imax 4294967295 v))))))
+
+(def test-imax-overflow () () (Result Unit)
+  (begin
+    (let-ok inputs (stage-table "lf/library/tests/levels.risp" "imax-overflow-terms"))
+    (let-ok term (read-level (map-get-or inputs "term" (json-null))))
+    (let-ok one (read-level (json-string "1")))
+    (let-ok failed (reject (level-substitute term (map-put (map-empty Json) "u" one)) "overflow"))
+    (let-ok left (read-level (map-get-or inputs "left" (json-null))))
+    (let-ok right (read-level (json-string "1")))
+    (expect (if (level-equal left right) #f #t) "overflow during equality was treated as success")))

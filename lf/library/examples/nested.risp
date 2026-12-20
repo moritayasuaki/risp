@@ -1,0 +1,74 @@
+;; A rose tree's children use the previously declared sequence type.
+(import "../stage.risp" stage-inductives)
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Seq (params A) (nil) (cons A Seq))))
+
+    (ok (quote (inductive Rose (params A) (node A (Seq Rose)))))
+
+    ;; A fold computes an R for each tree and an S for each sequence.
+    ;; If its three branches preserve P and Q, every tree result satisfies P.
+    (invoke theorem (symbol rose-fold-invariant)
+      (quote
+        ((A Sort)
+         (R Sort)
+         (S Sort)
+         (visit (Pi (a (El A)) (Pi (s (El S)) (El R))))
+         (empty (El S))
+         (join (Pi (r (El R)) (Pi (s (El S)) (El S))))
+         (P (Pi (r (El R)) Prop))
+         (Q (Pi (s (El S)) Prop))
+         (visit-ok (Pi (a (El A)) (Pi (s (El S))
+           (Pi (hs (Holds (app Q s))) (Holds (app P (app (app visit a) s)))))))
+         (empty-ok (Holds (app Q empty)))
+         (join-ok (Pi (r (El R)) (Pi (s (El S))
+           (Pi (hr (Holds (app P r))) (Pi (hs (Holds (app Q s)))
+             (Holds (app Q (app (app join r) s))))))))
+         (t (El (app Rose A)))))
+      (quote
+        (Holds (app P (app (app (app (app (app (app (app Rose-fold A) R) S)
+          visit) empty) join) t))))
+      (quote
+        ((intro A R S visit empty join P Q visit-ok empty-ok join-ok t)
+         (induction t (lam xs
+           (app Q (app (app (app (app (app (app (app Rose-nested0-fold A) R) S)
+             visit) empty) join) xs))))
+
+           ;; A node uses the invariant of its whole child sequence.
+           (intro label children ih-children)
+           (apply eq-subst-rev R _ (app (app visit label)
+             (app (app (app (app (app (app (app Rose-nested0-fold A) R) S)
+               visit) empty) join) children)))
+             (apply Rose-fold-node)
+             (apply visit-ok)
+             (exact ih-children)
+
+           ;; The empty sequence folds to the supplied initial value.
+           (apply eq-subst-rev S _ empty)
+             (apply Rose-nested0-fold-nil)
+             (exact empty-ok)
+
+           ;; The head gives P and the tail gives Q. Joining them preserves Q.
+           (intro first rest ih-head ih-tail)
+           (apply eq-subst-rev S _ (app (app join
+             (app (app (app (app (app (app (app Rose-fold A) R) S) visit) empty) join) first))
+             (app (app (app (app (app (app (app Rose-nested0-fold A) R) S)
+               visit) empty) join) rest)))
+             (apply Rose-nested0-fold-cons)
+             (apply join-ok)
+               (exact ih-head)
+               (exact ih-tail))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-inductives "lf/library/examples/nested.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) client)))
+    (ok (print "Checked rose-fold-invariant"))))

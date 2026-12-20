@@ -1,0 +1,88 @@
+(import "fixtures.risp" stage-terms)
+(import "../data/terms.risp" holds join-args pis lams theorem)
+(import "../proof.risp" check-proofs)
+(import "../tactic/decide.risp" decide-prop)
+(import "../tactic/syntax.risp" apply-term atom items render tail)
+(import "../data/expand.risp" expand-data)
+(import "std/test" expect)
+
+(def terms () ((name String)) (Result (List Json))
+  (stage-terms "lf/library/tests/decide.risp" name))
+
+(def block () ((decls (List Json))) Json
+  (json-array (join-args (list Json (json-string "lf")) decls)))
+
+(def check-declarations () ((name String) (decls (List Json))) (Result Unit)
+  (check-proofs (list (Pair String Json) (pair name (block decls)))))
+
+(def decisions () () Datum
+  (quote (
+    (yes True) (no False) (yes (app Not False)) (no (app Not True))
+    (yes (app (app And True) True)) (no (app (app And False) _simpH))
+    (no (app (app And _simpH) False)) (yes (app (app Or _simpH) True))
+    (yes (app (app Or True) _simpH)) (no (app (app Or False) (app Not True)))
+    (yes (app (app Imp False) _simpH)) (yes (app (app Imp _simpH) True))
+    (no (app (app Imp True) False))
+    (yes (app (app Iff _simpH) _simpH)) (yes (app (app Imp _simpH) _simpH))
+    (yes (app (app Iff True) (app Not False))) (yes (app (app Iff False) (app Not True)))
+    (no (app (app Iff True) False)) (no (app (app Iff False) True)))))
+
+;; Check both the polarity and the LF proof of each result. The arbitrary
+;; proposition _simpH tests short-circuiting and binder hygiene.
+(def test-propositional-decisions () () (Result Unit)
+  (begin
+    (let-ok rows (terms "decisions"))
+    (let-ok laws (list-fold rows (ok (list Json))
+      (lambda ((prior (Result (List Json))) (row Json)) (Result (List Json))
+        (begin
+          (let-ok laws prior)
+          (let xs (items row))
+          (let expected (string-equal (atom (list-get-or xs 0 (json-null))) "yes"))
+          (let ctx (map-put (map-empty Json) "_simpH" (json-string "Prop")))
+          (let-ok d (decide-prop (list-get-or xs 1 (json-null)) ctx))
+          (let-ok correct (expect (if expected (field d 0) (if (field d 0) #f #t))
+            (string-concat "wrong polarity for " (render (list-get-or xs 1 (json-null))))))
+          (let prop (list-get-or xs 1 (json-null)))
+          (let goal (if expected prop (apply-term (json-string "Not") prop)))
+          (let id (string-concat "case-" (format-u32 (list-len laws))))
+          (let ty (pis (list (Pair String Json) (pair "_simpH" (json-string "Prop"))) (holds goal)))
+          (let proof (lams (list String "_simpH") (field d 1)))
+          (ok (list-push laws (theorem id ty proof)))))))
+    (check-declarations "logic-decisions.risp" laws)))
+
+;; Distinguish the second field of two equal-headed constructors.
+;; The field sort is inferred from injectivity at the parameter Flag.
+(def payloads () () Datum
+  (quote (
+    ((inductive Flag (off) (on))
+     (inductive Outcome (params A) (ok A A) (err)))
+    (app (app Iff (app (app (app Eq Flag) Flag-on) Flag-on))
+      (app Not (app (app (app Eq (app Outcome Flag))
+        (app (app (app Outcome-ok Flag) Flag-on) Flag-off))
+        (app (app (app Outcome-ok Flag) Flag-on) Flag-on)))))))
+
+(def test-different-payloads () () (Result Unit)
+  (begin
+    (let-ok nodes (terms "payloads"))
+    (let data (items (list-get-or nodes 0 (json-null))))
+    (let-ok expanded (expand-data (list Json (block data)) (map-empty Json)))
+    (let decls (tail (list-get-or (field expanded 1) 0 (json-null))))
+    (let ctx (list-fold decls (map-empty Json)
+      (lambda ((bs (Map Json)) (decl Json)) (Map Json)
+        (begin
+          (let row (items decl))
+          (map-put bs (atom (list-get-or row 1 (json-null))) (list-get-or row 2 (json-null)))))))
+    (let-ok d (decide-prop (list-get-or nodes 1 (json-null)) ctx))
+    (let-ok proved (expect (field d 0) "failed to distinguish the two payloads"))
+    (let result (theorem "different" (holds (list-get-or nodes 1 (json-null))) (field d 1)))
+    (check-declarations "different.risp" (list-push (items (list-get-or nodes 0 (json-null))) result))))
+
+(def unknown-equality () () Datum
+  (quote ((app Not (app (app (app Eq A) x) y)))))
+
+(def test-no-syntactic-disequality () () (Result Unit)
+  (begin
+    (let-ok nodes (terms "unknown-equality"))
+    (match-result (decide-prop (list-get-or nodes 0 (json-null)) (map-empty Json))
+      (ok _ (err Unit "unknown equality must not imply disequality"))
+      (err why (expect (string-contains why "cannot decide") why)))))

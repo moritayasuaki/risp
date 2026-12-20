@@ -1,0 +1,52 @@
+;; Load nat.risp first. A vector's second argument is its length.
+(import "../stage.risp" stage-inductives)
+(import "nat.risp" (proof as nat-proof))
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (inductive Vec (params A) (indices (n Nat))
+        (nil (result Nat-zero))
+        (cons (k Nat) (x A) (xs (Vec k)) (result (app Nat-succ k))))))
+
+    ;; Count constructors, ignoring the supplied index and the elements.
+    (invoke define (symbol count-step)
+      (quote ((A Sort) (k (El Nat)) (x (El A))))
+      (quote (Pi (r (El Nat)) (El Nat)))
+      (quote Nat-succ))
+
+    (invoke define (symbol vec-length)
+      (quote ((A Sort)))
+      (quote
+        (Pi (n (El Nat))
+          (Pi (v (El (app (app Vec A) n))) (El Nat))))
+      (quote (app (app (app (app Vec-fold A) Nat) Nat-zero) (app count-step A))))
+
+    ;; The count agrees with the index for every vector.
+    (invoke theorem (symbol vec-length-index)
+      (quote ((A Sort) (n (El Nat)) (v (El (app (app Vec A) n)))))
+      (quote (Holds (app (app (app Eq Nat) (app (app (app vec-length A) n) v)) n)))
+      (quote
+        ((intro A n v)
+         (induction v)
+           (exact (app (app (app (app Vec-fold-nil A) Nat) Nat-zero) (app count-step A)))
+           (intro k x xs ih)
+           (apply eq-trans _ _ (app Nat-succ (app (app (app vec-length A) k) xs)))
+             (exact (app (app (app (app (app (app (app Vec-fold-cons A) Nat) Nat-zero)
+               (app count-step A)) k) x) xs))
+             (apply eq-congr Nat)
+             (exact ih))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-inductives "lf/library/examples/vector.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok nat (nat-proof))
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) nat client)))
+    (ok (print "Checked vec-length-index"))))

@@ -1,0 +1,44 @@
+(import "fixtures.risp" replace-module-term)
+(import "../proof.risp" check-modular proof-audit)
+(import "../examples/compile.risp" sources)
+(import "fixtures/bounds.risp" (proof as bounds-fixture))
+(import "std/test" expect)
+
+;; Include the literal and all four boundary checks in the same signature.
+;; The transitive audit must reach the original rules proof, arithmetic
+;; and the actual constructors of Option and Result.
+(def test-compile-contract () () (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok fixture (bounds-fixture))
+    (let-ok report (proof-audit (list-push files fixture) #t #t))
+    (let-ok deps (from-checked (json-get report "compile_contract") "missing compile_contract"))
+    (let-ok names (list-fold (list String "valid_rules_contract" "compile_iff" "bounds-limit"
+        "bounds-zero" "bounds-one" "bounds-max" "bounds-too-many")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let entry (json-get report id))
+          (expect (field entry 0) (string-concat "missing proof " id))))))
+    (let rules (json-stringify deps))
+    (list-fold (list String "Bool-ind" "List-ind" "List-rec-cons" "List-prop-rec-cons"
+        "forall-elim" "_dOneInd" "_dApart" "_dFstInj" "_dLeftInj")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (string-contains rules (json-stringify (json-string id))) (string-concat rules "")))))))
+
+(def skip-validation () () Datum
+  (quote ((app validate rs) Bool-true)))
+
+;; A compiler that checks the length but ignores rule validity cannot
+;; establish the original contract, even though compile_iff still holds.
+(def test-compile-cannot-skip-validation () () (Result Unit)
+  (begin
+    (let-ok originals (sources))
+    (let-ok files (replace-module-term "lf/library/tests/phase3.risp" "skip-validation"
+      "lf/library/examples/compile.risp" originals))
+    (match-result (check-modular files)
+      (ok _ (err Unit "accepted a compiler that ignores validRules"))
+      (err why (expect (if (string-contains why "module compile_contract:")
+        (string-contains why "StaticError LF type mismatch") #f) why)))))

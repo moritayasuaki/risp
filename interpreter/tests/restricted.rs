@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/contracts.rs"]
+mod contracts;
+
 struct Workspace(PathBuf);
 
 impl Workspace {
@@ -135,14 +138,12 @@ fn csv_quotes_and_a_one_line_destination_edit_in_both_engines() {
 #[test]
 fn proved_writer_obeys_host_replies_at_each_stage() {
     let work = Workspace::new();
+    let source = include_str!("../../examples/factory-io.risp");
+    let contract = contracts::emit("writer-factory");
+    let entry = "(def main () ((path String) (text String)) Unit (invoke (writer path) text))";
     fs::write(
         work.0.join("script.risp"),
-        concat!(
-            include_str!("../../examples/factory-io.risp"),
-            "\n",
-            include_str!("../../lf/writer-factory.lf"),
-            "\n(def main () ((path String) (text String)) Unit (invoke (writer path) text))"
-        ),
+        format!("{source}\n{contract}\n{entry}"),
     )
     .unwrap();
     work.build();

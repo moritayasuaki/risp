@@ -38,7 +38,7 @@ count when adding cases.
 | --- | --- |
 | `calls.jsonl` | Case name, source location or inline module, expected value, entry and arguments. `spec` selects the named kernel example. |
 | `control.jsonl` | Expected acceptance and source text or example path. |
-| `contracts.jsonl` | Signature profile, expected acceptance and source. The runner expands references such as `@lf/file-write.lf@` from the checkout. |
+| `contracts.jsonl` | Signature profile, expected acceptance and source. The runner expands program references such as `@lf/file-write.risp@` to source text and contract references such as `@lf/contracts/file-write.risp@` to the staged LF declarations. |
 | `io.jsonl` | Ordered operation and operands, as described below. |
 
 In I/O cases, `@/` denotes the temporary directory. `write` and `read` take a

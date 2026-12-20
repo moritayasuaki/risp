@@ -1,0 +1,117 @@
+;; Simp produces a term. Delta/beta reduction is checked by LF conversion,
+;; and every propositional rewrite contributes an eq-subst application.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items copy-map unapply telescope apply-term)
+(import "match.risp" substitute beta)
+(import "rewrite.risp" try-rewrite)
+(import "decide.risp" decide-prop)
+(import "../data/terms.risp" apps holds)
+(import "std/test" expect)
+(export reflexivity simplify transport)
+
+(def reflexivity () ((goal Json)) (Result Json)
+  (begin
+    (let xs (items goal))
+    (let spine (unapply (list-get-or xs 1 (json-null))))
+    (let name (atom (list-get-or spine 0 (json-null))))
+    (let-ok prop (expect (string-equal (atom (list-get-or xs 0 (json-null))) "Holds")
+      "rfl expects a Holds goal"))
+    (if (if (string-equal name "Eq") (lex-equal (list-len spine) 4) #f)
+      (ok (apps (json-string "eq-refl") (list Json (list-get-or spine 1 (json-null))
+        (list-get-or spine 2 (json-null)))))
+      (if (if (string-equal name "Iff") (lex-equal (list-len spine) 3) #f)
+        (begin
+          (let id (apply-term (json-string "imp-id") (list-get-or spine 1 (json-null))))
+          (let fn (json-as-array id))
+          (ok (apps (json-string "iff-intro") (list Json (list-get-or spine 1 (json-null))
+            (list-get-or spine 1 (json-null)) id (json-array (field fn 1))))))
+        (err Json "rfl expects Eq or Iff")))))
+
+;; The term at the head of an equation's left side and its constructor
+;; argument must occur before a generated equation could possibly fire.
+(def equations () ((ctx (Map Json)) (goal Json)) (List Json)
+  (begin
+    (let text (json-stringify goal))
+    (list-fold (map-keys ctx) (list Json)
+      (lambda ((xs (List Json)) (id String)) (List Json)
+        (if (if (string-contains id "-fold-") #t (string-contains id "-mk"))
+          (begin
+            (let split (telescope (map-get-or ctx id (json-null)) (list Json)))
+            (let ty (items (field split 1)))
+            (let eq (unapply (list-get-or ty 1 (json-null))))
+            (let lhs (unapply (list-get-or eq 2 (json-null))))
+            (let last (list-fold lhs (json-null) (lambda ((prior Json) (x Json)) Json x)))
+            (let fun-name (atom (list-get-or lhs 0 (json-null))))
+            (let ctor (atom (list-get-or (unapply last) 0 (json-null))))
+            (let prefix (string-concat fun-name "-"))
+            (let generated (if (string-equal (atom (list-get-or eq 0 (json-null))) "Eq")
+              (if (string-equal (list-get-or (string-split id prefix) 0 "?") "")
+                (if (string-equal ctor "") #f #t) #f) #f))
+            (if (if generated
+                  (if (string-contains text (json-stringify (json-string fun-name)))
+                    (string-contains text (json-stringify (json-string ctor))) #f) #f)
+              (list-push xs (json-string id)) xs))
+          xs)))))
+
+;; Use the first changing equation and restart, so that later rewrites
+;; can expose an earlier redex. Cyclic simp sets must fail in finite time.
+(def reduce () ((goal Json) (lemmas (List Json)) (ctx (Map Json))
+    (seen (Map Bool)) (proofs (List Json))) (Result (Pair Json (List Json)))
+  (begin
+    (let key (json-stringify goal))
+    (let-ok fresh (expect (if (map-has seen key) #f #t) "simp rewrite cycle"))
+    (let-ok fuel (expect (if (lex-equal (list-len proofs) 48) #f #t) "simp rewrite limit"))
+    (let raw (json-as-array goal))
+    (let rules (list-fold (equations (copy-map (json-object ctx)) (json-array (field raw 1)))
+      (items (json-array lemmas)) (lambda ((out (List Json)) (x Json)) (List Json) (list-push out x))))
+    (let lookup (copy-map (json-object ctx)))
+    (let-ok step (list-fold rules (ok (pair goal (json-null)))
+      (lambda ((prior (Result (Pair Json Json))) (lemma Json)) (Result (Pair Json Json))
+        (begin
+          (let-ok state prior)
+          (if (string-equal (json-kind (field state 1)) "null")
+            (try-rewrite (field state 0) lemma lookup)
+            (ok state))))))
+    (if (string-equal (json-kind (field step 1)) "null") (ok (pair (field step 0) proofs))
+      (begin
+        (let next (holds (beta (list-get-or (items (field step 0)) 1 (json-null)))))
+        (reduce next lemmas ctx (map-put seen key #t) (list-push proofs (field step 1)))))))
+
+;; Each wrapper maps a proof of the new goal to a proof of its predecessor.
+(def transport () ((wrappers (List Json)) (proof Json)) Json
+  (begin
+    (let-mut term proof)
+    (let-mut i (list-len wrappers))
+    (for-each unused (items (json-array wrappers))
+      (begin
+        (assign-root i (lex-sub i 1))
+        (assign-root term (apply-term (list-get-or wrappers i (json-null)) term))
+        (unit)))
+    term))
+
+;; Return the simplified goal, its transport and a closing proof if found.
+(def simplify () ((goal Json) (args (List Json)) (ctx (Map Json)))
+    (Result (Pair Json (Pair (List Json) Json)))
+  (begin
+    (let target (items goal))
+    (let-ok prop (expect (string-equal (atom (list-get-or target 0 (json-null))) "Holds")
+      "simp expects a Holds goal"))
+    (let-mut body (list-get-or target 1 (json-null)))
+    (let-mut rules (list Json))
+    (for-each arg args
+      (begin
+        (let sym-text (json-as-string arg))
+        (let id (field sym-text 1))
+        (let defn (map-get-or ctx (string-concat "body " id) (json-null)))
+        (if (string-equal (json-kind defn) "null")
+          (begin (assign-root rules (list-push rules arg)) (unit))
+          (begin
+            (assign-root body (substitute body (map-put (map-empty Json) id defn)))
+            (unit)))))
+    (let-ok normalized (reduce (holds (beta body)) rules (copy-map (json-object ctx))
+      (map-empty Bool) (list Json)))
+    (let raw (json-as-array (field normalized 0)))
+    (let result (decide-prop (list-get-or (field raw 1) 1 (json-null)) ctx))
+    (let proof (match-result result
+      (ok decision (if (field decision 0) (field decision 1) (json-null))) (err _ (json-null))))
+    (ok (pair (field normalized 0) (pair (field normalized 1) proof)))))

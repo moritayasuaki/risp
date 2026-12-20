@@ -1,0 +1,168 @@
+;; Compile a nonrecursive declaration to a sum of products. Every node stores
+;; [kind, sort, fold, left, right]. The fold and induction branches have the
+;; same binder names in the generated signatures. The leaf applies that
+;; branch to the fields collected on the way down the product.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items tail head unapply telescope apply-term)
+(import "../tactic/match.risp" substitute)
+(import "terms.risp" refs apps lams theorem join-args)
+(import "confusion.risp" encode constructor-laws)
+(export finite-data nonrecursive)
+
+(def part () ((node Json) (i U32)) Json
+  (list-get-or (items node) i (json-null)))
+
+(def numbered () ((pre String) (i U32)) String (string-concat pre (format-u32 i)))
+
+(def nonrecursive () ((members (List Json))) Bool
+  (if (lex-equal (list-len members) 1)
+    (begin
+      (let m (items (list-get-or members 0 (json-null))))
+      (let sort (json-stringify (list-get-or m 1 (json-null))))
+      (list-fold (items (list-get-or m 2 (json-null))) #t
+        (lambda ((plain Bool) (c Json)) Bool
+          (list-fold (items (part c 2)) plain (lambda ((plain-so-far Bool) (ty Json)) Bool
+            (if (string-equal sort (json-stringify ty)) #f plain-so-far))))))
+    #f))
+
+;; The final unit field makes the same construction work for nullary cases.
+(def product-tree () ((tag Json) (fields (List Json)) (xs (List Json)) (branch String)) Json
+  (if (lex-equal (list-len xs) (list-len fields))
+    (json-array (list Json (json-string "one") (apply-term (json-string "_dOne") tag)
+      (lams (list String "_du") (apps (json-string branch) xs))))
+    (begin
+      (let id (numbered "_dx" (list-len xs)))
+      (let ty (list-get-or fields (list-len xs) (json-null)))
+      (let raw (json-as-array tag))
+      (let child (product-tree (json-array (field raw 1)) fields (list-push xs (json-string id)) branch))
+      (let row (items child))
+      (let tail-ty (list-get-or row 1 (json-null)))
+      (let args (list Json tag ty tail-ty))
+      (let sort (apps (json-string "_dPair") (items (json-array args))))
+      (let step (lams (list String id) (list-get-or row 2 (json-null))))
+      (let fold (apps (json-string "_dPairFold") (join-args (items (json-array args))
+        (list Json (json-string "_dR0") step))))
+      (json-array (list Json (json-string "pair") sort fold
+        (list-get-or args 1 (json-null)) (json-array row))))))
+
+(def sum-tree () ((tag Json) (ctors (List Json)) (i U32)) Json
+  (begin
+    (let raw (json-as-array tag))
+    (let fields (items (part (list-get-or ctors i (json-null)) 2)))
+    (let left (product-tree (json-array (field raw 1)) fields (list Json) (numbered "_dc" i)))
+    (if (lex-equal (add i 1) (list-len ctors)) left
+      (begin
+        (let l (items left))
+        (let r (items (sum-tree (json-array (field raw 1)) ctors (add i 1))))
+        (let args (list Json tag (list-get-or l 1 (json-null)) (list-get-or r 1 (json-null))))
+        (let sort (apps (json-string "_dSum") (items (json-array args))))
+        (let fold (apps (json-string "_dSumFold") (join-args args
+          (list Json (json-string "_dR0") (list-get-or l 2 (json-null)) (list-get-or r 2 (json-null))))))
+        (json-array (list Json (json-string "sum") sort fold (json-array l) (json-array r)))))))
+
+;; Specialize the motive along each injection. A product introduces its
+;; head field and recurses on the remainder of the fields.
+(def induct () ((tree Json) (p Json)) Json
+  (begin
+    (let node (items tree))
+    (let kind (atom (list-get-or node 0 (json-null))))
+    (let args (tail (json-array (unapply (list-get-or node 1 (json-null))))))
+    (let step (list-get-or node 2 (json-null)))
+    (if (string-equal kind "one")
+      (apps (json-string "_dOneInd") (join-args args (list Json p (part step 2))))
+      (begin
+        (let pred (json-as-array p))
+        (let lift (lambda ((ctor Json)) Json
+          (begin
+            (let arg (apply-term ctor (json-string "_dz")))
+            (let body (if (field pred 0)
+              (substitute (list-get-or (field pred 1) 2 (json-null)) (map-put (map-empty Json) "_dz" arg))
+              (apply-term (json-string "_dP0") arg)))
+            (lams (list String "_dz") body))))
+        (let right (list-get-or node 4 (json-null)))
+        (if (string-equal kind "pair")
+          (begin
+            (let branch (list-get-or (unapply step) 5 (json-null)))
+            (let id (atom (part branch 1)))
+            (let ctor (apps (json-string "_dPairMk") (list-push (items (json-array args)) (json-string id))))
+            (let rest (induct right (invoke lift ctor)))
+            (apps (json-string "_dPairInd") (join-args args (list Json p (lams (list String id) rest)))))
+          (begin
+            (let l (induct (list-get-or node 3 (json-null))
+              (invoke lift (apps (json-string "_dLeft") (items (json-array args))))))
+            (let r (induct right (invoke lift (apps (json-string "_dRight") (items (json-array args))))))
+            (apps (json-string "_dSumInd") (join-args args (list Json p l r)))))))))
+
+;; A proof of fold (ctor fields) = branch fields consists of one step
+;; per sum injection and product pair, ending in reflexivity at unit.
+(def equation () ((tree Json) (value Json) (rhs Json)) Json
+  (begin
+    (let node (items tree))
+    (let kind (atom (list-get-or node 0 (json-null))))
+    (let args (tail (json-array (unapply (list-get-or node 2 (json-null))))))
+    (let xs (unapply value))
+    (let raw (json-as-array rhs))
+    (let str (json-as-string rhs))
+    (let z (if (field raw 0) (json-array (field raw 1)) (json-string (field str 1))))
+    (if (string-equal kind "one")
+      (apps (json-string "eq-refl") (list Json (json-string "_dR0") rhs))
+      (begin
+        (let pair-node (string-equal kind "pair"))
+        (let left (string-equal (atom (list-get-or xs 0 (json-null))) "_dLeft"))
+        (let rule (if pair-node "_dPairStep" (if left "_dLeftStep" "_dRightStep")))
+        (let rest (list-get-or xs (if pair-node 5 4) (json-null)))
+        (let proof (equation (list-get-or node (if left 3 4) (json-null)) rest rhs))
+        (let fields (list Json (list-get-or xs 4 (json-null))))
+        (let values (if pair-node (list-push fields (list-get-or xs 5 (json-null))) fields))
+        (apps (json-string rule) (join-args args (list-push (list-push values z) proof)))))))
+
+;; Reuse the public signatures of group-data, replacing every proposed
+;; rule with a typed definition. No per-datatype axiom is emitted here.
+(def finite-data () ((params (List String)) (member Json) (index U32) (rules (List Json))) (List Json)
+  (begin
+    (let tag (list-fold params (apply-term (json-string "_dId") (json-string (format-u32 index)))
+      (lambda ((old Json) (p String)) Json (apps (json-string "_dParam") (list Json old (json-string p))))))
+    (let t (json-as-array tag))
+    (let raw (json-as-array member))
+    (let m (field raw 1))
+    (let name (atom (list-get-or m 0 (json-null))))
+    (let ctors (items (list-get-or m 2 (json-null))))
+    (let root (items (sum-tree (json-array (field t 1)) (items (json-array ctors)) 0)))
+    (let-mut defs (list Json))
+    (let-mut numbers (map-empty U32))
+    (for-each ctor ctors
+      (begin
+        (let id (atom (part ctor 1)))
+        (let i (map-len numbers))
+        (assign-root numbers (map-put numbers (string-concat name (string-concat "-" id)) i))
+        (unit)))
+    (let count (map-len numbers))
+    (for-each rule rules
+      (begin
+        (let pos (list-len defs))
+        (let row (items rule))
+        (let id (atom (list-get-or row 1 (json-null))))
+        (let split (telescope (list-get-or row 2 (json-null)) (list Json)))
+        (let names (list-map (field split 0) (fn-val head)))
+        (let body (if (is-zero pos) (list-get-or root 1 (json-null))
+          (if (lex-equal pos (add count 1))
+            (apply-term (induct (json-array root) (json-string "_dP0")) (json-string "_dv"))
+          (if (lex-equal pos (add count 2))
+            ;; A singleton fold is constant. Avoid applying an unannotated
+            ;; lambda in function position, where LF needs a synthesized type.
+            (if (string-equal (atom (list-get-or root 0 (json-null))) "one")
+              (json-string "_dc0")
+              (apply-term (list-get-or root 2 (json-null)) (json-string "_dv")))
+          (begin
+            (let ctor (map-has numbers id))
+            (let i (if ctor (map-get-or numbers id 0) (lex-sub pos (add count 3))))
+            (let fields (list-filter names (lambda ((s String)) Bool
+              (string-equal (list-get-or (string-split s "_dx") 0 "?") ""))))
+            (let value (encode (json-array root) (json-array (field t 1)) i
+              (refs (list-map fields (lambda ((x String)) String x)))))
+            (if ctor value
+              (equation (json-array root) value
+                (apps (json-string (numbered "_dc" i)) (refs fields)))))))))
+        (assign-root defs (list-push defs (theorem id (list-get-or row 2 (json-null)) (lams names body))))
+        (unit)))
+    (join-args defs (constructor-laws params member tag (json-array root)))))

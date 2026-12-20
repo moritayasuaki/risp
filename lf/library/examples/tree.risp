@@ -1,0 +1,50 @@
+(import "../stage.risp" stage-inductives)
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (inductive Tree (params A)
+        (leaf A)
+        (node Tree Tree))))
+
+    ;; Fold with the original constructors to rebuild a tree.
+    (invoke define (symbol rebuild)
+      (quote ((A Sort)))
+      (quote (Pi (t (El (app Tree A))) (El (app Tree A))))
+      (quote
+        (app (app (app (app Tree-fold A) (app Tree A))
+          (app Tree-leaf A)) (app Tree-node A))))
+
+    (invoke theorem (symbol rebuild-identity)
+      (quote ((A Sort) (t (El (app Tree A)))))
+      (quote (Holds (app (app (app Eq (app Tree A)) (app (app rebuild A) t)) t)))
+      (quote
+        ((intro A t)
+         (induction t)
+           ;; The leaf equation returns the same leaf.
+           (intro a)
+           (exact (app (app (app (app (app Tree-fold-leaf A) (app Tree A))
+             (app Tree-leaf A)) (app Tree-node A)) a))
+           ;; Rewrite the node equation, then use both induction hypotheses.
+           (intro left right ih-left ih-right)
+           (apply eq-trans _ _
+             (app (app (app Tree-node A) (app (app rebuild A) left))
+               (app (app rebuild A) right)))
+             (exact (app (app (app (app (app (app Tree-fold-node A) (app Tree A))
+               (app Tree-leaf A)) (app Tree-node A)) left) right))
+             (apply eq-congr2 (app Tree A) (app Tree A))
+               (exact ih-left)
+               (exact ih-right))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-inductives "lf/library/examples/tree.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) client)))
+    (ok (print "Checked rebuild-identity"))))

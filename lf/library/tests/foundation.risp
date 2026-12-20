@@ -1,0 +1,71 @@
+(import "fixtures.risp" replace-term)
+(import "../stage.risp" stage-foundation stage-theorems)
+(import "../rules.risp" rules)
+(import "../proof.risp" proof-audit replay-proofs)
+(import "../sources.risp" joined-sources)
+(import "../audit.risp" declarations)
+(import "../native.risp" verify-module)
+(import "../tactic/syntax.risp" head copy-map items)
+(import "../tree.risp" replace-one)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+;; Importing the actual primitive declarations does not give an ordinary
+;; theorem producer permission to add even one of them to its output.
+(def theorems () ((define (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (rules))
+
+(def test-client-cannot-install-rules () () (Result Unit)
+  (match-result (stage-theorems "lf/library/tests/foundation.risp")
+    (ok _ (err Unit "accepted rules through the theorem interface"))
+    (err why (expect (string-contains why "expected a theorem declaration") why))))
+
+(def test-fixed-signature () () (Result Unit)
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let files (field fixed 0))
+    (let paths (list-map files (lambda ((file (Pair String Json))) String (field file 0))))
+    (let-ok order (expect (string-equal (string-join paths " ") (string-join (list String
+      "lf/library/core.risp" "lf/library/rules.risp" "lf/library/data/foundation.risp"
+      "lf/library/connectives.risp" "lf/library/logic.risp" "lf/library/equality.risp") " "))
+      "unexpected foundation order"))
+    (let-ok rows (declarations (field fixed 1)))
+    (let assumed (list-filter rows (lambda ((row Json)) Bool (string-equal (head row) "rule"))))
+    (let-ok count (expect (lex-equal (list-len assumed) 38) "expected 16 logic and 22 datatype rules"))
+    (let proofs (list-filter rows (lambda ((row Json)) Bool (string-equal (head row) "theorem"))))
+    (expect (is-zero (list-len proofs)) "a derived theorem entered the signature")))
+
+(def test-derived-lemmas () () (Result Unit)
+  (begin
+    (let-ok report (proof-audit (list (Pair String Json)) #f #f))
+    (let rows (copy-map report))
+    (let-ok count (expect (lex-equal (map-len rows) 31) "missing foundation definitions"))
+    (let-ok pure (expect (string-equal (json-stringify (map-get-or rows "forall-map" (json-null))) "[]")
+      "core theorem depends on rules"))
+    (let-ok logic (expect (map-has rows "iff-trans") "missing equivalence transitivity"))
+    (let deps (json-stringify (map-get-or rows "eq-congr2" (json-null))))
+    (expect (string-equal deps "[\"Eq\",\"eq-refl\",\"eq-subst\"]") deps)))
+
+(def wrong-refl () () Datum
+  (quote ((app (app eq-refl A) x) (app (app eq-refl A) y))))
+
+(def test-invalid-equality-proof () () (Result Unit)
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let source (joined-sources (field fixed 0)))
+    (let-ok broken (replace-term "lf/library/tests/foundation.risp" "wrong-refl" (json-array source)))
+    (match-result (verify-module "wrong endpoint" (items broken))
+      (ok _ (err Unit "accepted a broken symmetry proof"))
+      (err why (expect (string-contains why "LF type mismatch") why)))))
+
+;; Replay compares structured blocks, including the names in the fixed prefix.
+(def test-replay-pins-terms () () (Result Unit)
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let source (joined-sources (field fixed 0)))
+    (let-ok replayed (replay-proofs (items (json-array source)) #f))
+    (let-ok changed (replace-one (json-array source) (json-string "imp-const") (json-string "other-name")))
+    (match-result (replay-proofs (items changed) #f)
+      (ok _ (err Unit "accepted a changed library prefix"))
+      (err why (expect (string-contains why "original library prefix") why)))))

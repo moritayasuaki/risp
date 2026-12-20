@@ -1,0 +1,75 @@
+(import "fixtures.risp" stage-native-input)
+(import "../proof.risp" check-proofs check-standard proof-audit)
+(import "../standard.risp" standard-module standard-modules)
+(import "std/test" expect)
+
+;; The Option generator must derive every operation from the fixed foundation.
+(def test-option-strict () () (Result Unit)
+  (begin
+    (let-ok files (standard-modules (list String "option")))
+    (let-ok report (proof-audit files #f #f))
+    (let-ok induction (from-checked (json-get report "Option-ind") "missing derived Option-ind"))
+    (ok (unit))))
+
+;; The proof of commutativity ultimately uses list induction and recursion.
+(def test-nat-strict () () (Result Unit)
+  (begin
+    (let-ok files (standard-modules (list String "nat")))
+    (let-ok report (proof-audit files #t #f))
+    (let-ok deps (from-checked (json-get report "Nat-add-comm") "missing Nat-add-comm"))
+    (let rules (json-stringify deps))
+    (let-ok ind (expect (string-contains rules "List-ind") (string-concat rules "")))
+    (let-ok rec (expect (string-contains rules "List-rec") (string-concat rules "")))
+    (expect (if (string-contains rules "Nat") #f #t) "Nat has assumed rules")))
+
+;; Mapping (Nat-add n) over some 0 yields some n. The default is arbitrary.
+;; A singleton of any element sort has length one.
+(def map-add () () Datum
+  (quote
+    ((theorem map-add
+       (Pi (n (El Nat))
+         (Pi (d (El Nat))
+           (Holds
+             (apps Eq
+               Nat
+               (apps Option-getD
+                 Nat
+                 (apps Option-map Nat Nat (app Nat-add n) (apps Option-some Nat Nat-zero))
+                 d)
+               n))))
+       (by (intro n d) (rw Option-map-some Option-getD-some Nat-add-zero) (rfl))))))
+
+(def length-one () () Datum
+  (quote
+    ((theorem length-one
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Holds
+             (apps Eq
+               Nat
+               (apps List-length A (apps List-cons A x (app List-nil A)))
+               (app Nat-succ Nat-zero)))))
+       (by (intro A x) (rw List-length-cons List-length-nil) (rfl))))))
+
+(def test-option-map-add-and-length () () (Result Unit)
+  (begin
+    (let-ok files (standard-modules (list String "nat" "option")))
+    (let-ok add-proof (stage-native-input "lf/library/tests/nat_option.risp" "map-add"))
+    (let-ok length-proof (stage-native-input "lf/library/tests/nat_option.risp" "length-one"))
+    (check-standard (list-push (list-push files (pair "add.risp" add-proof)) (pair "length.risp" length-proof)))))
+
+(def wrong-default () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Pi (d (El A)) (Holds (apps Eq A (apps Option-getD A (apps Option-some A x) d) d)))))
+       (by (intro A x d) (rw Option-getD-some) (rfl))))))
+
+(def test-option-some-does-not-return-default () () (Result Unit)
+  (begin
+    (let-ok option (standard-module "option"))
+    (let-ok wrong (stage-native-input "lf/library/tests/nat_option.risp" "wrong-default"))
+    (match-result (check-proofs (list (Pair String Json) option (pair "wrong.risp" wrong)))
+      (ok _ (err Unit "proved getD (some x) d = d"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))

@@ -1,0 +1,93 @@
+;; A quotient is explicit data together with its laws. No quotient
+;; existence principle is required to import this file.
+(export declarations)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Quot-Eq)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (x A) (Pi (y A) Prop))))
+      (quote
+        (lam A (lam x (lam y
+          (Pi (P (Pi (z A) Prop)) (Pi (px (app P x)) (app P y))))))))
+
+    ;; Q : Quot A R supplies classes in Type u and lifts into Type v.
+    ;; Quot-mk builds the record. Quot-class maps a representative to a class.
+    (ok (quote
+      (structure Quot (levels u v)
+        (params (A (Type u)) (R (Pi (x A) (Pi (y A) Prop))))
+        (Type (succ (max u v)))
+        (carrier (Type u))
+        (class (Pi (x A) carrier))
+
+        ;; Every related pair has equal images. R need not be an equivalence.
+        (sound
+          (Pi (x A) (Pi (y A) (Pi (h (apps R x y))
+            (apps (inst Quot-Eq u) carrier (app class x) (app class y))))))
+
+        (lift
+          (Pi (B (Type v)) (Pi (f (Pi (x A) B))
+          (Pi (respects (Pi (x A) (Pi (y A) (Pi (h (apps R x y))
+                (apps (inst Quot-Eq v) B (app f x) (app f y))))))
+          (Pi (q carrier) B)))))
+
+        ;; Computation on representatives is a propositional equality.
+        (lift-mk
+          (Pi (B (Type v)) (Pi (f (Pi (x A) B))
+          (Pi (respects (Pi (x A) (Pi (y A) (Pi (h (apps R x y))
+                (apps (inst Quot-Eq v) B (app f x) (app f y))))))
+          (Pi (a A)
+            (apps (inst Quot-Eq v) B (apps lift B f respects (app class a)) (app f a)))))))
+
+        (induction
+          (Pi (P (Pi (q carrier) Prop))
+          (Pi (step (Pi (x A) (app P (app class x))))
+          (Pi (q carrier) (app P q))))))))
+
+    ;; A property of a class transfers along R by Leibniz equality.
+    (invoke universe (symbol uquot-related)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (R (Pi (x A) (Pi (y A) Prop)))
+        (Pi (Q (apps (inst Quot u v) A R))
+        (Pi (P (Pi (q (apps (inst Quot-carrier u v) A R Q)) Prop))
+        (Pi (x A) (Pi (y A) (Pi (h (apps R x y))
+        (Pi (px (app P (apps (inst Quot-class u v) A R Q x)))
+          (app P (apps (inst Quot-class u v) A R Q y)))))))))))
+      (quote
+        (by
+          (intro A R Q P x y h px)
+          (exact (apps (inst Quot-sound u v) A R Q x y h P px)))))
+
+    ;; Constant functions respect every relation by reflexivity.
+    (invoke universe (symbol uquot-constant)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (R (Pi (x A) (Pi (y A) Prop)))
+        (Pi (Q (apps (inst Quot u v) A R))
+        (Pi (B (Type v)) (Pi (b B)
+        (Pi (q (apps (inst Quot-carrier u v) A R Q)) B)))))))
+      (quote
+        (by
+          (intro A R Q B b)
+          (exact (apps (inst Quot-lift u v) A R Q B (lam a b)
+            (lam x (lam y (lam h (lam P (lam px px))))))))))
+
+    ;; For equality, take A itself as the carrier and the identity as the
+    ;; class map. The lift is f itself, so its computation proof is reflexivity.
+    (invoke universe (symbol uquot-equality)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u))
+          (apps (inst Quot u v) A (app (inst Quot-Eq u) A))))
+      (quote
+        (by
+          (intro A)
+          (exact (apps (inst Quot-mk u v) A (app (inst Quot-Eq u) A)
+            A
+            (lam x x)
+            (lam x (lam y (lam h h)))
+            (lam B (lam f (lam respects f)))
+            (lam B (lam f (lam respects (lam a (lam P (lam px px))))))
+            (lam P (lam step step)))))))))

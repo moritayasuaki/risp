@@ -1,0 +1,75 @@
+;; A node contains a grove. A nonempty grove contains a tree and a grove.
+(import "../stage.risp" stage-datatypes)
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (mutual (params A)
+        (inductive MTree (leaf A) (node Grove))
+        (inductive Grove (empty) (cons MTree Grove)))))
+
+    ;; The two folds use the same four branches in declaration order.
+    (invoke define (symbol copy-tree)
+      (quote ((A Sort)))
+      (quote (Pi (t (El (app MTree A))) (El (app MTree A))))
+      (quote
+        (app (app (app (app (app (app (app MTree-fold A)
+          (app MTree A)) (app Grove A))
+          (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A))))
+
+    (invoke define (symbol copy-grove)
+      (quote ((A Sort)))
+      (quote (Pi (xs (El (app Grove A))) (El (app Grove A))))
+      (quote
+        (app (app (app (app (app (app (app Grove-fold A)
+          (app MTree A)) (app Grove A))
+          (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A))))
+
+    (invoke theorem (symbol copy-tree-identity)
+      (quote ((A Sort) (t (El (app MTree A)))))
+      (quote (Holds (app (app (app Eq (app MTree A)) (app (app copy-tree A) t)) t)))
+      (quote
+        ((intro A t)
+         ;; Infer the tree predicate from the goal and give the grove predicate.
+         (induction t (lam xs
+           (app (app (app Eq (app Grove A)) (app (app copy-grove A) xs)) xs)))
+           (intro a)
+           (exact (app (app (app (app (app (app (app (app MTree-fold-leaf A)
+             (app MTree A)) (app Grove A))
+             (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A)) a))
+
+           (intro children ih-children)
+           (apply eq-trans _ _ (app (app MTree-node A) (app (app copy-grove A) children)))
+             (exact (app (app (app (app (app (app (app (app MTree-fold-node A)
+               (app MTree A)) (app Grove A))
+               (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A)) children))
+             (apply eq-congr (app Grove A))
+             (exact ih-children)
+
+           (exact (app (app (app (app (app (app (app Grove-fold-empty A)
+             (app MTree A)) (app Grove A))
+             (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A)))
+
+           ;; The two hypotheses here have different types.
+           (intro head tail ih-head ih-tail)
+           (apply eq-trans _ _ (app (app (app Grove-cons A)
+             (app (app copy-tree A) head)) (app (app copy-grove A) tail)))
+             (exact (app (app (app (app (app (app (app (app (app Grove-fold-cons A)
+               (app MTree A)) (app Grove A))
+               (app MTree-leaf A)) (app MTree-node A)) (app Grove-empty A)) (app Grove-cons A)) head) tail))
+             (apply eq-congr2 (app MTree A) (app Grove A))
+               (exact ih-head)
+               (exact ih-tail))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-datatypes "lf/library/examples/mutual.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) client)))
+    (ok (print "Checked copy-tree-identity"))))

@@ -1,0 +1,56 @@
+;; Optional quotient signature. R may be any relation. Quotient-sound
+;; identifies related representatives, with no converse assumed.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol Quotient)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+          Sort))))
+
+    (invoke rule (symbol Quotient-mk)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+        (Pi (x (El A))
+          (El (app (app Quotient A) R)))))))
+
+    (invoke rule (symbol Quotient-sound)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+        (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (app (app R x) y)))
+          (Holds (app (app (app Eq (app (app Quotient A) R))
+            (app (app (app Quotient-mk A) R) x))
+            (app (app (app Quotient-mk A) R) y))))))))))
+
+    ;; To compute in B, first show that f identifies every R-related pair.
+    (invoke rule (symbol Quotient-lift)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+        (Pi (B Sort) (Pi (f (Pi (x (El A)) (El B)))
+        (Pi (respects (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (app (app R x) y)))
+              (Holds (app (app (app Eq B) (app f x)) (app f y)))))))
+        (Pi (q (El (app (app Quotient A) R)))
+          (El B)))))))))
+
+    ;; Computation on a representative is a propositional equality.
+    (invoke rule (symbol Quotient-lift-mk)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+        (Pi (B Sort) (Pi (f (Pi (x (El A)) (El B)))
+        (Pi (respects (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (app (app R x) y)))
+              (Holds (app (app (app Eq B) (app f x)) (app f y)))))))
+        (Pi (a (El A))
+          (Holds (app (app (app Eq B)
+            (app (app (app (app (app (app Quotient-lift A) R) B) f) respects)
+              (app (app (app Quotient-mk A) R) a))) (app f a)))))))))))
+
+    ;; Elimination into propositions only.
+    (invoke rule (symbol Quotient-ind)
+      (quote
+        (Pi (A Sort) (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+        (Pi (P (Pi (q (El (app (app Quotient A) R))) Prop))
+        (Pi (step (Pi (x (El A)) (Holds (app P (app (app (app Quotient-mk A) R) x)))))
+        (Pi (q (El (app (app Quotient A) R)))
+          (Holds (app P q)))))))))))

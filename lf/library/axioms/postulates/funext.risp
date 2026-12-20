@@ -1,0 +1,15 @@
+;; Pointwise equality transports every predicate on functions.
+;; Only this optional signature postulates the transport principle.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol funext)
+      (quote
+        (Pi (A Sort) (Pi (B Sort)
+        (Pi (f (Pi (x (El A)) (El B))) (Pi (g (Pi (x (El A)) (El B)))
+        (Pi (same (Pi (x (El A))
+              (Holds (app (app (app Eq B) (app f x)) (app g x)))))
+        (Pi (P (Pi (h (Pi (x (El A)) (El B))) Prop))
+        (Pi (pf (Holds (app P f))) (Holds (app P g)))))))))))))

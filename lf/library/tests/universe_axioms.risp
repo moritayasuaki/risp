@@ -1,0 +1,100 @@
+(import "fixtures.risp" stage-universes-input)
+(import "../axioms.risp" universe-classical universe-quotients)
+(import "../examples/universe-classical.risp" (proof as classical-example))
+(import "../examples/universe-quotients.risp" (proof as quotient-example))
+(import "fixtures/universe-axioms.risp" (proof as universe-fixture))
+(import "../universe/library.risp" check-universes universe-source replay-universes)
+(import "../tactic/syntax.risp" atom items tail head)
+(import "std/test" expect)
+
+;; Index the replayed declarations by name, rejecting any postulates.
+(def closed-output () ((source Json)) (Result (Map Json))
+  (begin
+    (let fields (items source))
+    (let-ok valid (expect (string-equal (atom (list-get-or fields 0 (json-null))) "universes") "expected universe output"))
+    (list-fold (tail (json-array fields)) (ok (map-empty Json))
+      (lambda ((prev (Result (Map Json))) (decl Json)) (Result (Map Json))
+        (begin
+          (let-ok checked prev)
+          (let fields (items decl))
+          (let tag (atom (list-get-or fields 0 (json-null))))
+          (let-ok clear (expect (if (string-equal tag "axiom") #f (if (string-equal tag "rule") #f #t))
+            "unexpected postulate"))
+          (let name (atom (list-get-or fields 1 (json-null))))
+          (ok (map-put checked name (json-array fields))))))))
+
+(def reject () ((files (List (Pair String Json))) (message String)) (Result Unit)
+  (match-result (check-universes files)
+    (ok _ (err Unit (string-concat "expected rejection " message)))
+    (err why (expect (string-contains why message) why))))
+
+(def test-classical-lemmas-take-em () () (Result Unit)
+  (begin
+    (let-ok classical (universe-classical))
+    (let-ok example (classical-example))
+    (check-universes (list (Pair String Json) classical example))))
+
+(def test-quotient-interface-and-instance () () (Result Unit)
+  (begin
+    (let-ok quotients (universe-quotients))
+    (let-ok example (quotient-example))
+    (check-universes (list (Pair String Json) quotients example))))
+
+(def test-mixed-modules-replay-without-prelude () () (Result Unit)
+  (begin
+    (let-ok c (universe-classical))
+    (let-ok q (universe-quotients))
+    (let-ok quot (quotient-example))
+    (let-ok em (classical-example))
+    (let-ok fixture (universe-fixture))
+    (let files (list (Pair String Json) q c quot em fixture))
+    (let-ok block (universe-source files))
+    (let terms (items block))
+    (let-ok rows (closed-output (json-array terms)))
+    (let-ok record (expect (string-equal (head (map-get-or rows "Quot" (json-null))) "structure")
+      "missing quotient interface"))
+    (let proof (items (map-get-or rows "uclassical-forall" (json-null))))
+    (let statement (items (list-get-or proof 3 (json-null))))
+    (let binder (items (list-get-or statement 1 (json-null))))
+    (let-ok pi (expect (string-equal (atom (list-get-or statement 0 (json-null))) "Pi") "missing premise"))
+    (let-ok local (expect (string-equal (atom (list-get-or binder 0 (json-null))) "em") "missing binder"))
+    (let-ok em-type (expect (string-equal (atom (list-get-or binder 1 (json-null))) "Classical-EM")
+      "missing excluded-middle premise"))
+    (replay-universes (json-array terms))))
+
+(def fixture () ((name String)) (Result Json)
+  (stage-universes-input "lf/library/tests/universe_axioms.risp" name))
+
+(def excluded-middle () () Datum
+  (quote ((theorem arbitrary (levels) Classical-EM Classical-em))))
+
+(def test-no-global-excluded-middle () () (Result Unit)
+  (begin
+    (let-ok c (universe-classical))
+    (let-ok source (fixture "excluded-middle"))
+    (reject (list (Pair String Json) c (pair "em.risp" source)) "unknown name Classical-em")))
+
+(def fake-axiom () () Datum
+  (quote ((axiom fake (levels) (Pi (p Prop) p)))))
+
+(def test-reject-client-axiom () () (Result Unit)
+  (begin
+    (let-ok source (fixture "fake-axiom"))
+    (reject (list (Pair String Json)
+      (pair "lf/library/axioms/universe-classical.risp" source)) "expected a structure")))
+
+;; Reflexivity cannot justify lifting the identity for arbitrary R.
+(def nonrespectful-lift () () Datum
+  (quote (
+    (theorem bad-lift (levels u)
+      (Pi (A (Type u)) (Pi (R (Pi (x A) (Pi (y A) Prop)))
+      (Pi (Q (apps (inst Quot u u) A R))
+      (Pi (z (apps (inst Quot-carrier u u) A R Q)) A))))
+      (by (intro A R Q z) (exact (apps (inst Quot-lift u u) A R Q A
+        (lam a a) (lam x (lam y (lam h (lam P (lam px px))))) z)))))))
+
+(def test-reject-nonrespectful-lift () () (Result Unit)
+  (begin
+    (let-ok q (universe-quotients))
+    (let-ok source (fixture "nonrespectful-lift"))
+    (reject (list (Pair String Json) q (pair "client.risp" source)) "bad-lift expected")))

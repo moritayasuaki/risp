@@ -1,0 +1,100 @@
+;; Fixed signature for nonrecursive algebraic datatypes. Interpret a tag as
+;; an index on disjoint copies of unit, binary product and disjoint sum.
+;; Parameters are part of the tag, including unused (phantom) parameters.
+(export datatype-rules)
+
+(def datatype-rules () () (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (family _dTag type)))
+    (ok (quote (rule _dId (Pi (id Word) _dTag))))
+    (ok (quote (rule _dParam (Pi (t _dTag) (Pi (A Sort) _dTag)))))
+
+    (ok (quote (rule _dOne
+        (Pi (t _dTag)
+        Sort))))
+    (ok (quote (rule _dStar
+        (Pi (t _dTag)
+        (El (app _dOne t))))))
+    (ok (quote (rule _dOneInd
+        (Pi (t _dTag) (Pi (P (Pi (v (El (app _dOne t))) Prop))
+        (Pi (base (Holds (app P (app _dStar t)))) (Pi (v (El (app _dOne t)))
+        (Holds (app P v)))))))))
+
+    ;; The step form of each fold equation composes the ordinary equation
+    ;; with a supplied equality. Taking reflexivity recovers the ordinary law.
+    (ok (quote (rule _dPair
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort)
+        Sort))))))
+    (ok (quote (rule _dPairMk
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A)) (Pi (y (El B))
+        (El (app (app (app _dPair t) A) B))))))))))
+    (ok (quote (rule _dPairInd
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort)
+        (Pi (P (Pi (v (El (app (app (app _dPair t) A) B))) Prop))
+        (Pi (branch (Pi (x (El A)) (Pi (y (El B)) (Holds (app P (app (app (app (app (app _dPairMk t) A) B) x) y))))))
+        (Pi (v (El (app (app (app _dPair t) A) B)))
+        (Holds (app P v)))))))))))
+    (ok (quote (rule _dPairFold
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (R Sort)
+        (Pi (f (Pi (x (El A)) (Pi (y (El B)) (El R))))
+        (Pi (v (El (app (app (app _dPair t) A) B)))
+        (El R))))))))))
+    (ok (quote (rule _dPairStep
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (R Sort)
+        (Pi (f (Pi (x (El A)) (Pi (y (El B)) (El R)))) (Pi (x (El A)) (Pi (y (El B))
+        (Pi (z (El R)) (Pi (h (Holds (app (app (app Eq R) (app (app f x) y)) z)))
+        (Holds (app (app (app Eq R) (app (app (app (app (app (app _dPairFold t) A) B) R) f) (app (app (app (app (app _dPairMk t) A) B) x) y))) z))))))))))))))
+    (ok (quote (rule _dFstInj
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A)) (Pi (y (El B)) (Pi (x2 (El A))
+        (Pi (y2 (El B))
+        (Pi (e (Holds (app (app (app Eq (app (app (app _dPair t) A) B)) (app (app (app (app (app _dPairMk t) A) B) x) y)) (app (app (app (app (app _dPairMk t) A) B) x2) y2))))
+        (Holds (app (app (app Eq A) x) x2)))))))))))))
+    (ok (quote (rule _dSndInj
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A)) (Pi (y (El B)) (Pi (x2 (El A))
+        (Pi (y2 (El B))
+        (Pi (e (Holds (app (app (app Eq (app (app (app _dPair t) A) B)) (app (app (app (app (app _dPairMk t) A) B) x) y)) (app (app (app (app (app _dPairMk t) A) B) x2) y2))))
+        (Holds (app (app (app Eq B) y) y2)))))))))))))
+
+    ;; Binary choice and its two introductions.
+    (ok (quote (rule _dSum
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort)
+        Sort))))))
+    (ok (quote (rule _dLeft
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A))
+        (El (app (app (app _dSum t) A) B)))))))))
+    (ok (quote (rule _dRight
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (y (El B))
+        (El (app (app (app _dSum t) A) B)))))))))
+    (ok (quote (rule _dSumInd
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort)
+        (Pi (P (Pi (v (El (app (app (app _dSum t) A) B))) Prop))
+        (Pi (f (Pi (x (El A)) (Holds (app P (app (app (app (app _dLeft t) A) B) x)))))
+        (Pi (g (Pi (y (El B)) (Holds (app P (app (app (app (app _dRight t) A) B) y)))))
+        (Pi (v (El (app (app (app _dSum t) A) B)))
+        (Holds (app P v))))))))))))
+    (ok (quote (rule _dSumFold
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (R Sort) (Pi (f (Pi (x (El A)) (El R)))
+        (Pi (g (Pi (y (El B)) (El R))) (Pi (v (El (app (app (app _dSum t) A) B)))
+        (El R)))))))))))
+    (ok (quote (rule _dLeftStep
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (R Sort) (Pi (f (Pi (x (El A)) (El R)))
+        (Pi (g (Pi (y (El B)) (El R))) (Pi (x (El A)) (Pi (z (El R))
+        (Pi (h (Holds (app (app (app Eq R) (app f x)) z)))
+        (Holds (app (app (app Eq R) (app (app (app (app (app (app (app _dSumFold t) A) B) R) f) g) (app (app (app (app _dLeft t) A) B) x))) z))))))))))))))
+    (ok (quote (rule _dLeftInj
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A)) (Pi (x2 (El A))
+        (Pi (e (Holds (app (app (app Eq (app (app (app _dSum t) A) B)) (app (app (app (app _dLeft t) A) B) x)) (app (app (app (app _dLeft t) A) B) x2))))
+        (Holds (app (app (app Eq A) x) x2)))))))))))
+    (ok (quote (rule _dRightStep
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (R Sort) (Pi (f (Pi (x (El A)) (El R)))
+        (Pi (g (Pi (y (El B)) (El R))) (Pi (y (El B)) (Pi (z (El R))
+        (Pi (h (Holds (app (app (app Eq R) (app g y)) z)))
+        (Holds (app (app (app Eq R) (app (app (app (app (app (app (app _dSumFold t) A) B) R) f) g) (app (app (app (app _dRight t) A) B) y))) z))))))))))))))
+    (ok (quote (rule _dRightInj
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (y (El B)) (Pi (y2 (El B))
+        (Pi (e (Holds (app (app (app Eq (app (app (app _dSum t) A) B)) (app (app (app (app _dRight t) A) B) y)) (app (app (app (app _dRight t) A) B) y2))))
+        (Holds (app (app (app Eq B) y) y2)))))))))))
+    (ok (quote (rule _dApart
+        (Pi (t _dTag) (Pi (A Sort) (Pi (B Sort) (Pi (x (El A)) (Pi (y (El B))
+        (Pi (e (Holds (app (app (app Eq (app (app (app _dSum t) A) B)) (app (app (app (app _dLeft t) A) B) x)) (app (app (app (app _dRight t) A) B) y))))
+        (Holds False))))))))))))

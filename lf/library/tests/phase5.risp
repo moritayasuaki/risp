@@ -1,0 +1,45 @@
+(import "fixtures.risp" replace-module-term)
+(import "../proof.risp" check-modular proof-audit)
+(import "../examples/lookup-complete.risp" sources)
+(import "fixtures/lookup-complete.risp" (proof as lookup-complete-fixture))
+(import "std/test" expect)
+
+;; Check the generic lemma, both directions of the PathWard lookup contract,
+;; and actual evaluations of validRules and lookupSpec in the same signature.
+(def test-lookup-spec-complete () () (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok fixture (lookup-complete-fixture))
+    (let-ok report (proof-audit (list-push files fixture) #t #t))
+    (let-ok deps (from-checked (json-get report "lookup_spec_complete") "missing lookup_spec_complete"))
+    (let-ok names (list-fold (list String "valid_rules_contract" "lookup_spec_sound" "List-lookup-complete"
+        "complete-distinct-valid" "complete-tail-hit" "complete-tail-by-contract"
+        "complete-duplicate-invalid" "complete-duplicate-shadows")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let entry (json-get report id))
+          (expect (field entry 0) (string-concat "missing proof " id))))))
+    (let rules (json-stringify deps))
+    (list-fold (list String "Bool-ind" "List-ind" "List-rec-cons" "List-prop-rec-cons"
+        "forall-elim" "or-elim" "eq-subst")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (string-contains rules (json-stringify (json-string id))) (string-concat rules "")))))))
+
+(def check-path-twice () () Datum
+  (quote ((lam row (app val (app targetOf row)))
+          (lam row (app path row)))))
+
+;; Validating the path twice still establishes uniqueness. It cannot
+;; establish the target guard required by the lookup function.
+(def test-lookup-requires-target-validation () () (Result Unit)
+  (begin
+    (let-ok originals (sources))
+    (let-ok files (replace-module-term "lf/library/tests/phase5.risp" "check-path-twice"
+      "lf/library/examples/lookup-complete.risp" originals))
+    (match-result (check-modular files)
+      (ok _ (err Unit "accepted validation of the wrong bytes"))
+      (err why (expect (if (string-contains why "module lookup_spec_complete:")
+        (string-contains why "StaticError LF type mismatch") #f) why)))))

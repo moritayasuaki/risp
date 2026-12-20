@@ -4,6 +4,8 @@ risp is a scripting language for people who want to review what AI-generated cod
 
 Draft 0.9 supports explicit ownership and borrowing, typed staged generation, and a logical framework (LF) for writing machine-checked proofs. [Kernel specification](spec/risp-kernel-spec.md) · [Command-line reference](spec/risp-command-line.md)
 
+Use the [LF proof library](lf/library/README.md) to prove general theorems with the Risp checker alone. Write statements and tactics as [quoted Risp data](lf/library/README.md#write-proofs-in-risp). The library keeps declarations as syntax trees through imports, tactic expansion and replay. It generates LF text only when passing proofs to the native checker or exporting them for independent checking. [Declare records and inductive types](lf/library/README.md#structures-and-inductive-types), [prove an addition law by induction](lf/library/examples/nat.risp) or [prove that a function with a left inverse is injective](lf/library/examples/left-inverse.risp).
+
 Read [How risp checks a program](spec/type-system.md) for worked examples of copying, moves, loans, effect rows and linear control. Run `lake build TypeSoundness` to check the ordinary core's Lean proofs for typed results and safe resource paths. The guide explains which parts of the runtime have separate proofs.
 
 ## Try the desktop editor
@@ -45,12 +47,12 @@ Suppose an AI changes `writer`, a function that accepts a path and returns a cal
 risp check --json examples/factory-io.risp
 risp effects examples/factory-io.risp writer             # (eprint)
 risp effects examples/factory-io.risp writer --stage 1   # (write-file)
-risp prove examples/factory-io.risp lf/writer-factory.lf # Proved (writer-logs-then-writes)
+RISP=risp risp lf/contracts/writer-factory.risp         # Proved (writer-logs-then-writes)
 ```
 
-The first effect row describes creating the callback. The second describes invoking it. The LF contract also checks **whose path and whose text** the callback uses. Swapping the arguments in `(write-file path text)` leaves both rows unchanged and makes the proof fail. A reviewer can keep the contract fixed across revisions. Tools can read the results of both `check` and `prove` as JSON. [Writer source](examples/factory-io.risp) · [Contract](lf/writer-factory.lf)
+The first effect row describes creating the callback. The second describes invoking it. The LF contract also checks **whose path and whose text** the callback uses. Swapping the arguments in `(write-file path text)` leaves both rows unchanged and makes the proof fail. The contract stages its theorem and calls the native checker. To check another revision, pass its path after the contract, as in `RISP=risp risp lf/contracts/writer-factory.risp --json examples/factory-io.risp`. The `RISP` setting selects the installed interpreter for staging and checking. [Writer source](examples/factory-io.risp) · [Contract](lf/contracts/writer-factory.risp)
 
-For your own writer, specify the expected destination and contents with `WritesFile`. Both can use arguments, string literals and concatenation. The same `by-write` rule checks direct writes and writes made by a returned callback. Run `risp prove lf/file-write.risp lf/file-write.lf` to try both. [Worked contracts](lf/file-write.lf) · [Syntax and scope](spec/risp-kernel-spec.md#specify-the-destination-and-contents-of-a-write)
+For your own writer, specify the expected destination and contents with `WritesFile`. Both can use arguments, string literals and concatenation. The same `by-write` rule checks direct writes and writes made by a returned callback. Run `RISP=risp risp lf/contracts/file-write.risp` to try both. [Worked contracts](lf/contracts/file-write.risp) · [Syntax and scope](spec/risp-kernel-spec.md#specify-the-destination-and-contents-of-a-write)
 
 Open `risp edit examples/factory-io.risp` in the desktop editor. Click **Run** to load the definitions, then enter `:effects (writer "notes.txt")` in **Interactions** to inspect creation without touching the file. For example-based tests, write test functions in risp and run `risp test`. The separate experimental structured editor can also show what type or proof belongs at an unfinished expression and which names are in scope there. [Desktop walkthrough](spec/tooling.md#use-the-graphical-editor) · [Script tests](spec/script-tests.md) · [Structured editing](draft/README.md#opening-a-draft)
 
@@ -70,7 +72,7 @@ risp check examples/generated-inc.risp
 
 ## Everyday scripts
 
-To run a script with access to selected files, use `risp restricted`. To check a separately authored LF contract against a risp function, use `risp prove PROGRAM CONTRACT.lf`. The walkthrough includes a CSV conversion, a denied write, and a theorem covering every 32-bit input. [Restricted scripts and function proofs](spec/restricted-scripts.md)
+To run a script with access to selected files, use `risp restricted`. Run the [staged contracts](lf/contracts) as Risp scripts. For a contract already in plain LF, use `risp prove PROGRAM CONTRACT.lf`. The walkthrough includes a CSV conversion, a denied write, and a theorem covering every 32-bit input. [Restricted scripts and function proofs](spec/restricted-scripts.md)
 
 A script starts at `main` and receives ordinary command-line strings. This example reads stdin, writes lines containing `ERROR` to stdout, and prints their count to stderr.
 

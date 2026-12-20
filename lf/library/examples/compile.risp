@@ -1,0 +1,135 @@
+;; PathWard RulesProofs.compile_contract. Model a slice by a sort and a
+;; projection to its list. Equality in the conclusion is on the whole
+;; slice, so equality of the projected lists alone would not suffice.
+(import "../stage.risp" stage-definitions)
+(import "../standard.risp" standard-modules)
+(import "valid-rules.risp" (proof as valid-rules-proof))
+(import "../proof.risp" check-modular)
+(import "../sources.risp" append-files)
+(export declarations proof sources main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; A list is admissible exactly when both tests return true.
+    (invoke define (symbol admissible)
+      (quote
+        ((Publication Sort)
+         (validate (Pi (rs (El (app List Publication))) (El Bool)))
+         (rs (El (app List Publication)))))
+      (quote (El Bool))
+      (quote (apps bAnd (app withinBounds (apps List-length Publication rs)) (app validate rs))))
+
+    ;; A successful check returns the original input. A rejected input
+    ;; returns ok none. Failure and divergence are distinct Result values.
+    (invoke define (symbol compile)
+      (quote
+        ((Publication Sort)
+         (Slice Sort)
+         (val (Pi (s (El Slice)) (El (app List Publication))))
+         (validate (Pi (rs (El (app List Publication))) (El Bool)))
+         (rs (El Slice))))
+      (quote (El (app Result (app Option Slice))))
+      (quote
+        (apps Result-ok (app Option Slice) (apps Option-guard Slice
+          (apps admissible Publication validate (app val rs)) rs))))
+
+    (invoke theorem (symbol compile_iff)
+      (quote
+        ((Publication Sort)
+         (Slice Sort)
+         (val (Pi (s (El Slice)) (El (app List Publication))))
+         (validate (Pi (rs (El (app List Publication))) (El Bool)))
+         (rs (El Slice))
+         (out (El Slice))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result (app Option Slice))
+            (apps compile Publication Slice val validate rs)
+            (apps Result-ok (app Option Slice) (apps Option-some Slice out)))
+          (apps And (app IsTrue (apps admissible Publication validate (app val rs)))
+            (apps Eq Slice out rs)))))
+      (quote
+        ((intro Publication Slice val validate rs out)
+           (apply iff-trans _ (apps Eq (app Option Slice)
+             (apps Option-guard Slice (apps admissible Publication validate (app val rs)) rs)
+             (apps Option-some Slice out)))
+             (exact (apps Result-ok-iff (app Option Slice)
+               (apps Option-guard Slice (apps admissible Publication validate (app val rs)) rs)
+               (apps Option-some Slice out)))
+             (apply Option-guard-iff))))
+
+    ;; Turn the decision into its specification and put preservation first.
+    (invoke theorem (symbol iff-and-swap)
+      (quote ((p Prop) (q Prop) (r Prop) (h (Holds (apps Iff p r)))))
+      (quote (Holds (apps Iff (apps And p q) (apps And q r))))
+      (quote ((intro p q r h) (tauto))))
+
+    (invoke theorem (symbol compile_contract)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (val (Pi (s (El Slice)) (El (app List Publication))))
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (target (Pi (r (El Publication)) (El Bytes)))
+         (canonical (Pi (p (El Bytes)) (El Bool)))
+         (targetCanonical (Pi (p (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (correct (Pi (p (El Bytes)) (Pi (q (El Bytes))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Bytes p q))))))
+         (rs (El Slice))
+         (out (El Slice))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result (app Option Slice))
+            (apps compile Publication Slice val
+              (apps validRules Publication Bytes path target canonical targetCanonical equal) rs)
+            (apps Result-ok (app Option Slice) (apps Option-some Slice out)))
+          (apps And (apps Eq Slice out rs)
+            (apps And
+              (apps And
+                (apps Nat-lt Nat-zero (apps List-length Publication (app val rs)))
+                (apps Nat-le (apps List-length Publication (app val rs)) Nat-4096))
+              (apps And
+                (apps List-all Publication (lam r
+                  (apps And (app IsTrue (app canonical (app path r)))
+                            (app IsTrue (app targetCanonical (app target r))))) (app val rs))
+                (apps List-pairwise Publication (lam r (lam s
+                  (app Not (apps Eq Bytes (app path r) (app path s))))) (app val rs))))))))
+      (quote
+        ((intro Publication Bytes Slice val path target canonical targetCanonical equal correct rs out)
+         (apply iff-trans _ (apps And
+           (app IsTrue (apps admissible Publication
+             (apps validRules Publication Bytes path target canonical targetCanonical equal) (app val rs)))
+           (apps Eq Slice out rs)))
+           (apply compile_iff)
+         (apply iff-and-swap)
+           (apply iff-trans _ (apps And
+             (app IsTrue (app withinBounds (apps List-length Publication (app val rs))))
+             (app IsTrue (apps validRules Publication Bytes path target canonical targetCanonical equal (app val rs)))))
+             (exact (apps and-true-iff
+               (app withinBounds (apps List-length Publication (app val rs)))
+               (apps validRules Publication Bytes path target canonical targetCanonical equal (app val rs))))
+             (apply iff-and)
+               (apply withinBounds-iff)
+               (exact (apps valid_rules_contract Publication Bytes path target canonical targetCanonical
+                 equal correct (app val rs))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/compile.risp"))
+
+(def sources () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok modules (standard-modules (list String "nat" "order" "bounds" "option" "result")))
+    (let-ok valid-rules (valid-rules-proof))
+    (let-ok client (proof))
+    (ok (append-files modules
+      (list (Pair String Json) valid-rules client)))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok checked (check-modular files))
+    (ok (print "Checked compile_contract"))))

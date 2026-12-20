@@ -1,0 +1,79 @@
+;; For Rose A with a field Seq (Rose A), specialize the earlier Seq
+;; constructors at Rose A. The existing Seq sort and constructors stay
+;; unchanged. Its specialized fields now refer directly to group members.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items tail unapply)
+(import "../tactic/match.risp" substitute)
+(import "terms.risp" join-args)
+(import "std/test" expect)
+(export nested-members)
+
+(def mentions () ((sort Json) (roots (Map Bool))) Bool
+  (if (string-equal (json-kind sort) "string") (map-has roots (atom sort))
+    (list-fold (tail sort) #f (lambda ((found Bool) (arg Json)) Bool
+      (if found #t (mentions arg roots))))))
+
+(def specialize () ((id String) (sort Json) (env (Map Json))) (Result Json)
+  (begin
+    (let raw (json-as-array sort))
+    (let spine (unapply (json-array (field raw 1))))
+    (let name (atom (list-get-or spine 0 (json-null))))
+    (let member (items (map-get-or env name (json-null))))
+    (let actual (tail (json-array spine)))
+    (let formal (tail (json-array (unapply (list-get-or member 1 (json-null))))))
+    ;; Never generate an induction rule with missing constructor cases.
+    (let constructors (list-get-or member 2 (json-null)))
+    (let-ok complete (expect (if (is-zero (list-len (items (list-get-or member 2 (json-null))))) #f
+      (lex-equal (list-len actual) (list-len formal)))
+      (string-concat "invalid nested container " name)))
+    (let args (list-fold formal (map-empty Json)
+      (lambda ((bs (Map Json)) (x Json)) (Map Json)
+        (begin
+          (let value (list-get-or actual (map-len bs) (json-null)))
+          (map-put bs (atom x) value)))))
+    (let ctors (substitute constructors args))
+    (ok (json-array (list Json (json-string id) sort ctors (json-bool #f))))))
+
+;; Inspect each new member once, in discovery order. A container can
+;; expose another layer, e.g. Seq (Seq Rose). Memoize the full applied
+;; sort so a tail of the same sequence never creates a new member.
+(def collect () ((members (List Json)) (seen (Map Bool)) (cursor U32)
+    (extend (Fn (U32 Json) (Result Json)))) (Result (List Json))
+  (if (lex-equal cursor (list-len members)) (ok members)
+    (begin
+      (let row (items (list-get-or members cursor (json-null))))
+      (let ctors (items (list-get-or row 2 (json-null))))
+      (let fields (list-fold ctors (list Json)
+        (lambda ((xs (List Json)) (ctor Json)) (List Json)
+          (join-args xs (items (list-get-or (items ctor) 2 (json-null)))))))
+      (let-ok next (list-fold fields (ok (pair members seen))
+        (lambda ((prior (Result (Pair (List Json) (Map Bool)))) (ty Json))
+            (Result (Pair (List Json) (Map Bool)))
+          (begin
+            (let-ok state prior)
+            (let key (json-stringify ty))
+            (if (map-has (field state 1) key) (ok state)
+              (begin
+                (let-ok extra (invoke extend (list-len (field state 0)) ty))
+                (if (string-equal (json-kind extra) "null") (ok state)
+                  (ok (pair (list-push (field state 0) extra) (map-put (field state 1) key #t))))))))))
+      (collect (field next 0) (field next 1) (add cursor 1) extend))))
+
+(def nested-members () ((members (List Json)) (env (Map Json))) (Result (List Json))
+  (begin
+    (let first (items (list-get-or members 0 (json-null))))
+    (let prefix (string-concat (atom (list-get-or first 0 (json-null))) "-nested"))
+    (let roots (list-fold members (map-empty Bool)
+      (lambda ((names (Map Bool)) (row Json)) (Map Bool)
+        (map-put names (atom (list-get-or (items row) 0 (json-null))) #t))))
+    (let seen (list-fold members (map-empty Bool)
+      (lambda ((sorts (Map Bool)) (row Json)) (Map Bool)
+        (map-put sorts (json-stringify (list-get-or (items row) 1 (json-null))) #t))))
+    (let initial (list-len members))
+    (let extend (lambda ((index U32) (ty Json)) (Result Json)
+      (begin
+        (let raw (json-as-array ty))
+        (if (mentions (json-array (field raw 1)) roots)
+          (specialize (string-concat prefix (format-u32 (lex-sub index initial))) ty env)
+          (ok (json-null))))))
+    (collect members seen 0 extend)))

@@ -1,0 +1,55 @@
+;; Classical-EM names a proposition. Proofs that use it take an explicit
+;; argument em. The connectives use their Church encodings in Prop.
+(export declarations)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Classical-False)
+      (quote ())
+      (quote Prop)
+      (quote (Pi (p Prop) p)))
+
+    (invoke universe (symbol Classical-Not)
+      (quote ())
+      (quote (Pi (p Prop) Prop))
+      (quote (lam p (Pi (hp p) Classical-False))))
+
+    (invoke universe (symbol Classical-Or)
+      (quote ())
+      (quote (Pi (p Prop) (Pi (q Prop) Prop)))
+      (quote
+        (lam p (lam q
+          (Pi (r Prop) (Pi (left (Pi (hp p) r)) (Pi (right (Pi (hq q) r)) r)))))))
+
+    (invoke universe (symbol Classical-EM)
+      (quote ())
+      (quote Prop)
+      (quote (Pi (p Prop) (apps Classical-Or p (app Classical-Not p)))))
+
+    ;; Church disjunction takes its result proposition and both branches.
+    (invoke universe (symbol Classical-by-cases)
+      (quote ())
+      (quote
+        (Pi (em Classical-EM)
+        (Pi (p Prop) (Pi (q Prop)
+          (Pi (yes (Pi (hp p) q)) (Pi (no (Pi (hn (app Classical-Not p)) q)) q))))))
+      (quote (lam em em)))
+
+    (invoke universe (symbol Classical-by-contradiction)
+      (quote ())
+      (quote
+        (Pi (em Classical-EM)
+        (Pi (p Prop)
+          (Pi (refute (Pi (hn (app Classical-Not p)) Classical-False)) p))))
+      (quote
+        (lam em (lam p (lam refute (apps Classical-by-cases em p p
+          (lam hp hp)
+          (lam hn (apps refute hn p))))))))
+
+    (invoke universe (symbol Classical-dne)
+      (quote ())
+      (quote
+        (Pi (em Classical-EM)
+        (Pi (p Prop) (Pi (nn (app Classical-Not (app Classical-Not p))) p))))
+      (quote Classical-by-contradiction))))

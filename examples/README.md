@@ -173,7 +173,7 @@ target/debug/risp effects examples/callback-rows.risp send-file    # (read-line 
 
 ```sh
 src=examples/factory-io.risp
-target/debug/risp prove "$src" lf/writer-factory.lf
+target/debug/risp lf/contracts/writer-factory.risp "$src"
 target/debug/risp effects "$src" writer             # (eprint)
 target/debug/risp effects "$src" writer --stage 1   # (write-file)
 printf '%s\n' 'Hello, world!' | target/debug/risp run "$src" save-line '(string "greeting.txt")'
@@ -181,7 +181,7 @@ printf '%s\n' 'Hello, world!' | target/debug/risp run "$src" save-line '(string 
 
 The last command writes the thirteen bytes of `Hello, world!` to `greeting.txt`. The nullary `run` entry uses `saved.txt`. The `prepare-only` entry obtains and discards that writer, logging once and leaving the file untouched.
 
-The proof command prints `Proved (writer-logs-then-writes)`. Try swapping `path` and `text` in a copy of the callback. Both effect rows still match, but the contract rejects the swapped destination. [LF contract](../lf/writer-factory.lf)
+The proof command prints `Proved (writer-logs-then-writes)`. Try swapping `path` and `text` in a copy of the callback and passing that copy's path to the same contract script. Both effect rows still match, but the contract rejects the swapped destination. [LF contract](../lf/contracts/writer-factory.risp)
 
 ## Resume a continuation exactly once
 

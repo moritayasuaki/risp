@@ -1,0 +1,42 @@
+;; Prop is an LF family. Equality of p and q means transport from P p
+;; to P q for every predicate P on propositions (Leibniz equality).
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; Equality implies logical equivalence without any extensionality axiom.
+    (invoke theorem (symbol Propext-iff-of-eq)
+      (quote
+        ((p Prop)
+         (q Prop)
+         (same (Pi (P (Pi (r Prop) Prop))
+               (Pi (hp (Holds (app P p))) (Holds (app P q)))))))
+      (quote (Holds (apps Iff p q)))
+      (quote
+        ((intro p q same)
+         (apply iff-intro)
+           (intro hp)
+           (exact (apps same (lam r r) hp))
+           (intro hq)
+           (exact (apps imp-elim q p
+             (apps same (lam r (apps Imp r p)) (apps imp-intro p p (app imp-id p)))
+             hq)))))
+
+    ;; The converse, supplied as ext, permits substitution in any context.
+    (invoke theorem (symbol Propext-congr)
+      (quote
+        ((ext (Pi (a Prop) (Pi (b Prop) (Pi (e (Holds (apps Iff a b)))
+               (Pi (C (Pi (r Prop) Prop))
+               (Pi (ha (Holds (app C a))) (Holds (app C b))))))))
+         (p Prop)
+         (q Prop)
+         (h (Holds (apps Iff p q)))
+         (P (Pi (r Prop) Prop))))
+      (quote (Holds (apps Iff (app P p) (app P q))))
+      (quote
+        ((intro ext p q h P)
+         (apply Propext-iff-of-eq)
+         (intro D hp)
+         (exact (apps ext p q h (lam r (app D (app P r))) hp)))))))

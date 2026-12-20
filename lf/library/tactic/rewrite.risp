@@ -1,0 +1,164 @@
+;; Transport a Holds proof along an equality. Goal rewriting takes a proof
+;; of the new goal back to the old goal. Hypothesis rewriting takes the
+;; original evidence forward to the new type.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items head tail copy-map apply-term unapply telescope)
+(import "match.risp" slots infer-args substitute beta instantiate)
+(import "../data/terms.risp" holds apps lams)
+(import "std/test" expect)
+(export rewrite try-rewrite rewrite-hypothesis bind-hypothesis)
+
+(def fresh-hole () ((name String) (avoid String)) String
+  (if (string-contains avoid (json-stringify (json-string name)))
+    (fresh-hole (string-concat name "_") avoid) name))
+
+;; Pick the first instance, then abstract every identical occurrence of
+;; that instance. A match must not export any locally bound variable.
+;; State holds its serialized source term and the inferred bindings.
+(def abstract-source () ((term Json) (scope (List String)) (match-term (Fn (Json) Json))
+    (hole String) (state (Pair String Json))) (Pair Json (Pair String Json))
+  (begin
+    (let key (json-stringify term))
+    (let same (string-equal key (field state 0)))
+    (let candidates (list Json term))
+    (let possible (if same #t (string-equal (field state 0) "")))
+    (let text (string-concat key ""))
+    (let free (if possible
+      (list-fold scope #t (lambda ((ok Bool) (token String)) Bool
+        (if (string-contains text token) #f ok))) #f))
+    (let matched (if free (if same (json-bool #t)
+      (invoke match-term (list-get-or candidates 0 (json-null)))) (json-null)))
+    (if (string-equal (json-kind matched) "null")
+      (begin
+        (let xs (items (list-get-or candidates 0 (json-null))))
+        (let op (atom (list-get-or xs 0 (json-null))))
+        (if (string-equal op "app")
+          (begin
+            (let left (abstract-source (list-get-or xs 1 (json-null))
+              (list-map scope (lambda ((token String)) String token)) match-term
+              (string-concat hole "") state))
+            (let right (abstract-source (list-get-or xs 2 (json-null))
+              scope match-term hole (field left 1)))
+            (pair (apply-term (field left 0) (field right 0)) (field right 1)))
+          (if (string-equal op "lam")
+            (begin
+              (let binder (list-get-or xs 1 (json-null)))
+              (let body (abstract-source (list-get-or xs 2 (json-null))
+                (list-push scope (json-stringify binder)) match-term hole state))
+              (pair (lams (list String (atom binder)) (field body 0)) (field body 1)))
+            (pair (list-get-or candidates 0 (json-null)) state))))
+      (pair (json-string hole) (if same state (pair key matched))))))
+
+;; A null proof means the equation did not change this goal. This allows
+;; simp to try another lemma without swallowing malformed invocations.
+(def transport-step () ((goal Json) (lemma Json) (ctx (Map Json)) (hypothesis Bool))
+    (Result (Pair Json Json))
+  (begin
+    (let raw (json-as-array goal))
+    (let target (field raw 1))
+    (let-ok prop (expect (string-equal (atom (list-get-or target 0 (json-null))) "Holds")
+      "rw expects a Holds goal"))
+    (let simple (string-equal (json-kind lemma) "string"))
+    (let spec (if simple (list Json lemma) (items lemma)))
+    (let rev (if simple #f (string-equal (atom (list-get-or spec 0 (json-null))) "rev")))
+    (let call (if rev (tail (json-array spec)) spec))
+    (let name (atom (list-get-or call 0 (json-null))))
+    (let-ok valid (expect (lex-identifier (string-concat name "")) "rw expects an equality name"))
+    (let-ok known (expect (map-has ctx name) (string-concat "unknown rewrite lemma " name)))
+    (let split (telescope (map-get-or ctx name (json-null)) (list Json)))
+    (let params (field split 0))
+    (let conclusion (items (field split 1)))
+    (let eq (unapply (list-get-or conclusion 1 (json-null))))
+    (let-ok equality (expect
+      (if (string-equal (atom (list-get-or conclusion 0 (json-null))) "Holds")
+        (if (lex-equal (list-len eq) 4) (string-equal (atom (list-get-or eq 0 (json-null))) "Eq") #f) #f)
+      (string-concat "rw expects an equality from " name)))
+    (let-ok explicit (slots (items (json-array params)) (tail (json-array call))))
+    (let source (if rev 3 2))
+    (let root (atom (list-get-or (unapply (list-get-or eq source (json-null))) 0 (json-null))))
+    (let rigid (map-get-or explicit root (json-string root)))
+    (let-ok ready (expect (if (string-equal (json-kind rigid) "null") #f #t)
+      (string-concat "rw needs an explicit argument for " root)))
+    (let pattern (list Json (list-get-or eq source (json-null)) (list-get-or eq (if rev 2 3) (json-null))))
+    (let match-term (lambda ((candidate Json)) Json
+      (begin
+        (let text (json-stringify candidate))
+        (match-result (infer-args (list-get-or pattern 0 (json-null)) candidate
+            (copy-map (json-object explicit)))
+          (ok bindings
+            (begin
+              ;; A structural match inside a lambda can appear to solve a
+              ;; slot using its bound variable. Reinstantiate capture-free
+              ;; and require the very same source before accepting it.
+              (let sides (items (substitute (json-array pattern) (copy-map (json-object bindings)))))
+              (let valid (string-equal (json-stringify (list-get-or sides 0 (json-null))) text))
+              (let changed (if (string-equal (json-stringify (list-get-or sides 1 (json-null))) text) #f #t))
+              (if (if valid changed #f) (json-object bindings) (json-null))))
+          (err _ (json-null))))))
+    (let hole (fresh-hole "_rw" (json-stringify goal)))
+    (let found (abstract-source (list-get-or target 1 (json-null)) (list String)
+      match-term (string-concat hole "") (pair "" (json-null))))
+    (if (string-equal (field (field found 1) 0) "")
+      (ok (pair goal (json-null)))
+      (begin
+        (let args (copy-map (field (field found 1) 1)))
+        (let-ok evidence (instantiate name params (copy-map (json-object args))))
+        (let applied (items (substitute (json-array eq) args)))
+        ;; A functional parameter can now be an actual lambda. Contract
+        ;; its applications in the explicit endpoints of eq-subst too.
+        (let lhs (beta (list-get-or applied 2 (json-null))))
+        (let rhs (beta (list-get-or applied 3 (json-null))))
+        (let sides (list Json lhs rhs))
+        (let body (list Json (field found 0)))
+        (let updated (holds (substitute (list-get-or body 0 (json-null))
+          (map-put (map-empty Json) (string-concat hole "") (list-get-or sides (if rev 0 1) (json-null))))))
+        (if (string-equal (json-stringify goal) (json-stringify updated))
+          (ok (pair goal (json-null)))
+          (begin
+            (let motive (lams (list String hole) (list-get-or body 0 (json-null))))
+            (let forward (if hypothesis (if rev #f #t) rev))
+            (let step (apps (json-string (if forward "eq-subst" "eq-subst-rev")) (list Json
+              (list-get-or applied 1 (json-null)) (list-get-or sides 0 (json-null))
+              (list-get-or sides 1 (json-null)) motive evidence)))
+            (ok (pair updated step))))))))
+
+(def try-rewrite () ((goal Json) (lemma Json) (ctx (Map Json))) (Result (Pair Json Json))
+  (transport-step goal lemma ctx #f))
+
+(def rewrite () ((goal Json) (lemma Json) (ctx (Map Json))) (Result (Pair Json Json))
+  (begin
+    (let-ok step (try-rewrite goal lemma ctx))
+    (let-ok changed (expect (if (string-equal (json-kind (field step 1)) "null") #f #t)
+      "rw found no matching occurrence that changes the goal"))
+    (ok step)))
+
+;; The accumulator holds the current type and evidence. Each equality
+;; acts on the result of the preceding step, in the order written.
+(def rewrite-hypothesis () ((env (Map Json)) (locals (Map Json)) (goal Json)
+    (args (List Json))) (Result (Pair Json Json))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let-ok valid (expect (lex-identifier (string-concat name "")) "rw-at expects a hypothesis name"))
+    (let-ok local (expect (map-has locals name) (string-concat "unknown local hypothesis " name)))
+    (let-ok prop (expect (string-equal (head (map-get-or locals name (json-null))) "Holds")
+      "rw-at expects a Holds hypothesis"))
+    (let-ok target (expect (string-equal (head goal) "Holds") "rw-at expects a Holds goal"))
+    (let lemmas (tail (json-array args)))
+    (let-ok present (expect (if (is-zero (list-len lemmas)) #f #t) "rw-at expects an equality"))
+    (list-fold lemmas (ok (pair (map-get-or locals name (json-null)) (json-string name)))
+      (lambda ((prior (Result (Pair Json Json))) (lemma Json)) (Result (Pair Json Json))
+        (begin
+          (let-ok state prior)
+          (let-ok step (transport-step (field state 0) lemma env #t))
+          (let-ok changed (expect (if (string-equal (json-kind (field step 1)) "null") #f #t)
+            "rw-at found no matching occurrence that changes the hypothesis"))
+          (ok (pair (field step 0) (apply-term (field step 1) (field state 1)))))))))
+
+;; Shadow the old name only inside the continuation. Its replacement proof
+;; is constructed in the original context and remains outside the binder.
+(def bind-hypothesis () ((name String) (goal Json) (plan (Pair Json Json)) (body Json)) Json
+  (apps (json-string "via") (list Json
+    (list-get-or (items (field plan 0)) 1 (json-null))
+    (list-get-or (items goal) 1 (json-null))
+    (lams (list String name) body)
+    (field plan 1))))

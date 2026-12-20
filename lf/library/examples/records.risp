@@ -1,0 +1,57 @@
+(import "../stage.risp" stage-datatypes)
+(import "../proof.risp" check-proofs)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (structure Product (params A B) (first A) (second B))))
+
+    ;; Changing the second field leaves the first projection unchanged.
+    (invoke theorem (symbol first-ignores-second)
+      (quote ((A Sort) (B Sort) (x (El A)) (y (El B)) (z (El B))))
+      (quote
+        (Holds (app (app (app Eq A)
+          (app (app (app Product-first A) B) (app (app (app (app Product-mk A) B) x) y)))
+          (app (app (app Product-first A) B) (app (app (app (app Product-mk A) B) x) z)))))
+      (quote
+        ((intro A B x y z)
+         (apply eq-trans _ _ x)
+           (apply Product-first-mk)
+           (apply eq-symm)
+           (apply Product-first-mk))))
+
+    ;; Equal fields imply equal records. Reconstruct both sides with eta.
+    (invoke theorem (symbol product-ext)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (p (El (app (app Product A) B)))
+         (q (El (app (app Product A) B)))
+         (h1 (Holds (app (app (app Eq A) (app (app (app Product-first A) B) p))
+                          (app (app (app Product-first A) B) q))))
+         (h2 (Holds (app (app (app Eq B) (app (app (app Product-second A) B) p))
+                          (app (app (app Product-second A) B) q))))))
+      (quote (Holds (app (app (app Eq (app (app Product A) B)) p) q)))
+      (quote
+        ((intro A B p q h1 h2)
+         (apply eq-trans _ _ (app (app (app (app Product-mk A) B)
+           (app (app (app Product-first A) B) p)) (app (app (app Product-second A) B) p)))
+           (apply eq-symm)
+           (apply Product-eta)
+         (apply eq-trans _ _ (app (app (app (app Product-mk A) B)
+           (app (app (app Product-first A) B) q)) (app (app (app Product-second A) B) q)))
+           (apply eq-congr2 A B)
+             (exact h1)
+             (exact h2)
+           (apply Product-eta))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-datatypes "lf/library/examples/records.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-proofs (list (Pair String Json) client)))
+    (ok (print "Checked product-ext"))))

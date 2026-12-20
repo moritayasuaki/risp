@@ -1,0 +1,40 @@
+;; Load after axioms/universe-classical.risp. A witness to a counterexample
+;; would contradict the hypothesis. Double negation elimination gives P x.
+(import "../stage.risp" stage-universes)
+(import "../axioms.risp" universe-classical)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol UExists)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (P (Pi (x A) Prop)) Prop)))
+      (quote
+        (lam A (lam P
+          (Pi (r Prop) (Pi (witness (Pi (x A) (Pi (hx (app P x)) r))) r))))))
+
+    (invoke universe (symbol uclassical-forall)
+      (quote (u))
+      (quote
+        (Pi (em Classical-EM)
+        (Pi (A (Type u)) (Pi (P (Pi (x A) Prop))
+        (Pi (none (app Classical-Not
+              (apps (inst UExists u) A (lam y (app Classical-Not (app P y))))))
+        (Pi (x A) (app P x)))))))
+      (quote
+        (by
+          (intro em A P none x)
+          (exact (apps Classical-dne em (app P x)
+            (lam np (app none (lam r (lam witness (apps witness x np))))))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-classical.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universe-classical-lemmas (universe-classical))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universe-classical-lemmas client)))
+    (ok (print "Checked uclassical-forall"))))

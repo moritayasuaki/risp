@@ -1,0 +1,75 @@
+;; Load after universes.risp and universe-logic.risp.
+(import "../stage.risp" stage-universes)
+(import "universes.risp" (proof as universes-proof))
+(import "universe-logic.risp" (proof as universe-logic-proof))
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (structure Pair (levels u v) (params (A (Type u)) (B (Type v)))
+        (Type (max u v))
+        (fst A)
+        (snd B))))
+
+    ;; Projecting from a constructor computes, so reflexivity suffices.
+    (invoke universe (symbol pair-first)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v)) (Pi (x A) (Pi (y B)
+          (apps (inst UEq u) A
+            (apps (inst Pair-fst u v) A B (apps (inst Pair-mk u v) A B x y)) x))))))
+      (quote
+        (by
+          (intro A B x y)
+          (exact (apps (inst ueq-refl u) A x)))))
+
+    ;; Fixing y gives an embedding of A into Pair A B with left inverse fst.
+    (invoke universe (symbol pair-left-injective)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v)) (Pi (y B) (Pi (x A) (Pi (z A)
+        (Pi (same (apps (inst UEq (max u v)) (apps (inst Pair u v) A B)
+                    (apps (inst Pair-mk u v) A B x y)
+                    (apps (inst Pair-mk u v) A B z y)))
+          (apps (inst UEq u) A x z))))))))
+      (quote
+        (by
+          (intro A B y x z same)
+          (exact (apps (inst uleft-inverse-injective u (max u v))
+            A (apps (inst Pair u v) A B)
+            (lam t (apps (inst Pair-mk u v) A B t y))
+            (apps (inst Pair-fst u v) A B)
+            (lam t (apps (inst pair-first u v) A B t y))
+            x z same)))))
+
+    ;; The type of the second field depends on the value of the first.
+    (ok (quote
+      (structure Pack (levels u) (params) (Type (succ u))
+        (carrier (Type u))
+        (point carrier))))
+
+    (invoke universe (symbol unpack)
+      (quote (u))
+      (quote (Pi (p (inst Pack u)) (app (inst Pack-carrier u) p)))
+      (quote (lam p (app (inst Pack-point u) p))))
+
+    (invoke universe (symbol unpack-mk)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (x A)
+          (apps (inst UEq u) A (app (inst unpack u) (apps (inst Pack-mk u) A x)) x))))
+      (quote (lam A (lam x (apps (inst ueq-refl u) A x)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-records.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universes (universes-proof))
+    (let-ok universe-logic (universe-logic-proof))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universes universe-logic client)))
+    (ok (print "Checked unpack-mk"))))

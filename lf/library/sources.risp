@@ -1,0 +1,73 @@
+;; Imported modules carry one complete block and its diagnostic name.
+;; Only the explicit external-file adapters read text.
+(import "stage.risp" stage-foundation)
+(import "standard.risp" standard-bases (standard-lemmas as load-lemmas))
+(import "tree.risp" contains-term validate-tree)
+(import "../../bootstrap/reader.risp" boot-read lex-equal)
+(import "std/test" expect)
+(export source read-sources append-files joined-sources library-base standard-lemmas guard-sources)
+
+(def parse-file () ((path String)) (Result (List (Pair String Json)))
+  (begin
+    (let-ok text (from-tagged (try-read-file (string-concat path ""))))
+    (let-ok blocks (boot-read text))
+    (ok (list-map blocks (lambda ((block Json)) (Pair String Json)
+      (pair (string-concat path "") block))))))
+
+(def read-blocks () ((path String)) (Result (List (Pair String Json)))
+  (match-result (parse-file (string-concat path ""))
+    (ok files (ok files))
+    (err why (err (List (Pair String Json)) (string-join (list String path why) " ")))))
+
+(def source () ((path String)) (Result (Pair String Json))
+  (begin
+    (let-ok files (read-blocks path))
+    (let-ok one (expect (lex-equal (list-len files) 1) "expected a single proof block"))
+    (ok (list-get-or files 0 (pair "" (json-null))))))
+
+(def read-sources () ((paths (List String))) (Result (List (Pair String Json)))
+  (list-fold paths (ok (list (Pair String Json)))
+    (lambda ((prior (Result (List (Pair String Json)))) (path String))
+        (Result (List (Pair String Json)))
+      (begin
+        (let-ok files prior)
+        (let-ok next (read-blocks path))
+        (ok (append-files files next))))))
+
+(def append-files () ((left (List (Pair String Json))) (right (List (Pair String Json))))
+    (List (Pair String Json))
+  (list-fold right left (lambda ((xs (List (Pair String Json))) (file (Pair String Json)))
+    (List (Pair String Json)) (list-push xs file))))
+
+(def joined-sources () ((files (List (Pair String Json)))) (List Json)
+  (list-map files (lambda ((file (Pair String Json))) Json (field file 1))))
+
+;; Reject rule tokens before elaboration regardless of a module's label.
+;; Strict mode also checks generated declarations against the fixed signature.
+(def guard-sources () ((files (List (Pair String Json)))) (Result (List (Pair String Json)))
+  (begin
+    (let-ok valid (list-fold files (ok (unit))
+      (lambda ((prior (Result Unit)) (file (Pair String Json))) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let node (list Json (field file 1)))
+          (let-ok safe (validate-tree (list-get-or node 0 (json-null))))
+          (if (contains-term (list-get-or node 0 (json-null)) (json-string "rule"))
+            (err Unit (string-concat (field file 0) " introduces a rule. Use a Pi hypothesis or prove a theorem."))
+            (ok (unit)))))))
+    (ok files)))
+
+(def library-base () ((standard Bool)) (Result (Pair (List (Pair String Json)) (List Json)))
+  (begin
+    (let-ok fixed (stage-foundation))
+    (if standard
+      (begin
+        (let-ok bases (standard-bases))
+        (let signatures (list-fold bases (field fixed 1)
+          (lambda ((blocks (List Json)) (file (Pair String Json))) (List Json)
+            (list-push blocks (field file 1)))))
+        (ok (pair (append-files (field fixed 0) bases) signatures)))
+      (ok fixed))))
+
+(def standard-lemmas () () (Result (List (Pair String Json)))
+  (load-lemmas))

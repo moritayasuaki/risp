@@ -1,0 +1,102 @@
+(import "../universe/library.risp" check-universes)
+(import "fixtures.risp" stage-universes-input)
+(import "universes.risp" reject-universe-cases)
+
+(def fixture-path () () String "lf/library/tests/universe_sorts.risp")
+
+(def check-source () ((source Json)) (Result Unit)
+  (check-universes (list (Pair String Json) (pair "sorts.risp" source))))
+
+(def check () ((name String)) (Result Unit)
+  (begin
+    (let-ok source (stage-universes-input (fixture-path) name))
+    (check-source source)))
+
+(def reject () ((name String)) (Result Unit)
+  (reject-universe-cases (fixture-path) name (fn-val check-source)))
+
+(def sort-aliases () () Datum
+  (quote (
+    (theorem next (levels u) (Sort (succ u)) (Sort u))
+    (theorem prop (levels) (Pi (p (Sort 0)) Prop) (lam p p))
+    (theorem data (levels u) (Pi (A (Type u)) (Sort (succ u))) (lam A A)))))
+
+(def test-sort-hierarchy-and-aliases () () (Result Unit)
+  (check "sort-aliases"))
+
+(def sort-identity () () Datum
+  (quote (
+    (theorem id (levels u) (Pi (A (Sort u)) (Pi (x A) A)) (lam A (lam x x)))
+    (theorem proof-id (levels) (Pi (p Prop) (Pi (h p) p)) (inst id 0))
+    (theorem data-id (levels v) (Pi (A (Type v)) (Pi (x A) A)) (inst id (succ v))))))
+
+(def test-one-identity-for-proofs-and-data () () (Result Unit)
+  (check "sort-identity"))
+
+(def specialized-products () () Datum
+  (quote (
+    (theorem Arrow (levels u v) (Pi (A (Sort u)) (Pi (B (Sort v)) (Sort (imax u v))))
+      (lam A (lam B (Pi (x A) B))))
+    (theorem into-prop (levels u) (Pi (A (Sort u)) (Pi (p Prop) Prop))
+      (inst Arrow u 0))
+    (theorem into-type (levels u v) (Pi (A (Type u)) (Pi (B (Type v)) (Type (max u v))))
+      (inst Arrow (succ u) (succ v))))))
+
+(def test-product-specialization () () (Result Unit)
+  (check "specialized-products"))
+
+;; Two nested products have sort imax u (imax v w).
+(def nested-products () () Datum
+  (quote (
+    (theorem curried (levels u v w)
+      (Pi (A (Sort u)) (Pi (B (Sort v)) (Pi (C (Sort w)) (Sort (imax (max u v) w)))))
+      (lam A (lam B (lam C (Pi (x A) (Pi (y B) C)))))))))
+
+(def test-nested-product-level () () (Result Unit)
+  (check "nested-products"))
+
+(def nested-conversion () () Datum
+  (quote (
+    (theorem distribute (levels u v w)
+      (Pi (F (Pi (A (Sort (imax u (max v w)))) (Sort (imax v v))))
+          (Pi (B (Sort (max (imax u v) (imax u w)))) (Sort v)))
+      (lam F F))
+    (theorem diagonal (levels u) (Pi (A (Sort (imax u u))) (Sort u)) (lam A A)))))
+
+(def test-nested-level-conversion () () (Result Unit)
+  (check "nested-conversion"))
+
+(def invalid-sorts () () Datum
+  (quote (
+    (universes (theorem bad (levels u) (Sort u) (Sort u)))
+    (universes (theorem bad (levels) (Sort 0) Prop))
+    (universes (theorem bad (levels) (Sort 2) Prop))
+    (universes (theorem bad (levels) (Sort 1 2) Prop))
+    (universes (theorem bad (levels u) (Sort (imax u)) Prop))
+    (universes (theorem bad (levels) (Sort (succ (imax unknown 0))) Prop)))))
+
+(def test-sort-scope-and-hierarchy () () (Result Unit)
+  (reject "invalid-sorts"))
+
+;; max u v is too high for v = 0, while v alone is too low for u > v > 0.
+(def wrong-product-levels () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels u v) (Pi (A (Sort u)) (Pi (B (Sort v)) (Sort (max u v))))
+        (lam A (lam B (Pi (x A) B)))))
+    (universes
+      (theorem bad (levels u v) (Pi (A (Sort u)) (Pi (B (Sort v)) (Sort v)))
+        (lam A (lam B (Pi (x A) B))))))))
+
+(def test-product-requires-imax () () (Result Unit)
+  (reject "wrong-product-levels"))
+
+;; For u = 2, v = 0, w = 1 the two bracketings give 1 and 2.
+(def reassociated-imax () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels u v w)
+        (Pi (A (Sort (imax (imax u v) w))) (Sort (imax u (imax v w)))) (lam A A))))))
+
+(def test-imax-is-not-associative () () (Result Unit)
+  (reject "reassociated-imax"))

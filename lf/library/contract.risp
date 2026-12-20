@@ -1,0 +1,82 @@
+;; Independent program contracts go straight to the native prove command.
+;; They do not import the proof library's logical signature.
+(import "binary.risp" risp-path)
+(import "../../bootstrap/reader.risp" lex-equal lex-between lex-identifier)
+(import "tactic/syntax.risp" atom items)
+(import "native.risp" emit-contract)
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+(export bind-literals prove-contract run-contract)
+
+;; Replace a named placeholder only inside a string literal. The value
+;; remains ordinary string data, even when it contains quotes or syntax.
+(def resolve () ((node Json) (lookup (Fn (String) (Result String)))) (Result Json)
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (items node))
+      (if (string-equal (atom (list-get-or fields 0 (json-null))) "str")
+        (begin
+          (let key (atom (list-get-or fields 1 (json-null))))
+          (let-ok named (expect (if (lex-equal (list-len fields) 2)
+            (lex-identifier (string-concat key "")) #f) "expected (str name)"))
+          (let-ok value (invoke lookup key))
+          (ok (json-array (list Json (json-string "str") (json-string value)))))
+        (begin
+          (let-ok entries (list-fold fields (ok (list Json))
+            (lambda ((prior (Result (List Json))) (part Json)) (Result (List Json))
+              (begin
+                (let-ok acc prior)
+                (let-ok child (resolve part lookup))
+                (ok (list-push acc child))))))
+          (ok (json-array entries)))))
+    (ok node)))
+
+(def bind-literals () ((file (Pair String Json)) (values (Map String))) (Result (Pair String Json))
+  (begin
+    (let-ok block (resolve (field file 1)
+      (lambda ((name String)) (Result String)
+        (if (map-has values name) (ok (map-get-or values name ""))
+          (err String (string-concat "unbound contract literal " name))))))
+    (ok (pair (field file 0) block))))
+
+;; prove needs a separate file. Keep it alive for just this check and
+;; identify generated LF diagnostics by the module that produced it.
+(def prove-contract () ((program String) (file (Pair String Json)) (json Bool))
+    (Result (Pair U32 (Pair String String)))
+  ((inst with-temp-file (Pair U32 (Pair String String)))
+    (lambda ((path String)) (Result (Pair U32 (Pair String String)))
+      (begin
+        (let-ok text (emit-contract (field file 1)))
+        (let-ok saved (try-write-file (string-concat path "") text))
+        (let prefix (if json (list String "prove" "--json") (list String "prove")))
+        (let-ok child (try-run-process (risp-path)
+          (list-push (list-push prefix program) (string-concat path ""))))
+        (let label (string-concat (field file 0) " (generated LF)"))
+        (let out (field (field child 1) 0))
+        (let errout (field (field child 1) 1))
+        (if json
+          (ok (pair (field child 0) (pair
+            (string-join (string-split out (json-stringify (json-string path)))
+              (json-stringify (json-string label))) errout)))
+          (ok (pair (field child 0) (pair out (string-join (string-split errout path) label)))))))))
+
+;; --emit is for consumers of raw LF. In the normal mode forward both
+;; streams and the exit status, including JSON on a rejected contract.
+(def run-contract () ((args (List String)) (default String)
+    (proof (Fn () (Result (Pair String Json))))) (Result U32)
+  (begin
+    (let first (list-get-or args 0 ""))
+    (let emit (string-equal first "--emit"))
+    (let json (string-equal first "--json"))
+    (let count (list-len args))
+    (let-ok valid (expect (if emit (lex-equal count 1)
+      (if json (lex-between count 1 2) (lex-between count 0 1)))
+      "usage: CONTRACT.risp [--json] [PROGRAM] or CONTRACT.risp --emit"))
+    (let-ok file (invoke proof))
+    (if emit (begin (let-ok text (emit-contract (field file 1))) (print text) (ok 0))
+      (begin
+        (let program (list-get-or args (if json 1 0) default))
+        (let-ok result (prove-contract program file json))
+        (write-stdout-bytes (bytes-from-utf8 (field (field result 1) 0)))
+        (write-stderr-bytes (bytes-from-utf8 (field (field result 1) 1)))
+        (ok (field result 0))))))

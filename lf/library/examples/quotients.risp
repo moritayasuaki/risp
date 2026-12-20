@@ -1,0 +1,47 @@
+;; Load after axioms/quotients.risp.
+(import "../stage.risp" stage-datatypes)
+(import "../axioms.risp" quotients)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; A concrete split quotient of pairs by their first field. The
+    ;; projection forgets the second field. The representative duplicates
+    ;; the first, so no default element of A is needed.
+    (ok (quote (structure QuotPair (params A) (first A) (second A))))
+
+    (invoke theorem (symbol first-field-lift-mk)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (f (Pi (p (El (app QuotPair A))) (El B)))
+         (respects (Pi (p (El (app QuotPair A))) (Pi (r (El (app QuotPair A)))
+               (Pi (h (Holds (apps Eq A (apps QuotPair-first A p) (apps QuotPair-first A r))))
+                 (Holds (apps Eq B (app f p) (app f r)))))))
+         (p (El (app QuotPair A)))))
+      (quote
+        (Holds (apps Eq B
+          (apps Quot-lift (app QuotPair A)
+            (apps Quot-kernel (app QuotPair A) A (app QuotPair-first A))
+            A (lam a (apps QuotPair-mk A a a)) B f respects (apps QuotPair-first A p))
+          (app f p))))
+      (quote
+        ((intro A B f respects p)
+         (exact (apps Quot-lift-mk (app QuotPair A)
+           (apps Quot-kernel (app QuotPair A) A (app QuotPair-first A))
+           A (app QuotPair-first A) (lam a (apps QuotPair-mk A a a))
+           (lam r (apps QuotPair-first-mk A (apps QuotPair-first A r) (apps QuotPair-first A r)))
+           B f respects p)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-datatypes "lf/library/examples/quotients.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok quotients-lemmas (quotients))
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) quotients-lemmas client) #f #f))
+    (ok (print "Checked first-field-lift-mk"))))

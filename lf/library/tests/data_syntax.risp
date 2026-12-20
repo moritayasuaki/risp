@@ -1,0 +1,166 @@
+(import "../data/parse.risp" parse-data)
+(import "../tree.risp" same-node)
+(import "../tactic/syntax.risp" atom)
+(import "fixtures.risp" stage-terms stage-table)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (begin
+    (let-ok parts (stage-terms "lf/library/tests/data_syntax.risp" name))
+    (ok (json-array parts))))
+
+(def parse-decl () ((decl Json))
+    (Result (Pair (List String) (List (Pair String (List (Pair String Json))))))
+  (begin
+    (let sorts (map-put (map-put (map-put (map-empty U32) "Nat" 0) "List" 1) "Pair" 2))
+    (parse-data decl sorts)))
+
+(def invalid-declarations () ((group String)) (Result Json)
+  (begin
+    (let-ok table (stage-table "lf/library/tests/data_syntax.risp" group))
+    (ok (json-object table))))
+
+(def rejects () ((entry (Pair Bool Json)) (reason String)) (Result Unit)
+  (begin
+    (let-ok decl (from-checked entry "missing invalid declaration"))
+    (let array (json-as-array decl))
+    (let name (atom (list-get-or (field array 1) 1 (json-null))))
+    (match-result (parse-decl decl)
+      (ok _ (err Unit (string-concat "unexpected acceptance of " name)))
+      (err message (expect (string-contains message reason)
+        (string-join (list String name "expected" reason "got" message) " "))))))
+
+(def ordered-fields () () Datum
+  (quote (structure Box (params Z A) (value (Pair Z (List A))) (size Nat))))
+
+(def renamed-fields () () Datum
+  (quote ((value (app (app Pair _dT0) (app List _dT1))) (size Nat))))
+
+(def test-structure-parameter-order () () (Result Unit)
+  (begin
+    (let-ok decl (input "ordered-fields"))
+    (let-ok data (parse-decl decl))
+    (let-ok names (expect (string-equal (string-join (field data 0) " ") "_dT0 _dT1")
+      "expected fresh names in declaration order"))
+    (let ctor (list-get-or (field data 1) 0 (pair "" (list (Pair String Json)))))
+    (let-ok mk (expect (string-equal (field ctor 0) "mk") "missing structure constructor"))
+    (let fields (list-map (field ctor 1) (lambda ((f (Pair String Json))) Json
+      (json-array (list Json (json-string (field f 0)) (field f 1))))))
+    (let-ok expected (input "renamed-fields"))
+    (expect (same-node (json-array fields) expected)
+      "incorrect projection names or sort application")))
+
+(def recursive-tree () () Datum
+  (quote (inductive Tree (params A) (empty) (node Tree A Tree))))
+
+(def renamed-constructors () () Datum
+  (quote ((empty) (node Tree _dT0 Tree))))
+
+(def test-inductive-direct-recursion () () (Result Unit)
+  (begin
+    (let-ok decl (input "recursive-tree"))
+    (let-ok data (parse-decl decl))
+    (let ctors (list-map (field data 1)
+      (lambda ((c (Pair String (List (Pair String Json))))) Json
+        (json-array (list-fold (field c 1) (list Json (json-string (field c 0)))
+          (lambda ((args (List Json)) (f (Pair String Json))) (List Json)
+            (list-push args (field f 1))))))))
+    (let-ok expected (input "renamed-constructors"))
+    (expect (same-node (json-array ctors) expected)
+      "expected bare self references and a fresh parameter")))
+
+(def bad-shapes () () Datum
+  (quote
+    ((empty-record (structure Box))
+     (no-constructors (inductive T (params A)))
+     (empty-params (inductive T (params) (c)))
+     (malformed-field (structure Box (x Nat Nat)))
+     (numeric-constructor (inductive T 42)))))
+
+(def test-data-shape () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "bad-shapes"))
+    (let-ok a (rejects (json-get cases "empty-record") "requires a field"))
+    (let-ok b (rejects (json-get cases "no-constructors") "requires a constructor"))
+    (let-ok c (rejects (json-get cases "empty-params") "params requires"))
+    (let-ok d (rejects (json-get cases "malformed-field") "expected (field Sort)"))
+    (rejects (json-get cases "numeric-constructor") "expected an identifier")))
+
+(def duplicates () () Datum
+  (quote
+    ((known-sort (inductive Nat (z)))
+     (repeated-parameter (structure Box (params A A) (x A)))
+     (sort-parameter (structure Box (params Nat) (x Nat)))
+     (self-parameter (inductive T (params T) (c)))
+     (repeated-constructor (inductive T (c) (c Nat)))
+     (repeated-field (structure Box (x Nat) (x Nat))))))
+
+(def test-data-duplicates () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "duplicates"))
+    (let-ok a (rejects (json-get cases "known-sort") "duplicate sort"))
+    (let-ok b (rejects (json-get cases "repeated-parameter") "duplicate parameter"))
+    (let-ok c (rejects (json-get cases "sort-parameter") "duplicate parameter"))
+    (let-ok d (rejects (json-get cases "self-parameter") "duplicate parameter"))
+    (let-ok e (rejects (json-get cases "repeated-constructor") "duplicate constructor"))
+    (rejects (json-get cases "repeated-field") "duplicate field")))
+
+(def reserved-names () () Datum
+  (quote
+    ((reserved-sort (inductive _dT0 (c)))
+     (reserved-parameter (structure Box (params _dA) (x Nat)))
+     (reserved-field (structure Box (_dx Nat)))
+     (induction-constructor (inductive T (ind)))
+     (fold-constructor (inductive T (fold))))))
+
+(def test-data-reserved-names () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "reserved-names"))
+    (let-ok a (rejects (json-get cases "reserved-sort") "reserved sort"))
+    (let-ok b (rejects (json-get cases "reserved-parameter") "reserved parameter"))
+    (let-ok c (rejects (json-get cases "reserved-field") "reserved field"))
+    (let-ok d (rejects (json-get cases "induction-constructor") "reserved constructor"))
+    (rejects (json-get cases "fold-constructor") "reserved constructor")))
+
+(def wrong-arity () () Datum
+  (quote
+    ((bare-list (inductive T (c List)))
+     (extra-list-argument (structure Box (x (List Nat Nat))))
+     (unknown-field-sort (structure Box (x (List Later)))))))
+
+(def test-sort-arity () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "wrong-arity"))
+    (let-ok a (rejects (json-get cases "bare-list") "wrong number of sort arguments"))
+    (let-ok b (rejects (json-get cases "extra-list-argument") "wrong number of sort arguments"))
+    (rejects (json-get cases "unknown-field-sort") "unknown field sort")))
+
+(def collisions () () Datum
+  (quote
+    ((constructor-field (structure Box (mk Nat)))
+     (eta-field (structure Box (eta Nat)))
+     (conflicting-field (structure Box (x Nat) (x-mk Nat)))
+     (conflicting-constructor (inductive T (plain) (fold-plain))))))
+
+(def test-generated-name-collisions () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "collisions"))
+    (let-ok a (rejects (json-get cases "constructor-field") "reserved field"))
+    (let-ok b (rejects (json-get cases "eta-field") "reserved field"))
+    (let-ok c (rejects (json-get cases "conflicting-field") "generated equation conflicts"))
+    (rejects (json-get cases "conflicting-constructor") "generated equation conflicts")))
+
+(def unsafe-recursion () () Datum
+  (quote
+    ((recursive-record (structure Box (x Box)))
+     (nested-record (structure T (c (List T))))
+     (applied-self (inductive T (params A) (c (T A))))
+     (negative-recursion (inductive T (c (Pi (x (El T)) (El Nat))))))))
+
+(def test-reject-unsafe-recursion () () (Result Unit)
+  (begin
+    (let-ok cases (invalid-declarations "unsafe-recursion"))
+    (let-ok a (rejects (json-get cases "recursive-record") "recursive fields"))
+    (let-ok b (rejects (json-get cases "nested-record") "recursive fields"))
+    (let-ok c (rejects (json-get cases "applied-self") "bare inductive name"))
+    (rejects (json-get cases "negative-recursion") "unknown field sort Pi")))

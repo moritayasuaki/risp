@@ -1,0 +1,40 @@
+;; Load after axioms/funext.risp. Any observer k of endomorphisms sees
+;; the composite of a function and its left inverse as the identity.
+(import "../stage.risp" stage-definitions)
+(import "../axioms.risp" funext)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol Funext-left-inverse)
+      (quote
+        ((ext (Pi (X Sort) (Pi (Y Sort)
+                   (Pi (a (Pi (t (El X)) (El Y))) (Pi (b (Pi (t (El X)) (El Y)))
+                   (Pi (pointwise (Pi (t (El X)) (Holds (apps Eq Y (app a t) (app b t)))))
+                   (Pi (P (Pi (h (Pi (t (El X)) (El Y))) Prop))
+                   (Pi (pa (Holds (app P a))) (Holds (app P b))))))))))
+         (A Sort)
+         (B Sort)
+         (C Sort)
+         (f (Pi (x (El A)) (El B)))
+         (g (Pi (y (El B)) (El A)))
+         (inverse (Pi (x (El A)) (Holds (apps Eq A (app g (app f x)) x))))
+         (k (Pi (h (Pi (x (El A)) (El A))) (El C)))))
+      (quote (Holds (apps Eq C (app k (lam x (app g (app f x)))) (app k (lam x x)))))
+      (quote
+        ((intro ext A B C f g inverse k)
+         (exact (apps Funext-congr ext A A C
+           (lam x (app g (app f x))) (lam x x) inverse k)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/funext.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok funext-lemmas (funext))
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) funext-lemmas client) #f #f))
+    (ok (print "Checked Funext-left-inverse"))))

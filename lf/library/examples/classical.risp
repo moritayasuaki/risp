@@ -1,0 +1,38 @@
+;; Peirce's law, ((p -> q) -> p) -> p, assuming excluded middle.
+;; Load after axioms/classical.risp.
+(import "../stage.risp" stage-definitions)
+(import "../axioms.risp" classical)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol Classical-peirce)
+      (quote
+        ((em (Pi (p Prop) (Holds (app Classical-EM p))))
+         (p Prop)
+         (q Prop)
+         (h (Pi (f (Pi (hp (Holds p)) (Holds q))) (Holds p)))))
+      (quote (Holds p))
+      (quote
+        ((intro em p q h)
+         (apply Classical-dne em)
+         (apply not-intro)
+         (intro hn)
+         (apply not-elim p hn)
+         (apply h)
+         ;; Given a refutation of p, any proof of p suffices to derive q.
+         (intro hp)
+         (exact (apps absurd p q hp hn)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/classical.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok classical-lemmas (classical))
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) classical-lemmas client) #f #f))
+    (ok (print "Checked Classical-peirce"))))

@@ -659,9 +659,11 @@ mod tests {
         );
     }
 
+    const AFFINE_CONTRACT: &str = "(lf (theorem affine-f (WordAffine (core f) 2 1) (by-affine f)))";
+
     #[test]
     fn affine_reflection_checks_the_resolved_function_on_all_words() {
-        let law = "(lf (theorem law (WordAffine (core f) 2 1) (by-affine f)))";
+        let law = AFFINE_CONTRACT;
         let public = ["f".to_owned(), "g".to_owned()];
         let check_body = |body, claim: &str, names: &[String]| {
             let ready = prepare(&format!(
@@ -708,13 +710,10 @@ mod tests {
 
     #[test]
     fn proof_contract_has_its_own_goals_and_signature() {
-        let source = "(def twice-plus-one () ((x U32)) U32 (add (add x x) 1))";
-        let contract = include_str!("../../lf/word-contract.lf");
+        let source = "(def f () ((x U32)) U32 (add (add x x) 1))";
+        let contract = AFFINE_CONTRACT;
         let ready = crate::prepare(source).unwrap();
-        assert_eq!(
-            ready.prove_contract(contract).unwrap(),
-            ["output-is-twice-input-plus-one"]
-        );
+        assert_eq!(ready.prove_contract(contract).unwrap(), ["affine-f"]);
         assert!(crate::prepare(&source.replace("x x", "x 0"))
             .unwrap()
             .prove_contract(contract)
@@ -739,19 +738,18 @@ mod tests {
         assert!(injected
             .prove_contract("(lf (theorem law FalseProp injected))")
             .is_err());
-        assert!(crate::prepare(&format!("{source} {contract}")).unwrap()
-            .prove_contract("(lf (theorem law (WordAffine (core twice-plus-one) 2 1) output-is-twice-input-plus-one))").is_err());
+        assert!(crate::prepare(&format!("{source} {contract}"))
+            .unwrap()
+            .prove_contract("(lf (theorem law (WordAffine (core f) 2 1) affine-f))")
+            .is_err());
     }
 
     #[test]
     fn file_contract_tracks_the_exact_primitive_and_argument_order() {
         let program = include_str!("../../lf/write-text.risp");
-        let spec = include_str!("../../lf/write-text.lf");
+        let spec = "(lf (theorem direct (WritesText (file-writer save)) (by-write-file save)))";
         let ready = crate::prepare(program).unwrap();
-        assert_eq!(
-            ready.prove_contract(spec).unwrap(),
-            ["save-writes-its-arguments"]
-        );
+        assert_eq!(ready.prove_contract(spec).unwrap(), ["direct"]);
         crate::prepare(&format!("{program}\n{spec}")).unwrap();
         let renamed = program
             .replace("path", "destination")
@@ -762,6 +760,8 @@ mod tests {
             .unwrap();
         let changed = [
             program.replace("(write-file path text)", "(write-file text path)"),
+            // The older by-write-file law still requires a direct primitive call.
+            program.replace("(write-file path text)", "(begin (write-file path text))"),
             program.replace(
                 "(write-file path text)",
                 "(begin (write-file \"unexpected\" \"data\") (write-file path text))",

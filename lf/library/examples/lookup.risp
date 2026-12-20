@@ -1,0 +1,106 @@
+;; PathWard RulesProofs.lookupSpec. The query and path are byte values.
+;; targetOf returns a whole slice. Only its projection val is validated.
+(import "../stage.risp" stage-definitions)
+(import "../standard.risp" standard-modules)
+(import "../proof.risp" check-modular)
+(export declarations proof sources main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol lookupSpec)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (targetCanonical (Pi (bytes (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (p (El Bytes))))
+      (quote
+        (Pi (rs (El (app List Publication)))
+          (El (app Option Slice))))
+      (quote
+        (apps List-lookup Publication Slice
+          (lam r (apps equal p (app path r)))
+          (lam r (apps Option-guard Slice
+            (app targetCanonical (app val (app targetOf r))) (app targetOf r))))))
+
+    ;; List-some is the bounded existential. There is no validity,
+    ;; uniqueness, size or query canonicality premise.
+    (invoke theorem (symbol lookup_spec_sound)
+      (quote
+        ((Publication Sort)
+         (Bytes Sort)
+         (Slice Sort)
+         (path (Pi (r (El Publication)) (El Bytes)))
+         (targetOf (Pi (r (El Publication)) (El Slice)))
+         (val (Pi (t (El Slice)) (El Bytes)))
+         (targetCanonical (Pi (bytes (El Bytes)) (El Bool)))
+         (equal (Pi (p (El Bytes)) (Pi (q (El Bytes)) (El Bool))))
+         (correct (Pi (p (El Bytes)) (Pi (q (El Bytes))
+           (Holds (apps Iff (app IsTrue (apps equal p q)) (apps Eq Bytes p q))))))
+         (p (El Bytes))
+         (rs (El (app List Publication)))
+         (target (El Slice))
+         (hit (Holds (apps Eq (app Option Slice)
+           (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal p rs)
+           (apps Option-some Slice target))))))
+      (quote
+        (Holds (apps List-some Publication (lam r
+          (apps And (apps Eq Bytes p (app path r))
+            (apps And (apps Eq Slice (app targetOf r) target)
+              (app IsTrue (app targetCanonical (app val target)))))) rs)))
+      (quote
+        ((intro Publication Bytes Slice path targetOf val targetCanonical equal correct p rs target hit)
+         ;; Recover the actual row, its membership proof and both test results.
+         (have found (apps List-some Publication (lam r
+           (apps And (app IsTrue (apps equal p (app path r)))
+             (apps Eq (app Option Slice) (apps Option-guard Slice
+               (app targetCanonical (app val (app targetOf r))) (app targetOf r))
+               (apps Option-some Slice target)))) rs))
+           (apply imp-elim (apps Eq (app Option Slice)
+             (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal p rs)
+             (apps Option-some Slice target)))
+             (exact (apps List-lookup-sound Publication Slice
+               (lam r (apps equal p (app path r)))
+               (lam r (apps Option-guard Slice
+                 (app targetCanonical (app val (app targetOf r))) (app targetOf r))) target rs))
+             (exact hit)
+         (obtain found) (intro r member tests)
+         (obtain tests) (intro matched selected)
+
+         ;; Successful selection entails validation and equality of whole slices.
+         (have guarded (apps And (app IsTrue (app targetCanonical (app val (app targetOf r))))
+           (apps Eq Slice target (app targetOf r))))
+           (apply iff-forward (apps Eq (app Option Slice)
+             (apps Option-guard Slice (app targetCanonical (app val (app targetOf r))) (app targetOf r))
+             (apps Option-some Slice target)))
+             (apply Option-guard-iff) (exact selected)
+         (obtain guarded) (intro valid same)
+         (exists r)
+           (exact member)
+           (apply and-intro)
+             (apply iff-forward (app IsTrue (apps equal p (app path r))))
+               (exact (apps correct p (app path r))) (exact matched)
+             (apply and-intro)
+               (apply eq-symm) (exact same)
+               (rw same) (exact valid))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/lookup.risp"))
+
+(def sources () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok modules (standard-modules (list String "search" "option" "result" "lookup")))
+    (let-ok client (proof))
+    (ok (list-push modules client))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok checked (check-modular files))
+    (ok (print "Checked lookup_spec_sound"))))

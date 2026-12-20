@@ -1,0 +1,64 @@
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "../tactic/syntax.risp" items)
+(import "../proof.risp" check-proofs)
+(import "../tactic/proof.risp" prove-by)
+(import "std/test" expect)
+
+(def constructive-proofs () () Datum
+  (quote (
+    (theorem regroup (Pi (p Prop) (Pi (q Prop) (Pi (r Prop)
+      (Holds (apps Iff (apps And (apps And p q) r) (apps And r (apps And p q)))))))
+      (by (intro p q r) (tauto)))
+    (theorem chain (Pi (p Prop) (Pi (q Prop) (Pi (r Prop)
+      (Pi (h (Holds (apps And (apps Iff q p) (apps Imp (apps And q p) r))))
+        (Holds (apps Imp p (apps And r q)))))))
+      (by (intro p q r h) (tauto)))
+    (theorem reuse (Pi (_tauto Prop) (Pi (q Prop)
+      (Holds (apps Imp _tauto (apps Imp q (apps And _tauto (apps Or _tauto q)))))))
+      (by (intro _tauto q) (tauto)))
+    (theorem contradict (Pi (p Prop) (Pi (q Prop)
+      (Holds (apps Imp (apps And p (app Not p)) q))))
+      (by (intro p q) (tauto)))
+    (theorem contraposition (Pi (p Prop) (Pi (q Prop)
+      (Holds (apps Imp (apps Imp p q) (apps Imp (app Not q) (app Not p))))))
+      (by (intro p q) (tauto))))))
+
+;; Recheck the complete LF terms, including both directions of each Iff.
+(def test-tauto-constructive-proofs () () (Result Unit)
+  (begin
+    (let-ok src (stage-native-input "lf/library/tests/tauto.risp" "constructive-proofs"))
+    (check-proofs (list (Pair String Json) (pair "tauto.risp" src)))))
+
+(def excluded-middle () () Datum
+  (quote ((Pi (p Prop) (Holds (app (app Or p) (app Not p)))) ((intro p) (tauto)))))
+
+(def cyclic-iff () () Datum
+  (quote ((Pi (p Prop) (Pi (q Prop) (Pi (h (Holds (app (app Iff p) q))) (Holds p))))
+          ((intro p q h) (tauto)))))
+
+(def unproved-branch () () Datum
+  (quote ((Pi (p Prop) (Holds (app (app And (app (app Imp p) p)) p)))
+          ((intro p) (tauto)))))
+
+(def non-proposition () () Datum
+  (quote ((Pi (p Prop) (Holds p)) ((tauto)))))
+
+(def extra-argument () () Datum
+  (quote ((Holds True) ((tauto True)))))
+
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok trial (stage-terms "lf/library/tests/tauto.risp" name))
+    (let goal (list-get-or trial 0 (json-null)))
+    (let script (items (list-get-or trial 1 (json-null))))
+    (match-result (prove-by (map-empty Json) goal script)
+      (ok proof (err Unit "tauto unexpectedly succeeded"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-tauto-constructive-limits () () (Result Unit)
+  (begin
+    (let-ok em (reject "excluded-middle" "tauto could not prove"))
+    (let-ok cycle (reject "cyclic-iff" "tauto could not prove"))
+    (let-ok branch (reject "unproved-branch" "tauto could not prove"))
+    (let-ok shape (reject "non-proposition" "tauto expects a Holds goal"))
+    (reject "extra-argument" "tauto takes no arguments")))

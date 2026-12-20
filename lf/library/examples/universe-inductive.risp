@@ -1,0 +1,76 @@
+;; Load after universes.risp and universe-logic.risp.
+(import "../stage.risp" stage-universes)
+(import "universes.risp" (proof as universes-proof))
+(import "universe-logic.risp" (proof as universe-logic-proof))
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (inductive Seq (levels u) (params (A (Type u))) (Type u)
+        (nil)
+        (cons (x A) (xs Seq)))))
+
+    ;; The recursor gives access to the original tail and its recursive result.
+    (invoke universe (symbol seq-tail)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (xs (app (inst Seq u) A)) (app (inst Seq u) A))))
+      (quote
+        (lam A (lam xs
+          (apps (inst Seq-rec u (succ u)) A
+            (lam ys (app (inst Seq u) A))
+            (app (inst Seq-nil u) A)
+            (lam x (lam rest (lam ih rest)))
+            xs)))))
+
+    (invoke universe (symbol seq-tail-cons)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (x A) (Pi (xs (app (inst Seq u) A))
+          (apps (inst UEq u) (app (inst Seq u) A)
+            (apps (inst seq-tail u) A (apps (inst Seq-cons u) A x xs)) xs)))))
+      (quote (lam A (lam x (lam xs (apps (inst ueq-refl u) (app (inst Seq u) A) xs))))))
+
+    ;; A fold into a possibly different universe needs only the mapped tail.
+    (invoke universe (symbol seq-map)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v)) (Pi (f (Pi (a A) B))
+        (Pi (xs (app (inst Seq u) A)) (app (inst Seq v) B))))))
+      (quote
+        (lam A (lam B (lam f (lam xs
+          (apps (inst Seq-fold u (succ v)) A (app (inst Seq v) B)
+            (app (inst Seq-nil v) B)
+            (lam x (lam ys (apps (inst Seq-cons v) B (app f x) ys)))
+            xs)))))))
+
+    ;; Induct on xs. In the cons case, transport the predicate along the
+    ;; induction hypothesis after prefixing both tails with the same x.
+    (invoke universe (symbol seq-map-id)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (xs (app (inst Seq u) A))
+          (apps (inst UEq u) (app (inst Seq u) A)
+            (apps (inst seq-map u u) A A (app (inst uid u) A) xs) xs))))
+      (quote
+        (lam A (lam xs
+          (apps (inst Seq-ind u) A
+            (lam ys (apps (inst UEq u) (app (inst Seq u) A)
+              (apps (inst seq-map u u) A A (app (inst uid u) A) ys) ys))
+            (apps (inst ueq-refl u) (app (inst Seq u) A) (app (inst Seq-nil u) A))
+            (lam x (lam rest (lam ih (lam P (lam px
+              (apps ih (lam zs (app P (apps (inst Seq-cons u) A x zs))) px))))))
+            xs)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-inductive.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universes (universes-proof))
+    (let-ok universe-logic (universe-logic-proof))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universes universe-logic client)))
+    (ok (print "Checked seq-map-id"))))

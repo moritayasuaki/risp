@@ -1,0 +1,11 @@
+;; Opt-in propositional extensionality, expressed by Leibniz transport.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol propext)
+      (quote
+        (Pi (p Prop) (Pi (q Prop) (Pi (h (Holds (app (app Iff p) q)))
+        (Pi (P (Pi (r Prop) Prop))
+        (Pi (hp (Holds (app P p))) (Holds (app P q)))))))))))

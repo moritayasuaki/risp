@@ -1,0 +1,72 @@
+;; Decompose one layer at a time. The ordinary obtain and intro steps
+;; specialize the witness predicate before we inspect its nested pattern.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items tail unapply)
+(import "../data/terms.risp" refs join-args)
+(import "std/test" expect)
+(export solve-rcases)
+
+(def fresh () ((candidate String) (avoid String)) String
+  (if (string-contains avoid (json-stringify (json-string candidate)))
+    (fresh (string-concat candidate "_") avoid) candidate))
+
+;; Each position has a distinct stem. A nested pattern and an anonymous
+;; leaf both need a fresh binder, even if a later tactic will never use it.
+(def expand-pattern () ((name String) (fields (List Json)) (avoid String)) (List Json)
+  (begin
+    (let-mut intro (list Json (json-string "intro")))
+    (let-mut nested (list Json))
+    (for-each part fields
+      (begin
+        (let group (string-equal (json-kind part) "array"))
+        (let text (json-as-string part))
+        (let hidden (if group #t (string-equal (field text 1) "_")))
+        (let id (if hidden
+          (fresh (string-concat "_rcases" (format-u32 (list-len intro))) (string-concat avoid ""))
+          (field text 1)))
+        (assign-root intro (list-push intro (json-string id)))
+        (if group
+          (begin
+            (assign-root nested (list-push nested
+              (json-array (list Json (json-string "rcases") (json-string id) part))))
+            (unit))
+          (unit))))
+    (join-args (list Json (json-array (list Json (json-string "obtain") (json-string name)))
+      (json-array intro)) nested)))
+
+(def solve-rcases () ((steps (List Json)) (index U32) (ctx (Pair (Map Json) (Map Json))) (goal Json)
+    (solve (Fn ((List Json) U32 (Pair (Map Json) (Map Json)) Json) (Result (Pair Json U32)))))
+    (Result (Pair Json U32))
+  (begin
+    (let args (tail (list-get-or steps index (json-null))))
+    (let-ok shape (expect (lex-equal (list-len args) 2) "rcases expects a hypothesis and a pattern"))
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let-ok local (expect (map-has (field ctx 1) name) (string-concat "unknown local hypothesis " name)))
+    (let ty (items (map-get-or (field ctx 1) name (json-null))))
+    (let-ok prop (expect (string-equal (atom (list-get-or ty 0 (json-null))) "Holds")
+      "rcases expects a Holds hypothesis"))
+    (let spine (unapply (list-get-or ty 1 (json-null))))
+    (let op (atom (list-get-or spine 0 (json-null))))
+    (let count (if (string-equal op "List-some") 3 2))
+    (let-ok supported (expect (if (string-equal op "And") #t
+      (if (string-equal op "Exists") #t (string-equal op "List-some")))
+      "rcases expects And, Exists or List-some"))
+    (let fields (items (list-get-or args 1 (json-null))))
+    (let-ok arity (expect (lex-equal (list-len fields) count)
+      (string-join (list String "rcases expects " (format-u32 count) " fields for " op) "")))
+    (let script (json-array steps))
+    (let avoid (string-join (list String (json-stringify script) (json-stringify goal)
+      (json-stringify (json-array (refs (map-keys (field ctx 0)))))
+      (json-stringify (json-array (refs (map-keys (field ctx 1)))))) ""))
+    (let plan (expand-pattern name fields avoid))
+    (let extra (lex-sub (list-len plan) 1))
+    (let-mut expanded (list Json))
+    (for-each step (items script)
+      (begin
+        (assign-root expanded (if (lex-equal index (list-len expanded))
+          (join-args expanded (items (json-array plan))) (list-push expanded step)))
+        (unit)))
+    ;; Other premises index the original script. Only steps inserted by
+    ;; this layer count here, since inner expansions restore their cursors.
+    (let-ok result (invoke solve expanded index ctx goal))
+    (ok (pair (field result 0) (lex-sub (field result 1) extra)))))

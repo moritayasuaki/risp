@@ -1,0 +1,56 @@
+;; Build LF trees using the bootstrap reader's atom and list representation.
+(import "../../../bootstrap/reader.risp" lex-sub)
+(import "../tactic/syntax.risp" apply-term)
+(export el holds equal-at apps pis lams theorem sort-binders refs join-args push-binders)
+
+(def refs () ((names (List String))) (List Json)
+  (list-map names (lambda ((name String)) Json (json-string name))))
+
+(def join-args () ((left (List Json)) (right (List Json))) (List Json)
+  (list-fold right left (lambda ((xs (List Json)) (x Json)) (List Json) (list-push xs x))))
+
+(def push-binders () ((left (List (Pair String Json))) (right (List (Pair String Json))))
+    (List (Pair String Json))
+  (list-fold right left (lambda ((xs (List (Pair String Json))) (x (Pair String Json)))
+    (List (Pair String Json)) (list-push xs x))))
+
+(def sort-binders () ((params (List String))) (List (Pair String Json))
+  (list-map params (lambda ((name String)) (Pair String Json) (pair name (json-string "Sort")))))
+
+(def apps () ((f Json) (args (List Json))) Json
+  (list-fold args f (fn-val apply-term)))
+
+(def el () ((sort Json)) Json (json-array (list Json (json-string "El") sort)))
+(def holds () ((prop Json)) Json (json-array (list Json (json-string "Holds") prop)))
+
+(def equal-at () ((sort Json) (lhs Json) (rhs Json)) Json
+  (holds (apps (json-string "Eq") (list Json sort lhs rhs))))
+
+;; Wrap the innermost binder first.
+(def pis () ((bindings (List (Pair String Json))) (body Json)) Json
+  (begin
+    (let-mut i (list-len bindings))
+    (let-mut result body)
+    (for-each unused (list-map bindings (lambda ((b (Pair String Json))) String (field b 0)))
+      (begin
+        (assign-root i (lex-sub i 1))
+        (let binding (list-get-or bindings i (pair "" (json-null))))
+        (let param (json-array (list Json (json-string (field binding 0)) (field binding 1))))
+        (assign-root result (json-array (list Json (json-string "Pi") param result)))
+        (unit)))
+    result))
+
+(def lams () ((names (List String)) (body Json)) Json
+  (begin
+    (let-mut i (list-len names))
+    (let-mut result body)
+    (for-each unused (list-map names (lambda ((n String)) String n))
+      (begin
+        (assign-root i (lex-sub i 1))
+        (assign-root result (json-array (list Json
+          (json-string "lam") (json-string (list-get-or names i "")) result)))
+        (unit)))
+    result))
+
+(def theorem () ((id String) (ty Json) (body Json)) Json
+  (json-array (list Json (json-string "theorem") (json-string id) ty body)))

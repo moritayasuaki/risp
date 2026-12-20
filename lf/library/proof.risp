@@ -1,0 +1,75 @@
+;; Keep diagnostic names through elaboration. The certificate is the ordered
+;; sequence of blocks checked by the native verifier.
+(import "sources.risp" library-base standard-lemmas append-files joined-sources guard-sources)
+(import "tactic/expand.risp" expand-files)
+(import "native.risp" native-check verify-module)
+(import "modules.risp" check-modules)
+(import "audit.risp" check-foundation audit-json)
+(import "tactic/syntax.risp" items)
+(import "tree.risp" same-node)
+(import "std/test" expect)
+(export check-proofs check-standard check-modular proof-source proof-audit replay-proofs)
+
+;; Both paths reject handwritten rules. A strict check also compares all
+;; generated rules with the fixed signatures, even when they go unused.
+(def verified-source () ((extra (List (Pair String Json))) (standard Bool)
+    (strict Bool) (modular Bool)) (Result (List Json))
+  (begin
+    (let-ok base (library-base standard))
+    (let-ok lemmas (if standard (standard-lemmas) (ok (list (Pair String Json)))))
+    (let-ok proofs (guard-sources (append-files lemmas extra)))
+    (let-ok files (expand-files (append-files (field base 0) proofs)))
+    (let source (list-map files (lambda ((file (Pair String Json))) Json (field file 1))))
+    (let-ok verified (if modular
+      (check-modules (items (json-array source)) (field base 1) (fn-val verify-module))
+      (begin
+        (let-ok allowed (if strict (check-foundation (items (json-array source)) (field base 1))
+          (ok (unit))))
+        (native-check files))))
+    (ok source)))
+
+;; General datatype declarations may introduce generated rules. Use
+;; proof-source or proof-audit for the strict foundation.
+(def check-proofs () ((files (List (Pair String Json)))) (Result Unit)
+  (begin
+    (let-ok checked (verified-source files #f #f #f))
+    (ok (unit))))
+
+(def check-standard () ((files (List (Pair String Json)))) (Result Unit)
+  (begin
+    (let-ok checked (verified-source files #t #f #f))
+    (ok (unit))))
+
+(def check-modular () ((files (List (Pair String Json)))) (Result Unit)
+  (begin
+    (let-ok checked (proof-source files #t #t))
+    (ok (unit))))
+
+(def proof-source () ((files (List (Pair String Json))) (standard Bool) (modular Bool))
+    (Result (List Json))
+  (verified-source files standard #t modular))
+
+(def proof-audit () ((files (List (Pair String Json))) (standard Bool) (modular Bool))
+    (Result Json)
+  (begin
+    (let-ok source (proof-source files standard modular))
+    (audit-json source)))
+
+;; Replay pins every block, including the bodies used by rule types.
+(def check-prefix () ((actual (List Json)) (expected (List Json))) (Result Unit)
+  (begin
+    (let-ok count (list-fold expected (ok 0)
+      (lambda ((prior (Result U32)) (block Json)) (Result U32)
+        (begin
+          (let-ok i prior)
+          (let-ok same (expect (same-node block (list-get-or actual i (json-null)))
+            "replay requires the original library prefix"))
+          (ok (add i 1))))))
+    (ok (unit))))
+
+;; Rebuild obligations from the supplied terms without tactics.
+(def replay-proofs () ((source (List Json)) (standard Bool)) (Result Unit)
+  (begin
+    (let-ok base (library-base standard))
+    (let-ok pinned (check-prefix (items (json-array source)) (joined-sources (field base 0))))
+    (check-modules source (field base 1) (fn-val verify-module))))

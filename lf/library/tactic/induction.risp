@@ -1,0 +1,104 @@
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items head tail apply-term unapply telescope)
+(import "match.risp" substitute)
+(import "../data/terms.risp" holds lams apps refs)
+(import "std/test" expect)
+(export induction-plan reduce-motive)
+
+;; Only the predicate binders of a generated principle return Prop.
+;; Case binders return Holds, and value binders return El.
+(def is-motive () ((binding Json)) Bool
+  (begin
+    (let ty (list-get-or (items binding) 1 (json-null)))
+    (let split (telescope ty (list Json)))
+    (string-equal (atom (field split 1)) "Prop")))
+
+;; The conclusion of T-ind has the form Holds (P indices... value).
+;; Its head identifies the inferred motive in a simultaneous induction.
+;; The other motives are supplied in declaration order.
+(def induction-plan () ((globals (Map Json)) (locals (Map Json))
+    (goal Json) (args (List Json)) (cases Bool)) (Result (Pair Json (List Json)))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let domain (items (map-get-or locals name (json-null))))
+    (let target (items goal))
+    (let-ok element (expect (string-equal (atom (list-get-or domain 0 (json-null))) "El")
+      "induction expects an element of a declared datatype"))
+    (let-ok prop (expect (string-equal (atom (list-get-or target 0 (json-null))) "Holds")
+      "induction expects a Holds goal"))
+    (let sort (unapply (list-get-or domain 1 (json-null))))
+    (let rule-name (string-concat (atom (list-get-or sort 0 (json-null))) (if cases "-cases" "-ind")))
+    (let split (telescope (map-get-or globals rule-name (json-null)) (list Json)))
+    (let conclusion (unapply (list-get-or (items (field split 1)) 1 (json-null))))
+    (let inferred (atom (list-get-or conclusion 0 (json-null))))
+    (let motives (list-map (list-filter (field split 0) (fn-val is-motive)) (fn-val head)))
+    (let selected (string-concat inferred ""))
+    (let present (list-fold motives #f (lambda ((found Bool) (id String)) Bool
+      (if found #t (string-equal selected id)))))
+    (let-ok valid (expect (if present (i64-gt (u32-to-i64 (list-len conclusion)) +1) #f)
+      (string-concat "missing induction principle " rule-name)))
+    (let-ok count (expect (lex-equal (list-len args) (list-len motives))
+      "induction needs one predicate for each other datatype in the group"))
+
+    ;; Uniform sort parameters stay fixed. Abstract every index and the
+    ;; scrutinee simultaneously so the case goals specialize both.
+    (let actual (tail (json-array sort)))
+    (let indices (lex-sub (list-len conclusion) 2))
+    (let-ok enough (expect (if (i64-gt (u32-to-i64 indices) (u32-to-i64 (list-len actual))) #f #t)
+      "missing indices in induction target"))
+    (let-mut fixed (lex-sub (list-len actual) indices))
+    (let-mut explicit (list Json (json-string rule-name)))
+    (let-mut variables (list String))
+    (let-mut seen (map-put (map-empty Bool) (string-concat name "") #t))
+    (for-each arg actual
+      (if (is-zero fixed)
+        (begin
+          (let id (atom arg))
+          (assign-root seen (if (map-has locals id) (map-put seen (string-concat id "") #t) seen))
+          (assign-root variables (list-push variables id))
+          (unit))
+        (begin
+          (assign-root fixed (lex-sub fixed 1))
+          (assign-root explicit (list-push explicit arg))
+          (unit))))
+    (let-ok independent (expect (lex-equal (map-len seen) (add indices 1))
+      "induction requires distinct variable indices introduced by intro"))
+    (let-mut cursor 1)
+    (for-each motive motives
+      (if (string-equal motive inferred)
+        (begin (assign-root explicit (list-push explicit (json-string "_"))) (unit))
+        (begin
+          (assign-root explicit (list-push explicit (list-get-or args cursor (json-null))))
+          (assign-root cursor (add cursor 1))
+          (unit))))
+    (let binders (list-push variables name))
+    (let values (refs (list-map binders (lambda ((s String)) String s))))
+    (let predicate (lams binders (list-get-or target 1 (json-null))))
+    (ok (pair (holds (apps predicate values)) explicit))))
+
+;; Contract only applications already present on the motive's spine.
+;; LF performs full conversion when checking the resulting proof.
+(def apply-motive () ((f Json) (arg Json)) Json
+  (begin
+    (let raw (json-as-array f))
+    (let fn (field raw 1))
+    (if (if (lex-equal (list-len fn) 3) (string-equal (atom (list-get-or fn 0 (json-null))) "lam") #f)
+      (substitute (list-get-or fn 2 (json-null))
+        (map-put (map-empty Json) (atom (list-get-or fn 1 (json-null))) arg))
+      (apply-term f arg))))
+
+(def reduce-application () ((term Json)) Json
+  (begin
+    (let spine (unapply term))
+    (let f (list-get-or spine 0 (json-null)))
+    (list-fold (tail (json-array spine)) f (fn-val apply-motive))))
+
+(def reduce-motive () ((ty Json) (universes Bool)) Json
+  (begin
+    (let raw (json-as-array ty))
+    (let fields (field raw 1))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (if universes
+      (if (string-equal op "app") (reduce-application ty) ty)
+      (if (string-equal op "Holds")
+        (holds (reduce-application (list-get-or fields 1 (json-null)))) ty))))

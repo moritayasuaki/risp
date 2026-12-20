@@ -1,0 +1,70 @@
+;; Fixed signature for finite lists. The step gets the original tail as
+;; well as the recursive result. Neither recursor allows a recursive call
+;; on an arbitrary list. No application-specific predicates occur here.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol List)
+      (quote (Pi (A Sort) Sort)))
+
+    (invoke rule (symbol List-nil)
+      (quote (Pi (A Sort) (El (app List A)))))
+
+    (invoke rule (symbol List-cons)
+      (quote (Pi (A Sort) (Pi (x (El A)) (Pi (xs (El (app List A))) (El (app List A)))))))
+
+    (invoke rule (symbol List-ind)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (xs (El (app List A))) Prop))
+        (Pi (base (Holds (app P (app List-nil A))))
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih (Holds (app P xs)))
+          (Holds (app P (app (app (app List-cons A) x) xs)))))))
+        (Pi (xs (El (app List A))) (Holds (app P xs)))))))))
+
+    (invoke rule (symbol List-rec)
+      (quote
+        (Pi (A Sort) (Pi (B Sort) (Pi (base (El B))
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih (El B)) (El B)))))
+        (Pi (xs (El (app List A))) (El B))))))))
+
+    (invoke rule (symbol List-rec-nil)
+      (quote
+        (Pi (A Sort) (Pi (B Sort) (Pi (base (El B))
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih (El B)) (El B)))))
+          (Holds (app (app (app Eq B)
+            (app (app (app (app (app List-rec A) B) base) step) (app List-nil A))) base))))))))
+
+    (invoke rule (symbol List-rec-cons)
+      (quote
+        (Pi (A Sort) (Pi (B Sort) (Pi (base (El B))
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih (El B)) (El B)))))
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (app (app (app Eq B)
+            (app (app (app (app (app List-rec A) B) base) step) (app (app (app List-cons A) x) xs)))
+            (app (app (app step x) xs) (app (app (app (app (app List-rec A) B) base) step) xs))))))))))))
+
+    ;; Prop is a family of its own. Its computation laws use logical
+    ;; equivalence, so they don't require equality of propositions.
+    (invoke rule (symbol List-prop-rec)
+      (quote
+        (Pi (A Sort) (Pi (base Prop)
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih Prop) Prop))))
+        (Pi (xs (El (app List A))) Prop))))))
+
+    (invoke rule (symbol List-prop-rec-nil)
+      (quote
+        (Pi (A Sort) (Pi (base Prop)
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih Prop) Prop))))
+          (Holds (app (app Iff
+            (app (app (app (app List-prop-rec A) base) step) (app List-nil A))) base)))))))
+
+    (invoke rule (symbol List-prop-rec-cons)
+      (quote
+        (Pi (A Sort) (Pi (base Prop)
+        (Pi (step (Pi (x (El A)) (Pi (xs (El (app List A))) (Pi (ih Prop) Prop))))
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (app (app Iff
+            (app (app (app (app List-prop-rec A) base) step) (app (app (app List-cons A) x) xs)))
+            (app (app (app step x) xs) (app (app (app (app List-prop-rec A) base) step) xs)))))))))))))

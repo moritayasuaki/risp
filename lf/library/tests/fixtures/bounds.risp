@@ -1,0 +1,41 @@
+;; Check the literal independently of the public names for twelve and
+;; exponentiation. A change to either would move the two upper tests.
+(import "../../stage.risp" stage-definitions)
+(export declarations proof)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol bounds-limit)
+      (quote ())
+      (quote
+        (Holds (apps Eq Nat Nat-4096
+          (apps Nat-fold Nat (app Nat-succ Nat-zero) (lam k (apps Nat-add k k))
+            (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ
+            (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ
+            (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ Nat-zero))))))))))))))))
+      (quote ((rfl))))
+
+    (invoke define (symbol bounds-zero)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds Nat-zero) Bool-false)))
+      (quote withinBounds-zero))
+
+    (invoke define (symbol bounds-one)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds (app Nat-succ Nat-zero)) Bool-true)))
+      (quote withinBounds-one))
+
+    (invoke define (symbol bounds-max)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds Nat-4096) Bool-true)))
+      (quote withinBounds-4096))
+
+    (invoke define (symbol bounds-too-many)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds (app Nat-succ Nat-4096)) Bool-false)))
+      (quote withinBounds-4097))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/tests/fixtures/bounds.risp"))

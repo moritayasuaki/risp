@@ -1,0 +1,70 @@
+;; Load after universes.risp and universe-logic.risp.
+(import "../stage.risp" stage-universes)
+(import "universes.risp" (proof as universes-proof))
+(import "universe-logic.risp" (proof as universe-logic-proof))
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote
+      (inductive Nat (levels) (params) (Type 0)
+        (zero)
+        (succ (k Nat)))))
+
+    (ok (quote
+      (inductive Vec (levels u) (params (A (Type u))) (Type u)
+        (indices (n Nat))
+        (nil (result Nat-zero))
+        (cons (k Nat) (x A) (xs (Vec k)) (result (app Nat-succ k))))))
+
+    ;; The motive keeps the length index even when the element universe changes.
+    (invoke universe (symbol vec-map)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v)) (Pi (f (Pi (a A) B))
+        (Pi (n Nat) (Pi (xs (apps (inst Vec u) A n)) (apps (inst Vec v) B n)))))))
+      (quote
+        (lam A (lam B (lam f (lam n (lam xs
+          (apps (inst Vec-rec u (succ v)) A
+            (lam m (lam ys (apps (inst Vec v) B m)))
+            (app (inst Vec-nil v) B)
+            (lam k (lam x (lam rest (lam mapped
+              (apps (inst Vec-cons v) B k (app f x) mapped)))))
+            n xs))))))))
+
+    ;; Count constructors without reading the stored length of the tail.
+    (invoke universe (symbol vec-length)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (n Nat) (Pi (xs (apps (inst Vec u) A n)) Nat))))
+      (quote
+        (lam A (lam n (lam xs
+          (apps (inst Vec-fold u 1) A Nat Nat-zero
+            (lam k (lam x (lam count (app Nat-succ count))))
+            n xs))))))
+
+    ;; Induction identifies the computed count with the type index.
+    (invoke universe (symbol vec-length-index)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (n Nat) (Pi (xs (apps (inst Vec u) A n))
+          (apps (inst UEq 0) Nat (apps (inst vec-length u) A n xs) n)))))
+      (quote
+        (by
+          (intro A n xs)
+          (induction xs)
+          (exact (apps (inst ueq-refl 0) Nat Nat-zero))
+          (intro k x rest ih)
+          (exact (lam P (lam px (apps ih (lam t (app P (app Nat-succ t))) px)))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-vector.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universes (universes-proof))
+    (let-ok universe-logic (universe-logic-proof))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universes universe-logic client)))
+    (ok (print "Checked vec-length-index"))))

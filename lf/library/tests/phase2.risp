@@ -1,0 +1,100 @@
+(import "fixtures.risp" stage-native-input replace-term)
+(import "../proof.risp" check-standard check-proofs proof-audit)
+(import "../examples/valid-rules.risp" (proof as rules-proof))
+(import "../standard.risp" standard-module)
+(import "std/test" expect)
+
+(def reject-standard () ((name String) (source Json) (why String)) (Result Unit)
+  (match-result (check-standard (list (Pair String Json) (pair name source)))
+    (ok _ (err Unit "unexpected acceptance"))
+    (err reason (expect (string-contains reason why) reason))))
+
+;; The audit follows both the implementation and the specification. In
+;; particular, computing a Boolean and recursing into Prop are distinct.
+(def test-valid-rules-strict-audit () () (Result Unit)
+  (begin
+    (let-ok file (rules-proof))
+    (let-ok report (proof-audit (list (Pair String Json) file) #t #f))
+    (let-ok deps (from-checked (json-get report "valid_rules_contract") "missing valid_rules_contract"))
+    (let rules (json-stringify deps))
+    (let general (if (string-contains rules "validRules") #f (if (string-contains rules "contains") #f #t)))
+    (let-ok needed (list-fold (list String "List-ind" "List-rec-cons" "List-prop-rec-cons"
+        "forall-intro" "forall-elim" "eq-subst" "Bool-ind")
+      (ok (unit)) (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (string-contains rules (json-stringify (json-string name))) (string-concat rules ""))))))
+    (expect general "the contract depends on a PathWard rule")))
+
+(def ignore-row () () Datum
+  (quote ((apps equal p (app path r)) (apps equal p p))))
+
+;; The damaged search ignores the path of the row being inspected.
+(def test-valid-rules-rejects-broken-search () () (Result Unit)
+  (begin
+    (let-ok file (rules-proof))
+    (let-ok wrong (replace-term "lf/library/tests/phase2.risp" "ignore-row" (field file 1)))
+    (reject-standard (field file 0) wrong "StaticError LF type mismatch")))
+
+(def compare-targets () () Datum
+  (quote ((apps List-pairwise Publication
+            (lam r (lam s (app Not (apps Eq Bytes (app path r) (app path s))))) rs)
+          (apps List-pairwise Publication
+            (lam r (lam s (app Not (apps Eq Bytes (app target r) (app target s))))) rs))))
+
+;; Alter only the conclusion. Distinct targets cannot replace distinct paths.
+(def test-valid-rules-rejects-target-uniqueness () () (Result Unit)
+  (begin
+    (let-ok file (rules-proof))
+    (let-ok wrong (replace-term "lf/library/tests/phase2.risp" "compare-targets" (field file 1)))
+    (reject-standard (field file 0) wrong "StaticError LF type mismatch")))
+
+(def forged-rule () () Datum
+  (quote
+    ((rule forged (Holds False)))))
+
+(def test-standard-rejects-spoofed-base () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase2.risp" "forged-rule"))
+    (reject-standard "lf/library/std/list-base.risp" input "introduces a rule")))
+
+(def apps-family () () Datum
+  (quote
+    ((family apps (Pi (p Prop) (Pi (q Prop) type)))
+     (theorem keep
+       (Pi (x (apps True (apps And True True))) (apps True (app (app And True) True)))
+       (lam x (the (apps True (apps And True True)) x))))))
+
+(def test-apps-respects-type-positions () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase2.risp" "apps-family"))
+    (check-proofs (list (Pair String Json) (pair "apps.risp" input)))))
+
+(def any-true () () Datum
+  (quote
+    ((theorem any-true
+       (Pi (xs (El (app List Bool)))
+         (Holds
+           (apps Iff
+             (app IsTrue (apps List-any Bool (lam x x) xs))
+             (apps List-some Bool IsTrue xs))))
+       (by (intro xs) (apply List-any-iff-exists) (intro x) (exact (app iff-refl (app IsTrue x))))))))
+
+(def test-list-search-witness () () (Result Unit)
+  (begin
+    (let-ok search (standard-module "search"))
+    (let-ok proof (stage-native-input "lf/library/tests/phase2.risp" "any-true"))
+    (check-standard (list (Pair String Json) search (pair "flags.risp" proof)))))
+
+(def wrong-witness () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort)
+         (Pi (a (El A)) (Pi (b (El A)) (Holds (apps Exists A (lam x (apps Eq A x a)))))))
+       (by (intro A a b) (apply exists-intro _ _ b) (exact (apps eq-refl A a)))))))
+
+(def test-exists-checks-the-witness () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase2.risp" "wrong-witness"))
+    (reject-standard "witness.risp" input
+      "StaticError LF type mismatch")))

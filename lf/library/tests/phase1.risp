@@ -1,0 +1,168 @@
+(import "fixtures.risp" stage-native-input replace-term)
+(import "../proof.risp" check-proofs proof-source proof-audit)
+(import "../examples/ready.risp" (proof as ready-proof))
+(import "../examples/nat.risp" (proof as addition))
+(import "std/test" expect)
+
+(def check () ((source Json)) (Result Unit)
+  (check-proofs (list (Pair String Json) (pair "phase1.risp" source))))
+
+(def reject () ((source Json) (expected String)) (Result Unit)
+  (match-result (check source)
+    (ok _ (err Unit "unexpected acceptance"))
+    (err why (expect (string-contains why expected) why))))
+
+;; Strict checks the entire declaration list. The audit follows the actual
+;; proof and its dependencies, including both halves of the equivalence.
+(def test-ready-strict-audit () () (Result Unit)
+  (begin
+    (let-ok file (ready-proof))
+    (let-ok report (proof-audit (list (Pair String Json) file) #f #f))
+    (let-ok deps (from-checked (json-get report "ready_contract") "missing ready_contract"))
+    (let rules (json-stringify deps))
+    (let-ok disjoint (expect (string-contains rules "_dApart") (string-concat rules "")))
+    (let-ok injective (expect (string-contains rules "_dFstInj") (string-concat rules "")))
+    (let-ok logic (expect (string-contains rules "eq-subst") (string-concat rules "")))
+    (expect (if (string-contains rules "Decision-") #f (if (string-contains rules "Flag-") #f #t))
+      "ready_contract depends on an assumed datatype law")))
+
+(def require-tls () () Datum
+  (quote ((app (app (app Eq Flag) t) Flag-off)
+          (app (app (app Eq Flag) t) Flag-on))))
+
+(def test-ready-wrong-tls-condition () () (Result Unit)
+  (begin
+    (let-ok file (ready-proof))
+    (let-ok changed (replace-term "lf/library/tests/phase1.risp" "require-tls" (field file 1)))
+    (reject changed "ready_contract simp made no progress")))
+
+(def test-strict-rejects-recursive-assumptions () () (Result Unit)
+  (begin
+    (let-ok file (addition))
+    (match-result (proof-source (list (Pair String Json) file) #f #f)
+      (ok _ (err Unit "accepted an assumed recursive datatype"))
+      (err why (expect (string-contains why "outside the trusted foundation Nat") why)))))
+
+(def rfl-examples () () Datum
+  (quote
+    ((theorem ident
+       (Pi (A Sort) (Pi (x (El A)) (El A)))
+       (lam A (lam x x)))
+     (theorem id-law
+       (Pi (A Sort) (Pi (x (El A)) (Holds (app (app (app Eq A) (app (app ident A) x)) x))))
+       (by (intro A x) (rfl)))
+     (theorem self
+       (Pi (p Prop) (Holds (app (app Iff p) p)))
+       (by (intro p) (rfl))))))
+
+(def test-rfl-unfolds-and-checks-types () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "rfl-examples"))
+    (check input)))
+
+(def different-values () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A)) (Holds (app (app (app Eq A) x) y)))))
+       (by (intro A x y) (rfl))))))
+
+(def test-rfl-rejects-different-values () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "different-values"))
+    (reject input
+      "StaticError LF type mismatch")))
+
+(def projection () () Datum
+  (quote
+    ((structure Box (params A) (val A))
+     (theorem proj
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Pi (y (El A))
+             (Pi (h (Holds (app (app (app Eq A) x) y)))
+               (Holds (app (app (app Eq A) (app (app Box-val A) (app (app Box-mk A) x))) y))))))
+       (by (intro A x y h) (simp h))))))
+
+(def test-simp-equations () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "projection"))
+    (check input)))
+
+(def constructor-equalities () () Datum
+  (quote
+    ((inductive Flag (off) (on))
+     (inductive Option (params A) (none) (some A))
+     (theorem payload
+       (Holds
+         (app
+           Not
+           (app
+             (app (app Eq (app Option Flag)) (app (app Option-some Flag) Flag-off))
+             (app (app Option-some Flag) Flag-on))))
+       (by (simp)))
+     (theorem apart
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Holds
+             (app
+               Not
+               (app (app (app Eq (app Option A)) (app Option-none A)) (app (app Option-some A) x))))))
+       (by (intro A x) (simp))))))
+
+(def test-simp-uses-constructors () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "constructor-equalities"))
+    (check input)))
+
+(def simp-cycle () () Datum
+  (quote
+    ((theorem cycle
+       (Pi (A Sort)
+         (Pi (x (El A))
+           (Pi (y (El A))
+             (Pi (h (Holds (app (app (app Eq A) x) y))) (Holds (app (app (app Eq A) x) y))))))
+       (by (intro A x y h) (simp h (rev h)))))))
+
+(def test-simp-refuses-rewrite-cycle () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "simp-cycle"))
+    (reject input
+      "simp rewrite cycle")))
+
+(def local-hypothesis () () Datum
+  (quote
+    ((theorem same
+       (Pi (p Prop) (Pi (h (Holds p)) (Holds p)))
+       (by (intro p h) (simp))))))
+
+(def test-simp-closes-with-local-hypothesis () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "local-hypothesis"))
+    (check input)))
+
+(def wrong-datatype () () Datum
+  (quote
+    ((inductive X (a) (b))
+     (inductive Y (a) (b))
+     (theorem forged
+       (El Y)
+       X-a))))
+
+(def test-equal-shape-is-not-equal-type () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "wrong-datatype"))
+    (reject input
+      "StaticError LF type mismatch")))
+
+(def wrong-parameter () () Datum
+  (quote
+    ((inductive Phantom (params A) (ctor))
+     (theorem forged
+       (Pi (A Sort) (Pi (B Sort) (El (app Phantom A))))
+       (lam A (lam B (app Phantom-ctor B)))))))
+
+(def test-phantom-parameters-stay-distinct () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/phase1.risp" "wrong-parameter"))
+    (reject input
+      "StaticError LF type mismatch")))

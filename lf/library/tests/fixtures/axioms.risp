@@ -1,0 +1,27 @@
+;; Quotient occurs only in the statement. Excluded middle is used indirectly.
+(import "../../stage.risp" stage-definitions)
+(export declarations proof)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol class-property-dne)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (P (Pi (q (El (app (app Quotient A) R))) Prop))
+         (z (El (app (app Quotient A) R)))))
+      (quote
+        (Pi (nn (Holds (app Not (app Not (app P z)))))
+          (Holds (app P z))))
+      (quote (app (app Classical-dne Classical-em) (app P z))))
+
+    ;; A local proof name is not a reference to the global axiom.
+    (invoke define (symbol local-only)
+      (quote ((p Prop) (Classical-em (Holds p))))
+      (quote (Holds p))
+      (quote Classical-em))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/tests/fixtures/axioms.risp"))

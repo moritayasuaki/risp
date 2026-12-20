@@ -1,0 +1,58 @@
+(import "fixtures.risp" replace-module-term)
+(import "../proof.risp" check-modular proof-audit)
+(import "../examples/compiled-lookup.risp" sources)
+(import "fixtures/lookup-complete.risp" (proof as complete-fixture))
+(import "fixtures/compiled-lookup.risp" (proof as compiled-fixture))
+(import "std/test" expect)
+
+;; The concrete instance uses the checked Boolean equality from Phase 5.
+;; The two directions recover the right target and exclude the wrong one.
+(def test-compiled-lookup-iff () () (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok complete (complete-fixture))
+    (let-ok compiled (compiled-fixture))
+    (let-ok report (proof-audit (list-push (list-push files complete) compiled) #t #t))
+    (let-ok deps (from-checked (json-get report "compiled_lookup_iff") "missing compiled_lookup_iff"))
+    (let-ok names (list-fold (list String "compile_contract" "lookup_spec_sound" "lookup_spec_complete"
+        "guarded-result-iff" "lookup-hit-iff" "compiled-singleton-ok" "compiled-singleton-iff"
+        "compiled-singleton-hit" "compiled-singleton-reject")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let entry (json-get report id))
+          (expect (field entry 0) (string-concat "missing proof " id))))))
+    (let rules (json-stringify deps))
+    (list-fold (list String "Bool-ind" "List-ind" "List-rec-cons" "List-prop-rec-cons"
+        "forall-elim" "exists-intro" "exists-elim" "eq-subst" "_dLeftInj" "_dFstInj")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (string-contains rules (json-stringify (json-string id)))
+            (string-concat "missing dependency " id)))))))
+
+(def exclude-limit () () Datum
+  (quote ((apps Bool-ite (app Option Slice)
+            (apps bAnd (apps Nat-leb (apps List-length Publication (app rows out)) Nat-4096)
+              (app canonical (app val p)))
+            (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+              (app val p) (app rows out))
+            (app Option-none Slice))
+          (apps Bool-ite (app Option Slice)
+            (apps bAnd (apps Nat-ltb (apps List-length Publication (app rows out)) Nat-4096)
+              (app canonical (app val p)))
+            (apps lookupSpec Publication Bytes Slice path targetOf val targetCanonical equal
+              (app val p) (app rows out))
+            (app Option-none Slice)))))
+
+;; Changing the inclusive maximum to a strict inequality breaks the
+;; specification at exactly 4096 entries. Keep the theorem unchanged.
+(def test-lookup-cannot-exclude-limit () () (Result Unit)
+  (begin
+    (let-ok originals (sources))
+    (let-ok files (replace-module-term "lf/library/tests/phase6.risp" "exclude-limit"
+      "lf/library/examples/compiled-lookup.risp" originals))
+    (match-result (check-modular files)
+      (ok _ (err Unit "accepted an off-by-one lookup limit"))
+      (err why (expect (if (string-contains why "module lookup-hit-iff:")
+        (string-contains why "StaticError LF type mismatch") #f) why)))))

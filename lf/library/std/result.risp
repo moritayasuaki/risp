@@ -1,0 +1,71 @@
+;; Load after std/option.risp with the standard signature. A successful result
+;; carries a value. Failure and divergence are distinct nullary constructors.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Result (params A) (ok A) (fail) (div))))
+
+    (invoke theorem (symbol Result-ok-iff)
+      (quote ((A Sort) (x (El A)) (y (El A))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result A) (apps Result-ok A x) (apps Result-ok A y))
+          (apps Eq A x y))))
+      (quote
+        ((intro A x y) (apply iff-intro)
+           (exact (apps Result-ok-inj-0 A x y))
+           (exact (apps eq-congr A (app Result A) (app Result-ok A) x y)))))
+
+    (invoke define (symbol Bool-ite)
+      (quote ((A Sort) (b (El Bool)) (yes (El A)) (no (El A))))
+      (quote (El A))
+      (quote (apps Bool-fold A no yes b)))
+
+    (invoke define (symbol Bool-ite-true)
+      (quote ((A Sort) (yes (El A)) (no (El A))))
+      (quote (Holds (apps Eq A (apps Bool-ite A Bool-true yes no) yes)))
+      (quote (apps Bool-fold-true A no yes)))
+
+    (invoke define (symbol Bool-ite-false)
+      (quote ((A Sort) (yes (El A)) (no (El A))))
+      (quote (Holds (apps Eq A (apps Bool-ite A Bool-false yes no) no)))
+      (quote (apps Bool-fold-false A no yes)))
+
+    (invoke define (symbol Option-guard)
+      (quote ((A Sort) (b (El Bool)) (x (El A))))
+      (quote (El (app Option A)))
+      (quote (apps Bool-ite (app Option A) b (apps Option-some A x) (app Option-none A))))
+
+    ;; Returning some y means the test passed and preserved the input x.
+    (invoke theorem (symbol Option-guard-iff)
+      (quote ((A Sort) (b (El Bool)) (x (El A)) (y (El A))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Option A) (apps Option-guard A b x) (apps Option-some A y))
+          (apps And (app IsTrue b) (apps Eq A y x)))))
+      (quote
+        ((intro A b x y) (cases b)
+           (simp Option-guard Bool-ite IsTrue)
+           (simp Option-guard Bool-ite IsTrue)
+           (apply iff-intro)
+             (intro same) (apply and-intro)
+               (rfl)
+               (apply eq-symm) (apply Option-some-inj-0) (exact same)
+             (intro h)
+               (apply eq-congr A _ (app Option-some A))
+               (apply eq-symm) (apply and-right (app IsTrue Bool-true)) (exact h))))
+
+    (invoke define (symbol Option-guard-true)
+      (quote ((A Sort) (x (El A))))
+      (quote
+        (Holds (apps Eq (app Option A) (apps Option-guard A Bool-true x) (apps Option-some A x))))
+      (quote (apps Bool-ite-true (app Option A) (apps Option-some A x) (app Option-none A))))
+
+    (invoke define (symbol Option-guard-false)
+      (quote ((A Sort) (x (El A))))
+      (quote
+        (Holds (apps Eq (app Option A) (apps Option-guard A Bool-false x) (app Option-none A))))
+      (quote (apps Bool-ite-false (app Option A) (apps Option-some A x) (app Option-none A))))))

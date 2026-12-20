@@ -1,0 +1,201 @@
+;; Bidirectional checking for the universe fragment. Inference returns
+;; (type, value), both in normal form. The empty key holds the scoped
+;; levels. Locals are [depth, domain], globals [parameters, type, value, surface type].
+(import "../../../bootstrap/reader.risp" lex-identifier lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items tail render copy-map)
+(import "normal.risp" part unary variable index-of lift open-body apply-value specialize equivalent describe)
+(import "levels.risp" parse-level level-var level-succ level-imax)
+(import "std/test" expect)
+(export verify signature-env infer-type extend)
+
+(def levels () ((env (Map Json))) (Map Json)
+  (copy-map (map-get-or env "" (json-object (map-empty Json)))))
+
+(def fresh () ((env (Map Json)) (name String)) (Result Unit)
+  (begin
+    (let-ok valid (expect (lex-identifier (string-concat name "")) "expected an identifier"))
+    (let keywords (list String "Type" "Prop" "Sort" "Pi" "lam" "inst" "the" "app" "apps"
+      "by" "levels" "theorem" "universes" "succ" "max" "imax"))
+    (let token (string-concat name ""))
+    (let reserved (list-filter keywords (lambda ((k String)) Bool (string-equal k token))))
+    (let-ok syntax (expect (is-zero (list-len reserved)) (string-concat "reserved name " name)))
+    (let-ok unused (expect (if (map-has env name) #f #t) (string-concat "duplicate name " name)))
+    (let params (levels env))
+    (expect (if (map-has params name) #f #t) (string-concat "duplicate level name " name))))
+
+(def extend () ((env (Map Json)) (depth U32) (name String) (ty Json)) (Result (Map Json))
+  (begin
+    (let-ok valid (fresh (copy-map (json-object env)) (string-concat name "")))
+    (ok (map-put env name (json-array (list Json (json-string (format-u32 depth)) ty))))))
+
+;; Bare globals must be monomorphic. A local's domain was checked in
+;; the shorter context immediately before the local was introduced.
+(def lookup () ((env (Map Json)) (depth U32) (name String)) (Result (Pair Json Json))
+  (begin
+    (let-ok known (expect (if (string-equal name "") #f (map-has env name)) (string-concat "unknown name " name)))
+    (let entry (items (map-get-or env name (json-null))))
+    (if (lex-equal (list-len entry) 2)
+      (begin
+        (let distance (lex-sub depth (index-of (list-get-or entry 0 (json-null)))))
+        (ok (pair (lift (part entry 1) distance) (variable (lex-sub distance 1)))))
+      (begin
+        (let params (items (list-get-or entry 0 (json-null))))
+        (let-ok mono (expect (is-zero (list-len params))
+          (string-concat "missing universe arguments for " name)))
+        (ok (pair (list-get-or entry 1 (json-null)) (part entry 2)))))))
+
+;; Resolve every argument in the caller's level context before replacing
+;; the callee's parameters. In particular, (inst f v u) can swap u and v.
+(def instantiate () ((env (Map Json)) (args (List Json))) (Result (Pair Json Json))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let entry (items (map-get-or env name (json-null))))
+    (let-ok global (expect (lex-equal (list-len entry) 4)
+      (string-concat "inst requires a declared constant " name)))
+    (let params (items (list-get-or entry 0 (json-null))))
+    (let-ok arity (expect (lex-equal (list-len args) (add 1 (list-len params)))
+      (string-concat "wrong number of universe arguments for " name)))
+    (let scope (levels env))
+    (let-ok bindings (list-fold params (ok (map-empty Json))
+      (lambda ((prior (Result (Map Json))) (param Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (let-ok level (parse-level (list-get-or args (add (map-len acc) 1) (json-null)) scope))
+          (ok (map-put acc (atom param) level))))))
+    (let-ok ty (specialize (list-get-or entry 1 (json-null)) (copy-map (json-object bindings))))
+    (let-ok value (specialize (part entry 2) bindings))
+    (ok (pair ty value))))
+
+;; The internal hierarchy is Sort 0, Sort 1, ... . Prop is Sort 0 and
+;; Type u is Sort (succ u). Every sort itself lives one level higher.
+(def sort-term () ((level Json)) (Result (Pair Json Json))
+  (begin
+    (let box (list Json level))
+    (let-ok higher (level-succ (list-get-or box 0 (json-null))))
+    (ok (pair (unary "Sort" higher) (unary "Sort" (part box 0))))))
+
+;; A proposition-valued product lives in Prop regardless of its domain.
+;; Otherwise it lives at the maximum of its domain and range sorts.
+(def product-sort () ((domain Json) (range Json)) Json
+  (unary "Sort" (level-imax (part (items domain) 1) (part (items range) 1))))
+
+(def infer-type () ((env (Map Json)) (depth U32) (term Json)) (Result (Pair Json Json))
+  (begin
+    (let-ok result (infer env depth term))
+    (let sort (json-as-array (field result 0)))
+    (let tag (atom (part (field sort 1) 0)))
+    (let-ok valid (expect (string-equal tag "Sort")
+      "expected a type or proposition"))
+    (ok result)))
+
+(def product () ((env (Map Json)) (depth U32) (fields (List Json))) (Result (Pair Json Json))
+  (begin
+    (let binder (items (list-get-or fields 1 (json-null))))
+    (let-ok valid (expect (if (lex-equal (list-len fields) 3) (lex-equal (list-len binder) 2) #f)
+      "expected (Pi (name domain) range)"))
+    (let-ok domain (infer-type (copy-map (json-object env)) depth (list-get-or binder 1 (json-null))))
+    (let object (json-as-array (field domain 1)))
+    (let-ok next (extend env depth (atom (part binder 0)) (json-array (field object 1))))
+    (let-ok range (infer-type next (add depth 1) (part fields 2)))
+    (let sort (product-sort (field domain 0) (field range 0)))
+    (ok (pair sort (json-array (list Json (json-string "Pi") (field domain 1) (field range 1)))))))
+
+(def application () ((env (Map Json)) (depth U32) (args (List Json))) (Result (Pair Json Json))
+  (begin
+    (let-ok start (infer (copy-map (json-object env)) depth (list-get-or args 0 (json-null))))
+    (list-fold (tail (json-array args)) (ok start)
+      (lambda ((prior (Result (Pair Json Json))) (arg Json)) (Result (Pair Json Json))
+        (begin
+          (let-ok f prior)
+          (let ty (items (field f 0)))
+          (let-ok pi (expect (string-equal (atom (list-get-or ty 0 (json-null))) "Pi")
+            "application requires a function"))
+          (let-ok value (check-term env depth arg (list-get-or ty 1 (json-null))))
+          (let raw (json-as-array value))
+          (let result-type (open-body (part ty 2) (json-array (field raw 1))))
+          (ok (pair result-type (apply-value (field f 1) value))))))))
+
+(def infer () ((env (Map Json)) (depth U32) (term Json)) (Result (Pair Json Json))
+  (if (string-equal (json-kind term) "string")
+    (begin
+      (let name (atom term))
+      (if (string-equal name "Prop")
+        (sort-term (json-object (map-empty Json)))
+        (lookup env depth name)))
+    (begin
+      (let fields (items term))
+      (let op (atom (list-get-or fields 0 (json-null))))
+      (if (if (string-equal op "Type") #t (string-equal op "Sort"))
+        (begin
+          (let-ok one (expect (lex-equal (list-len fields) 2) "expected exactly one universe level"))
+          (let-ok level (parse-level (part fields 1) (levels env)))
+          (let-ok sort (if (string-equal op "Type") (level-succ level) (ok level)))
+          (sort-term sort))
+      (if (string-equal op "Pi") (product env depth fields)
+      (if (string-equal op "inst") (instantiate env (tail (json-array fields)))
+      (if (if (string-equal op "app") #t (string-equal op "apps"))
+        (begin
+          (let-ok valid (expect (if (string-equal op "app") (lex-equal (list-len fields) 3)
+            (i64-ge (u32-to-i64 (list-len fields)) +3)) "expected a function and its argument(s)"))
+          (application env depth (tail (json-array fields))))
+      (if (string-equal op "the")
+        (begin
+          (let-ok valid (expect (lex-equal (list-len fields) 3) "expected (the type term)"))
+          (let-ok ty (infer-type (copy-map (json-object env)) depth (list-get-or fields 1 (json-null))))
+          (let object (json-as-array (field ty 1)))
+          (let-ok value (check-term env depth (part fields 2) (json-array (field object 1))))
+          (ok (pair (field ty 1) value)))
+      (if (string-equal op "lam")
+        (err (Pair Json Json) "cannot infer lambda type, use (the type term)")
+        (err (Pair Json Json) (string-concat "unknown universe term " (render (json-array fields)))))))))))))
+
+(def check-term () ((env (Map Json)) (depth U32) (term Json) (expected Json)) (Result Json)
+  (begin
+    (let raw (json-as-array term))
+    (let fields (field raw 1))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "lam")
+      (begin
+        (let ty (items expected))
+        (let-ok arity (expect (lex-equal (list-len fields) 3) "expected (lam name body)"))
+        (let-ok pi (expect (string-equal (atom (list-get-or ty 0 (json-null))) "Pi")
+          "lambda requires a Pi type"))
+        (let-ok next (extend env depth (atom (list-get-or fields 1 (json-null))) (list-get-or ty 1 (json-null))))
+        (let-ok body (check-term next (add depth 1) (part fields 2) (part ty 2)))
+        (ok (unary "lam" body)))
+      (begin
+        (let-ok actual (infer env depth term))
+        ;; No implicit cumulativity. Equality compares fully normalized terms.
+        (let target (json-as-array expected))
+        (let actual-type (json-as-array (field actual 0)))
+        (if (equivalent (json-array (field actual-type 1)) (json-array (field target 1)))
+          (ok (field actual 1))
+          (err Json (string-join (list String "expected " (describe expected)
+            ", got " (describe (field actual 0))) "")))))))
+
+;; Start a declaration with no free term variables. Neither the new
+;; constant nor the level binders of earlier declarations are in scope.
+(def signature-env () ((globals (Map Json)) (name String) (params (List Json))) (Result (Map Json))
+  (begin
+    (let-ok distinct (fresh (copy-map (json-object globals)) (string-concat name "")))
+    (let known (copy-map (json-object globals)))
+    (let-ok scope (list-fold (items (json-array params)) (ok (map-empty Json))
+      (lambda ((prior (Result (Map Json))) (item Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (let param (atom item))
+          (let-ok valid (fresh known (string-concat param "")))
+          (let-ok unused (expect (if (string-equal name param) #f (if (map-has acc param) #f #t))
+            (string-concat "duplicate level parameter " param)))
+          (ok (map-put acc (string-concat param "") (level-var param)))))))
+    (ok (map-put globals "" (json-object scope)))))
+
+;; The surface signature is retained for tactics only.
+(def verify () ((globals (Map Json)) (name String) (params (List Json))
+                (statement Json) (proof Json)) (Result Json)
+  (begin
+    (let-ok env (signature-env globals name (items (json-array params))))
+    (let source (list Json statement))
+    (let-ok ty (infer-type (copy-map (json-object env)) 0 (list-get-or source 0 (json-null))))
+    (let object (json-as-array (field ty 1)))
+    (let-ok value (check-term env 0 proof (json-array (field object 1))))
+    (ok (json-array (list Json (json-array params) (field ty 1) value (part source 0))))))

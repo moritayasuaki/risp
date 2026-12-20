@@ -280,10 +280,6 @@ mod tests {
                 Kind::StaticError
             );
         }
-        // The older by-write-file law still requires its original direct shape.
-        let simple = "(def save () ((p String) (x String)) Unit (begin (write-file p x)))";
-        let old = include_str!("../../../lf/write-text.lf");
-        assert!(crate::prepare(simple).unwrap().prove_contract(old).is_err());
     }
 
     #[test]

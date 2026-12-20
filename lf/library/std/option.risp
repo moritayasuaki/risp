@@ -1,0 +1,96 @@
+;; A finite sum with a payload in its second constructor.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Option (params A) (none) (some A))))
+
+    (invoke define (symbol Option-map)
+      (quote ((A Sort) (B Sort) (f (Pi (x (El A)) (El B)))))
+      (quote (Pi (v (El (app Option A))) (El (app Option B))))
+      (quote
+        (apps Option-fold A (app Option B) (app Option-none B)
+          (lam x (apps Option-some B (app f x))))))
+
+    (invoke theorem (symbol Option-map-none)
+      (quote ((A Sort) (B Sort) (f (Pi (x (El A)) (El B)))))
+      (quote
+        (Holds (apps Eq (app Option B)
+          (apps Option-map A B f (app Option-none A))
+          (app Option-none B))))
+      (quote ((intro A B f) (simp Option-map))))
+
+    (invoke theorem (symbol Option-map-some)
+      (quote ((A Sort) (B Sort) (f (Pi (x (El A)) (El B))) (x (El A))))
+      (quote
+        (Holds (apps Eq (app Option B)
+          (apps Option-map A B f (apps Option-some A x))
+          (apps Option-some B (app f x)))))
+      (quote
+        ((intro A B f x)
+         (exact (apps Option-fold-some A (app Option B)
+           (app Option-none B) (lam y (apps Option-some B (app f y))) x)))))
+
+    (invoke theorem (symbol Option-map-id)
+      (quote ((A Sort) (v (El (app Option A)))))
+      (quote (Holds (apps Eq (app Option A) (apps Option-map A A (lam x x) v) v)))
+      (quote
+        ((intro A v)
+         (cases v)
+           (apply Option-map-none)
+           (intro a)
+           (exact (apps Option-map-some A A (lam x x) a)))))
+
+    (invoke theorem (symbol Option-map-comp)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (C Sort)
+         (f (Pi (x (El A)) (El B)))
+         (g (Pi (y (El B)) (El C)))
+         (v (El (app Option A)))))
+      (quote
+        (Holds (apps Eq (app Option C)
+          (apps Option-map B C g (apps Option-map A B f v))
+          (apps Option-map A C (lam x (app g (app f x))) v))))
+      (quote
+        ((intro A B C f g v)
+         (cases v)
+           (rw Option-map-none Option-map-none Option-map-none)
+           (rfl)
+           (intro a)
+           (rw Option-map-some Option-map-some)
+           (apply eq-symm)
+           (exact (apps Option-map-some A C (lam x (app g (app f x))) a)))))
+
+    ;; Use a default value only when the option is empty.
+    (invoke define (symbol Option-getD)
+      (quote ((A Sort) (v (El (app Option A))) (d (El A))))
+      (quote (El A))
+      (quote (apps Option-fold A A d (lam x x) v)))
+
+    (invoke theorem (symbol Option-getD-none)
+      (quote ((A Sort) (d (El A))))
+      (quote (Holds (apps Eq A (apps Option-getD A (app Option-none A) d) d)))
+      (quote ((intro A d) (simp Option-getD))))
+
+    (invoke theorem (symbol Option-getD-some)
+      (quote ((A Sort) (x (El A)) (d (El A))))
+      (quote (Holds (apps Eq A (apps Option-getD A (apps Option-some A x) d) x)))
+      (quote
+        ((intro A x d)
+         (exact (apps Option-fold-some A A d (lam y y) x)))))
+
+    (invoke theorem (symbol Option-none-not-some)
+      (quote
+        ((A Sort)
+         (y (El A))
+         (e (Holds (apps Eq (app Option A) (app Option-none A) (apps Option-some A y))))))
+      (quote (Holds False))
+      (quote
+        ((intro A y e)
+           (apply not-elim (apps Eq (app Option A) (app Option-none A) (apps Option-some A y)))
+             (apply Option-none-ne-Option-some)
+             (exact e))))))

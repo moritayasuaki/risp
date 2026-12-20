@@ -1,0 +1,140 @@
+;; PathWard's length test accepts one through 4096 entries.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol withinBounds)
+      (quote ((n (El Nat))))
+      (quote (El Bool))
+      (quote (apps bAnd (apps Nat-ltb Nat-zero n) (apps Nat-leb n Nat-4096))))
+
+    (invoke theorem (symbol withinBounds-iff)
+      (quote ((n (El Nat))))
+      (quote
+        (Holds (apps Iff (app IsTrue (app withinBounds n))
+          (apps And (apps Nat-lt Nat-zero n) (apps Nat-le n Nat-4096)))))
+      (quote
+        ((intro n)
+           (apply iff-trans _ (apps And
+             (app IsTrue (apps Nat-ltb Nat-zero n)) (app IsTrue (apps Nat-leb n Nat-4096))))
+             (exact (apps and-true-iff (apps Nat-ltb Nat-zero n) (apps Nat-leb n Nat-4096)))
+             (apply iff-and) (apply Nat-ltb-iff) (apply Nat-leb-iff))))
+
+    (invoke define (symbol Nat-pow2-zero)
+      (quote ())
+      (quote (Holds (apps Eq Nat (app Nat-pow2 Nat-zero) (app Nat-succ Nat-zero))))
+      (quote (apps Nat-fold-zero Nat (app Nat-succ Nat-zero) (lam n (apps Nat-add n n)))))
+
+    (invoke define (symbol Nat-pow2-succ)
+      (quote ())
+      (quote
+        (Pi (k (El Nat)) (Holds (apps Eq Nat (app Nat-pow2 (app Nat-succ k))
+          (apps Nat-add (app Nat-pow2 k) (app Nat-pow2 k))))))
+      (quote (apps Nat-fold-succ Nat (app Nat-succ Nat-zero) (lam n (apps Nat-add n n)))))
+
+    (invoke theorem (symbol Nat-zero-lt-succ)
+      (quote ((n (El Nat))))
+      (quote (Holds (apps Nat-lt Nat-zero (app Nat-succ n))))
+      (quote
+        ((intro n)
+           (apply iff-backward _ (apps Nat-le Nat-zero n))
+             (apply Nat-lt-succ-iff)
+             (apply Nat-zero-le))))
+
+    (invoke theorem (symbol Nat-double-positive)
+      (quote ((n (El Nat))))
+      (quote
+        (Holds (apps Imp (apps Nat-lt Nat-zero n)
+          (apps Nat-lt Nat-zero (apps Nat-add n n)))))
+      (quote
+        ((intro n) (cases n)
+           (rw Nat-zero-add) (apply imp-intro) (intro h) (exact h)
+           (intro k) (apply imp-intro) (intro h)
+           (rw Nat-succ-add) (apply Nat-zero-lt-succ))))
+
+    (invoke theorem (symbol Nat-pow2-positive)
+      (quote ((k (El Nat))))
+      (quote (Holds (apps Nat-lt Nat-zero (app Nat-pow2 k))))
+      (quote
+        ((intro k) (induction k)
+           (rw Nat-pow2-zero) (apply Nat-zero-lt-succ)
+           (intro n ih) (rw Nat-pow2-succ)
+           (apply imp-elim (apps Nat-lt Nat-zero (app Nat-pow2 n)))
+             (apply Nat-double-positive)
+             (exact ih))))
+
+    (invoke define (symbol Nat-4096-positive)
+      (quote ())
+      (quote (Holds (apps Nat-lt Nat-zero Nat-4096)))
+      (quote (app Nat-pow2-positive Nat-12)))
+
+    ;; A failed truth test always returns the other Boolean constructor.
+    (invoke theorem (symbol Bool-eq-false)
+      (quote ((b (El Bool))))
+      (quote
+        (Holds (apps Imp (app Not (app IsTrue b))
+          (apps Eq Bool b Bool-false))))
+      (quote
+        ((intro b) (cases b)
+           (apply imp-intro) (intro h) (rfl)
+           (apply imp-intro) (intro h)
+           (apply absurd (app IsTrue Bool-true)) (exact true-is-true) (exact h))))
+
+    (invoke theorem (symbol withinBounds-intro)
+      (quote
+        ((n (El Nat))
+         (pos (Holds (apps Nat-lt Nat-zero n)))
+         (le (Holds (apps Nat-le n Nat-4096)))))
+      (quote (Holds (app IsTrue (app withinBounds n))))
+      (quote
+        ((intro n pos le)
+           (apply iff-backward _ (apps And (apps Nat-lt Nat-zero n) (apps Nat-le n Nat-4096)))
+             (apply withinBounds-iff)
+             (apply and-intro) (exact pos) (exact le))))
+
+    (invoke theorem (symbol withinBounds-zero)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds Nat-zero) Bool-false)))
+      (quote
+        ((apply imp-elim (app Not (app IsTrue (app withinBounds Nat-zero))))
+           (apply Bool-eq-false)
+         (apply contrapose _ (apps Nat-lt Nat-zero Nat-zero))
+           (intro h)
+           (apply and-left _ (apps Nat-le Nat-zero Nat-4096))
+           (apply iff-forward (app IsTrue (app withinBounds Nat-zero)))
+             (apply withinBounds-iff)
+             (exact h)
+           (apply Nat-not-lt-zero))))
+
+    (invoke theorem (symbol withinBounds-one)
+      (quote ())
+      (quote (Holds (app IsTrue (app withinBounds (app Nat-succ Nat-zero)))))
+      (quote
+        ((apply withinBounds-intro)
+           (apply Nat-zero-lt-succ)
+           (exact Nat-4096-positive))))
+
+    (invoke theorem (symbol withinBounds-4096)
+      (quote ())
+      (quote (Holds (app IsTrue (app withinBounds Nat-4096))))
+      (quote
+        ((apply withinBounds-intro)
+           (exact Nat-4096-positive)
+           (apply Nat-le-refl))))
+
+    ;; The upper test on 4097 is the impossible assertion 4096 < 4096.
+    (invoke theorem (symbol withinBounds-4097)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app withinBounds (app Nat-succ Nat-4096)) Bool-false)))
+      (quote
+        ((apply imp-elim (app Not (app IsTrue (app withinBounds (app Nat-succ Nat-4096)))))
+           (apply Bool-eq-false)
+         (apply contrapose _ (apps Nat-le (app Nat-succ Nat-4096) Nat-4096))
+           (intro h)
+           (apply and-right (apps Nat-lt Nat-zero (app Nat-succ Nat-4096)))
+           (apply iff-forward (app IsTrue (app withinBounds (app Nat-succ Nat-4096))))
+             (apply withinBounds-iff)
+             (exact h)
+           (exact (app Nat-lt-irrefl Nat-4096)))))))

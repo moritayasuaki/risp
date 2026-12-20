@@ -1,0 +1,71 @@
+(import "fixtures.risp" replace-module-term stage-native-input)
+(import "../proof.risp" check-modular check-proofs proof-audit)
+(import "../examples/lookup.risp" sources)
+(import "fixtures/lookup.risp" (proof as lookup-fixture))
+(import "std/test" expect)
+
+;; Check the general proof and compute concrete results in the same signature.
+(def test-lookup-spec-sound () () (Result Unit)
+  (begin
+    (let-ok files (sources))
+    (let-ok fixture (lookup-fixture))
+    (let-ok report (proof-audit (list-push files fixture) #t #t))
+    (let-ok deps (from-checked (json-get report "lookup_spec_sound") "missing lookup_spec_sound"))
+    (let-ok names (list-fold (list String "List-lookup-sound" "lookup-empty"
+        "lookup-miss-then-hit" "lookup-invalid-first")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let entry (json-get report id))
+          (expect (field entry 0) (string-concat "missing proof " id))))))
+    (let rules (json-stringify deps))
+    (list-fold (list String "Bool-ind" "List-ind" "List-rec-cons" "List-prop-rec-cons"
+        "exists-intro" "exists-elim" "eq-subst" "_dFstInj")
+      (ok (unit)) (lambda ((prior (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (expect (string-contains rules (json-stringify (json-string id))) (string-concat rules "")))))))
+
+(def invert-canonicality () () Datum
+  (quote ((app targetCanonical (app val target))
+          (app bNot (app targetCanonical (app val target))))))
+
+;; Invert just the claimed canonicality of the returned slice. Membership,
+;; path equality and even equality of whole slices are insufficient.
+(def test-lookup-rejects-inverted-canonicality () () (Result Unit)
+  (begin
+    (let-ok originals (sources))
+    (let-ok files (replace-module-term "lf/library/tests/phase4.risp" "invert-canonicality"
+      "lf/library/examples/lookup.risp" originals))
+    (match-result (check-modular files)
+      (ok _ (err Unit "proved the returned target is noncanonical"))
+      (err why (expect (if (string-contains why "module lookup_spec_sound:")
+        (string-contains why "StaticError LF type mismatch") #f) why)))))
+
+(def missing-evidence () () Datum
+  (quote ((theorem bad (Pi (p Prop) (Pi (h (Holds p)) (Holds p)))
+            (by (intro p h) (have f False) (exact h) (exact h))))))
+
+(def shadowing () () Datum
+  (quote ((theorem bad (Pi (p Prop) (Pi (h (Holds p)) (Holds p)))
+            (by (intro p h) (have h p) (exact h) (exact h))))))
+
+(def missing-test () () Datum
+  (quote ((theorem bad (Pi (p Prop) (Pi (h (Holds p)) (Holds p)))
+            (by (intro p h) (by-cases))))))
+
+(def reject () ((name String) (message String)) (Result Unit)
+  (begin
+    (let-ok source (stage-native-input "lf/library/tests/phase4.risp" name))
+    (match-result (check-proofs (list (Pair String Json) (pair "bad.risp" source)))
+      (ok _ (err Unit "accepted an invalid tactic"))
+      (err why (expect (string-contains why message) why)))))
+
+(def test-have-checks-evidence () () (Result Unit)
+  (reject "missing-evidence" "StaticError LF type mismatch"))
+
+(def test-have-rejects-shadowing () () (Result Unit)
+  (reject "shadowing" "name already in scope h"))
+
+(def test-by-cases-needs-a-test () () (Result Unit)
+  (reject "missing-test" "by-cases expects a Boolean test"))

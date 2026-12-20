@@ -1,0 +1,31 @@
+;; Shared by proof bundles and staged rewrite plans. Construct syntax with
+;; Risp expressions, preserving array structure and escaping each leaf.
+(export literal tree-code)
+
+;; JSON and Risp share the escapes for quotes, slashes, tabs and newlines.
+;; For other controls JSON's escape grammar differs. Emit only hex digits
+;; and invert the two total round trips on this known UTF-8 string.
+(def literal () ((text String)) String
+  (begin
+    (let controls (regex-test "[\u{0}-\u{8}\u{b}\u{c}\u{e}-\u{1f}\u{7f}-\u{9f}]" text))
+    (if (field (field controls 1) 0)
+      (string-join (list String
+        "(begin (let raw (bytes-from-hex \"" (bytes-to-hex (bytes-from-utf8 text)) "\"))"
+        " (let decoded (bytes-to-utf8 (field (field raw 1) 0)))"
+        " (field (field decoded 1) 0))") "")
+      (json-stringify (json-string text)))))
+
+(def tree-code () ((node Json)) (Result String)
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (json-as-array node))
+      (let-ok parts (list-fold (field fields 1) (ok (list String))
+        (lambda ((prev (Result (List String))) (child Json)) (Result (List String))
+          (begin
+            (let-ok acc prev)
+            (let-ok part (tree-code child))
+            (ok (list-push acc part))))))
+      (ok (string-join (list String "(json-array (list Json" (string-join parts " ") "))") " ")))
+    (begin
+      (let-ok text (from-checked (json-as-string node) "expected a syntax token or array"))
+      (ok (string-join (list String "(json-string" (literal text) ")") " ")))))

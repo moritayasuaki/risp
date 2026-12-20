@@ -1,0 +1,78 @@
+(import "../proof.risp" check-proofs)
+(import "../examples/nested.risp" (proof as nested-example))
+(import "fixtures.risp" stage-native-input replace-term)
+(import "std/test" expect)
+
+(def nested-input () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/nested.risp" name))
+
+(def test-nested-fold-invariant () () (Result Unit)
+  (begin
+    (let-ok file (nested-example))
+    (check-proofs (list (Pair String Json) file))))
+
+(def wrong-ih () () Datum
+  (quote ((exact ih-tail) (exact ih-head))))
+
+(def test-nested-distinguishes-head-from-tail () () (Result Unit)
+  (begin
+    (let-ok file (nested-example))
+    (let-ok broken (replace-term "lf/library/tests/nested.risp" "wrong-ih" (field file 1)))
+    (match-result (check-proofs (list (Pair String Json) (pair "bad.risp" broken)))
+      (ok _ (err Unit "accepted the tree invariant for a sequence"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))
+
+(def sequence-type () () Datum
+  (quote ((inductive Seq (params A) (nil) (cons A Seq)))))
+
+;; Repeated fields share one sequence motive. The inner layer needs its
+;; own motive, and both cons cases get hypotheses for the head and tail.
+(def two-layers () () Datum
+  (quote
+    ((inductive Deep (node (Seq (Seq Deep)) (Seq (Seq Deep))))
+     (theorem all (Pi (t (El Deep)) (Holds True))
+       (by (intro t) (induction t (lam outer True) (lam inner True))
+         (intro xs ys left right) (exact right)
+         (exact true-intro) (intro x xs first rest) (exact first)
+         (exact true-intro) (intro y ys first rest) (exact rest))))))
+
+(def test-nested-two-layers-across-files () () (Result Unit)
+  (begin
+    (let-ok seq (nested-input "sequence-type"))
+    (let-ok deep (nested-input "two-layers"))
+    (check-proofs (list (Pair String Json) (pair "seq.risp" seq) (pair "deep.risp" deep)))))
+
+;; The container can be a parameterized record. Its fields can refer to
+;; separate members of the same mutual group, in either order.
+(def nested-pair () () Datum
+  (quote
+    ((structure Pair (params X Y) (left X) (right Y))
+     (mutual (params A)
+       (inductive Term (var A) (pair (Pair Env Term)))
+       (inductive Env (empty) (bind Term Env)))
+     (theorem all (Pi (A Sort) (Pi (e (El (app Env A))) (Holds True)))
+       (by (intro A e) (induction e (lam t True) (lam p True))
+         (intro a) (exact true-intro)
+         (intro p ih) (exact ih)
+         (exact true-intro)
+         (intro t tail ht htail) (exact ht)
+         (intro left right hl hr) (exact hr))))))
+
+(def test-nested-mutual () () (Result Unit)
+  (begin
+    (let-ok source (nested-input "nested-pair"))
+    (check-proofs (list (Pair String Json) (pair "both.risp" source)))))
+
+(def missing-motive () () Datum
+  (quote
+    ((inductive Seq (params A) (nil) (cons A Seq))
+     (inductive Rose (node (Seq Rose)))
+     (theorem omitted (Pi (t (El Rose)) (Holds True))
+       (by (intro t) (induction t))))))
+
+(def test-nested-needs-sequence-motive () () (Result Unit)
+  (begin
+    (let-ok source (nested-input "missing-motive"))
+    (match-result (check-proofs (list (Pair String Json) (pair "omitted.risp" source)))
+      (ok _ (err Unit "accepted a missing sequence predicate"))
+      (err why (expect (string-contains why "one predicate for each other datatype") why)))))

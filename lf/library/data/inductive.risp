@@ -1,0 +1,121 @@
+;; Normalize a single declaration or a mutual block to a list of members
+;; with the same parameters. The environment stores each earlier member's
+;; constructor template. An indexed family has no ordinary sort template.
+(import "../tactic/syntax.risp" atom head items tail unapply copy-map)
+(import "../tactic/match.risp" substitute)
+(import "parse.risp" parse-data distinct-names)
+(import "terms.risp" apps refs join-args)
+(import "nested.risp" nested-members)
+(import "group.risp" group-data)
+(import "finite.risp" finite-data nonrecursive)
+(import "record.risp" projections)
+(import "std/test" expect)
+(export ordinary-data arities)
+
+(def arities () ((env (Map Json))) (Map U32)
+  (list-fold (map-keys env) (map-empty U32)
+    (lambda ((out (Map U32)) (name String)) (Map U32)
+      (begin
+        (let member (items (map-get-or env name (json-null))))
+        (if (is-zero (list-len member)) out
+          (begin
+            (let sort (list-get-or member 1 (json-null)))
+            (map-put out name (list-len (tail (json-array (unapply sort)))))))))))
+
+(def member-name () ((decl Json)) String (atom (list-get-or (items decl) 1 (json-null))))
+
+(def mutual-decls () ((decl Json)) (Result (List Json))
+  (begin
+    (let entries (tail decl))
+    (let params (list-get-or entries 0 (json-null)))
+    (let generic (string-equal (head (list-get-or entries 0 (json-null))) "params"))
+    (let rows (if generic (tail (json-array entries)) entries))
+    (let-ok enough (expect (i64-gt (u32-to-i64 (list-len rows)) +1)
+      "mutual requires at least two inductive declarations"))
+    (list-fold rows (ok (list Json))
+      (lambda ((prior (Result (List Json))) (row Json)) (Result (List Json))
+        (begin
+          (let-ok result prior)
+          (let raw (json-as-array row))
+          (let xs (field raw 1))
+          (let-ok kind (expect (string-equal (atom (list-get-or xs 0 (json-null))) "inductive")
+            "mutual accepts only inductive declarations"))
+          (let tag (head (list-get-or xs 2 (json-null))))
+          (let-ok uniform (expect (if (string-equal tag "params") #f
+              (if (string-equal tag "indices") #f #t))
+            "mutual members share the group's params and cannot have indices"))
+          (let header (list Json (json-string "inductive") (list-get-or xs 1 (json-null)) params))
+          (let full (if generic (json-array (join-args header (tail (json-array (tail row))))) row))
+          (ok (list-push result full)))))))
+
+;; Replace a bare reference to any member by that sort applied to the
+;; uniform parameters, including occurrences inside earlier containers.
+(def member () ((name String) (params (List String)) (names (List String))
+    (ctors (List (Pair String (List (Pair String Json)))))) Json
+  (begin
+    (let args (refs params))
+    (let sort-args (items (json-array args)))
+    (let aliases (list-fold names (map-empty Json)
+      (lambda ((bs (Map Json)) (id String)) (Map Json)
+        (map-put bs (string-concat id "") (apps (json-string id) sort-args)))))
+    (let sort (map-get-or aliases name (json-null)))
+    (let prefix (string-concat name ""))
+    (let rows (list-map ctors (lambda ((c (Pair String (List (Pair String Json))))) Json
+      (begin
+        (let suffix (field c 0))
+        (let id (string-join (list String prefix (string-concat suffix "")) "-"))
+        (let fields (list-map (field c 1) (lambda ((f (Pair String Json))) Json
+          (substitute (field f 1) (copy-map (json-object aliases))))))
+        (json-array (list Json (apps (json-string id) args) (json-string suffix) (json-array fields)))))))
+    (json-array (list Json (json-string name) sort (json-array rows) (json-bool #t)))))
+
+(def keep () ((s String)) String s)
+
+(def ordinary-data () ((decl Json) (env (Map Json))) (Result (Pair (Map Json) (List Json)))
+  (begin
+    (let raw (json-as-array decl))
+    (let tag (atom (list-get-or (field raw 1) 0 (json-null))))
+    (let record (string-equal tag "structure"))
+    (let ordinal (map-len env))
+    (let-ok decls (if (string-equal tag "mutual") (mutual-decls decl) (ok (list Json decl))))
+    (let names (list-map decls (fn-val member-name)))
+    (let prior (list-fold (map-keys env) (map-empty Bool)
+      (lambda ((bs (Map Bool)) (s String)) (Map Bool) (map-put bs s #t))))
+    (let-ok distinct (distinct-names (list-map names (fn-val keep)) "sort" prior))
+    (let earlier (copy-map (json-object env)))
+    (let-ok group (list-fold decls (ok (pair (list String) (pair (list Json) (list Json))))
+      (lambda ((acc (Result (Pair (List String) (Pair (List Json) (List Json))))) (d Json))
+          (Result (Pair (List String) (Pair (List Json) (List Json))))
+        (begin
+          (let-ok previous acc)
+          (let xs (json-as-array d))
+          (let name (atom (list-get-or (field xs 1) 1 (json-null))))
+          ;; During parsing peer references, like self references, are bare.
+          (let self (string-concat name ""))
+          (let known (list-fold names (arities earlier)
+            (lambda ((m (Map U32)) (peer String)) (Map U32)
+              (if (string-equal self peer) m (map-put m peer 0)))))
+          (let-ok data (parse-data d known))
+          (let params (field data 0))
+          (let ctors (field data 1))
+          (let extra (if record
+            (begin
+              (let mk (list-get-or ctors 0 (pair "" (list (Pair String Json)))))
+              (projections (string-concat name "") (list-map params (fn-val keep)) (field mk 1)))
+            (list Json)))
+          (let row (member name (list-map params (fn-val keep)) (list-map names (fn-val keep)) ctors))
+          (ok (pair params (pair (list-push (field (field previous 1) 0) row) extra)))))))
+    (let members (field (field group 1) 0))
+    (let next (list-fold members (copy-map (json-object env))
+      (lambda ((table (Map Json)) (row Json)) (Map Json)
+        (begin
+          (let raw (json-as-array row))
+          (map-put table (atom (list-get-or (field raw 1) 0 (json-null))) row)))))
+    (let-ok expanded (nested-members (items (json-array members)) env))
+    (let params (field group 0))
+    (let simple (nonrecursive (items (json-array expanded))))
+    (let signatures (group-data (list-map params (fn-val keep)) expanded))
+    (let rules (if simple
+      (finite-data params (list-get-or members 0 (json-null)) ordinal signatures)
+      signatures))
+    (ok (pair next (join-args rules (field (field group 1) 1))))))

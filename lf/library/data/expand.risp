@@ -1,0 +1,76 @@
+;; Expand data declarations in source order, sharing templates across files.
+(import "../tactic/syntax.risp" atom head tail items unapply telescope copy-map)
+(import "inductive.risp" ordinary-data arities)
+(import "indexed.risp" indexed-data)
+(import "terms.risp" join-args)
+(import "cases.risp" cases-principle)
+(import "std/test" expect)
+(export expand-data)
+
+;; Only induction principles conclude in an application of a motive.
+(def with-cases () ((decls (List Json))) (List Json)
+  (list-fold decls (list Json) (lambda ((out (List Json)) (decl Json)) (List Json)
+    (begin
+      (let raw (json-as-array decl))
+      (let row (field raw 1))
+      (let name (atom (list-get-or row 1 (json-null))))
+      (let suffix (match-result (regex-test "-ind$" name) (ok found found) (err _ #f)))
+      (let induction (if suffix
+        (begin
+          (let split (telescope (list-get-or row 2 (json-null)) (list Json)))
+          (let result (items (field split 1)))
+          (let motive (head (json-array (unapply (list-get-or result 1 (json-null))))))
+          (string-equal (list-get-or (string-split motive "_dP") 0 "?") ""))
+        #f))
+      (if induction (list-push (list-push out decl) (cases-principle (json-array row)))
+        (list-push out decl))))))
+
+(def lower () ((decl Json) (sorts (Map Json))) (Result (Pair (Map Json) (List Json)))
+  (begin
+    (let raw (json-as-array decl))
+    (let parts (field raw 1))
+    (let tag (atom (list-get-or parts 0 (json-null))))
+    (let inductive (string-equal tag "inductive"))
+    (let data (if inductive #t (if (string-equal tag "structure") #t (string-equal tag "mutual"))))
+    (if data
+      (begin
+        (let i (if (string-equal (head (list-get-or parts 2 (json-null))) "params") 3 2))
+        (if (if inductive (string-equal (head (list-get-or parts i (json-null))) "indices") #f)
+          (begin
+            (let name (atom (list-get-or parts 1 (json-null))))
+            (let-ok fresh (expect (if (map-has sorts name) #f #t) (string-concat "duplicate sort " name)))
+            (let-ok rules (indexed-data decl (arities (copy-map (json-object sorts)))))
+            (ok (pair (map-put sorts name (json-null)) (with-cases rules))))
+          (begin
+            (let-ok ordinary (ordinary-data decl sorts))
+            (ok (pair (field ordinary 0) (with-cases (field ordinary 1)))))))
+      (ok (pair sorts (list Json decl))))))
+
+(def expand-data () ((forms (List Json)) (sorts (Map Json))) (Result (Pair (Map Json) (List Json)))
+  (begin
+    (let-mut known sorts)
+    (let-mut output (list Json))
+    (let-mut problem "")
+    (for-each form forms
+      (begin
+        (let raw (json-as-array form))
+        (if (string-equal (atom (list-get-or (field raw 1) 0 (json-null))) "lf")
+          (begin
+            (let-mut block (list Json (json-string "lf")))
+            (for-each decl (tail form)
+              (if (string-equal problem "")
+                (match-result (lower decl known)
+                  (ok next (begin
+                    (assign-root known (field next 0))
+                    (assign-root block (join-args block (field next 1)))
+                    (unit)))
+                  (err why (begin
+                    (assign-root known (map-empty Json))
+                    (assign-root problem why)
+                    (unit))))
+                (unit)))
+            (assign-root output (list-push output (json-array block)))
+            (unit))
+          (begin (assign-root output (list-push output form)) (unit)))))
+    (if (string-equal problem "") (ok (pair known output))
+      (err (Pair (Map Json) (List Json)) problem))))

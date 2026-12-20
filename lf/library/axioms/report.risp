@@ -1,0 +1,92 @@
+;; Inspect expanded LF independently of the checker. Match the complete
+;; rule declaration so an unrelated rule with the same name stays separate.
+(import "../tactic/syntax.risp" atom items copy-map)
+(import "../audit.risp" declarations inventory)
+(import "../tree.risp" same-node)
+(import "../stage.risp" stage-foundation)
+(import "../sources.risp" joined-sources)
+(import "../standard.risp" standard-bases)
+(import "../axioms.risp" assume-classical assume-quotients assume-propext assume-funext assume-choice)
+(export native-assumptions)
+
+;; The report stages reference declarations for comparison only. None of
+;; these signatures is appended to the source being inspected.
+(def postulates () () (List (Pair String (Fn () (Result (Pair String Json)))))
+  (list (Pair String (Fn () (Result (Pair String Json))))
+    (pair "classical" (fn-val assume-classical))
+    (pair "quotients" (fn-val assume-quotients))
+    (pair "propext" (fn-val assume-propext))
+    (pair "funext" (fn-val assume-funext))
+    (pair "choice" (fn-val assume-choice))))
+
+(def register () ((known (Map (Pair String Json))) (label String) (source (List Json)))
+    (Result (Map (Pair String Json)))
+  (begin
+    (let-ok rows (declarations source))
+    (ok (list-fold rows known
+      (lambda ((acc (Map (Pair String Json))) (row Json)) (Map (Pair String Json))
+        (begin
+          (let fields (items row))
+          (if (string-equal (atom (list-get-or fields 0 (json-null))) "rule")
+            (map-put acc (atom (list-get-or fields 1 (json-null)))
+              (pair (string-concat label "") (json-array fields)))
+            acc)))))))
+
+(def signature () () (Result (Map (Pair String Json)))
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let-ok core (register (map-empty (Pair String Json)) "core" (field fixed 1)))
+    (let-ok bases (standard-bases))
+    (let-ok standard (register core "standard" (joined-sources bases)))
+    (list-fold (postulates) (ok standard)
+      (lambda ((prior (Result (Map (Pair String Json))))
+          (entry (Pair String (Fn () (Result (Pair String Json))))))
+          (Result (Map (Pair String Json)))
+        (begin
+          (let-ok known prior)
+          (let-ok file (invoke (field entry 1)))
+          (register known (field entry 0) (list Json (field file 1))))))))
+
+(def native-assumptions () ((source (List Json))) (Result Json)
+  (begin
+    (let-ok rows (declarations source))
+    (let-ok groups (signature))
+    (let-mut owners (map-empty String))
+    (let-mut rules-by-name (map-empty Json))
+    (for-each row (items (json-array rows))
+      (begin
+        (let fields (items row))
+        (if (string-equal (atom (list-get-or fields 0 (json-null))) "rule")
+          (begin
+            (let name (atom (list-get-or fields 1 (json-null))))
+            (let expected (map-get-or groups name (pair "" (json-null))))
+            (let group (if (same-node (json-array fields) (field expected 1)) (field expected 0) "other"))
+            (assign-root owners (map-put owners (string-concat name "") (string-concat group "")))
+            (assign-root rules-by-name (map-put rules-by-name name (json-string group)))
+            (unit))
+          (unit))))
+    (let deps (copy-map (inventory rows)))
+    (let output (map-put (map-empty Json) "rules" (json-object rules-by-name)))
+    (let labels (list-fold (postulates) (list String "core" "standard" "other")
+      (lambda ((xs (List String)) (entry (Pair String (Fn () (Result (Pair String Json))))))
+        (List String) (list-push xs (field entry 0)))))
+    (let-mut proofs (map-empty Json))
+    (for-each name (map-keys deps)
+      (begin
+        (let-mut buckets (map-empty (List Json)))
+        (for-each rule (items (map-get-or deps name (json-null)))
+          (begin
+            (let id (atom rule))
+            (let group (map-get-or owners id "other"))
+            (let bucket (map-get-or buckets group (list Json)))
+            (assign-root buckets (map-put buckets group (list-push bucket (json-string id))))
+            (unit)))
+        (let by-group buckets)
+        (let groups (list-fold labels (map-empty Json)
+          (lambda ((acc (Map Json)) (group String)) (Map Json)
+            (begin
+              (let members (map-get-or by-group group (list Json)))
+              (map-put acc group (json-array members))))))
+        (assign-root proofs (map-put proofs name (json-object groups)))
+        (unit)))
+    (ok (json-object (map-put output "theorems" (json-object proofs))))))

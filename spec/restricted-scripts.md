@@ -41,22 +41,26 @@ The file backend supports macOS and Linux on x86, x86-64 and AArch64. File grant
 
 ## Check a property of a function
 
-A person or an AI can write a theorem in risp's LF syntax. Keep an independent contract when changing the implementation. Run the following from the repository root.
+Keep an independent contract when changing the implementation. Each example below imports the proof library, stages a theorem and passes it to the native `prove` command. Run these trusted contract scripts from the repository root. The checker inspects the target program without running it.
 
 ```sh
-target/debug/risp prove lf/write-text.risp lf/write-text.lf
-target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf
-target/debug/risp prove lf/file-write.risp lf/file-write.lf
-target/debug/risp prove lf/word-property.risp lf/word-contract.lf
-target/debug/risp prove --json lf/word-property.risp lf/word-contract.lf
+target/debug/risp lf/contracts/write-text.risp
+target/debug/risp lf/contracts/writer-factory.risp
+target/debug/risp lf/contracts/file-write.risp
+target/debug/risp lf/contracts/word-contract.risp
+target/debug/risp lf/contracts/word-contract.risp --json lf/word-property.risp
 ```
 
-`WritesText (file-writer save)` checks that the public `save` function issues one write request using its first argument as the path and its second as the text. The reply comes from the host. The proof rule inspects the direct function body and rejects a swapped argument, a hard-coded destination or a preceding effect. The contract itself grants no authority to perform the write. [Risp function](../lf/write-text.risp) · [Independent file contract](../lf/write-text.lf)
+Each script has a default program. Pass another file path to check a different implementation of the same public function. Put `--json` before that path for a machine-readable verdict. To inspect the generated contract without checking the program, use `--emit` alone.
 
-`LogsThenWritesCaptured (writer-factory writer)` checks an operation split across two calls. Creating the writer requests one log to stderr. If that succeeds, each invocation of the returned callback requests one write of its argument to that writer's captured path. With a `--write-once` grant the host can deny a subsequent invocation. [Factory contract](../lf/writer-factory.lf) · [LF walkthrough](risp-kernel-spec.md#prove-what-a-returned-writer-does)
+The scripts use `target/debug/risp` for staging and proof checking by default. With an installed interpreter, run `RISP=risp risp lf/contracts/write-text.risp`. For a specification already in plain LF, run `risp prove PROGRAM CONTRACT.lf`.
 
-Use `WritesFile` to state your own destination and contents. For example, `(WritesFile (write-target writer) (arg 0) (arg 1))` describes the captured path and the callback's text. `(by-write writer)` checks this for every path and text. You can also describe file names and contents computed with string concatenation. [Examples](../lf/file-write.lf) · [Argument numbering and supported bodies](risp-kernel-spec.md#specify-the-destination-and-contents-of-a-write)
+`WritesText (file-writer save)` checks that the public `save` function issues one write request using its first argument as the path and its second as the text. The reply comes from the host. The proof rule inspects the direct function body and rejects a swapped argument, a hard-coded destination or a preceding effect. The contract itself grants no authority to perform the write. [Risp function](../lf/write-text.risp) · [Independent file contract](../lf/contracts/write-text.risp)
 
-`WordAffine (core twice-plus-one) 2 1` says the named function returns `2*x + 1` for **every** 32-bit unsigned input, with wrapping arithmetic. The proof `(by-affine twice-plus-one)` inspects the checked function body. Changing its constant from 1 to 2 invalidates the claim. This rule covers a single owned word argument, constants and addition. [Function](../lf/word-property.risp) · [Contract](../lf/word-contract.lf) · [LF specification](risp-kernel-spec.md#s23)
+`LogsThenWritesCaptured (writer-factory writer)` checks an operation split across two calls. Creating the writer requests one log to stderr. If that succeeds, each invocation of the returned callback requests one write of its argument to that writer's captured path. With a `--write-once` grant the host can deny a subsequent invocation. [Factory contract](../lf/contracts/writer-factory.risp) · [LF walkthrough](risp-kernel-spec.md#prove-what-a-returned-writer-does)
+
+Use `WritesFile` to state your own destination and contents. For example, `(WritesFile (write-target writer) (arg 0) (arg 1))` describes the captured path and the callback's text. `(by-write writer)` checks this for every path and text. You can also describe file names and contents computed with string concatenation. [Examples](../lf/contracts/file-write.risp) · [Argument numbering and supported bodies](risp-kernel-spec.md#specify-the-destination-and-contents-of-a-write)
+
+`WordAffine (core twice-plus-one) 2 1` says the named function returns `2*x + 1` for **every** 32-bit unsigned input, with wrapping arithmetic. The proof `(by-affine twice-plus-one)` inspects the checked function body. Changing its constant from 1 to 2 invalidates the claim. This rule covers a single owned word argument, constants and addition. [Function](../lf/word-property.risp) · [Contract](../lf/contracts/word-contract.risp) · [LF specification](risp-kernel-spec.md#s23)
 
 The host property has a separate Lean proof. In the model a denied request preserves device contents, and arbitrary continuations, including callbacks, preserve all ungranted file entries. The source-backed `checked_writer` theorem creates the existing risp writer and invokes its callback. Given stderr and destination grants and no external fault, both modeled engines write the exact UTF-8 payload and preserve every ungranted sibling. OS-level tests exercise real files, links and file replacements. [Writer source](../examples/factory-io.risp) · [Host proof](../compiler/lean/RestrictedIO.lean) · [Verification scope](verification.md#scope-of-the-safety-claims)

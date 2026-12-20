@@ -1,0 +1,18 @@
+;; All child processes, including the staged tactic and LF replay, use
+;; the same selected interpreter. No compiler or package installation.
+(import "std/test" expect)
+(export risp-path risp-output)
+
+(def risp-path () () String
+  (begin
+    (let setting (env-get "RISP"))
+    (let bin (field setting 1))
+    (if (string-equal bin "") "target/debug/risp" bin)))
+
+(def risp-output () ((command (List String)) (source String) (message String)) (Result String)
+  (begin
+    (let-ok process (try-pipeline-bytes (list (List String) command) (bytes-from-utf8 source)))
+    (let-ok output (bytes-to-utf8 (field process 1)))
+    (let-ok ran (expect (is-zero (list-get-or (field process 0) 0 1))
+      (string-join (list String message (string-concat output "")) " ")))
+    (ok output)))

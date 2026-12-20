@@ -1,0 +1,61 @@
+;; The bootstrap reader represents an atom as its original token spelling
+;; and a list as a JSON array. Never splice unparsed text into an LF term.
+(export atom items render reference-key head tail copy-map apply-term unapply telescope)
+
+(def atom () ((node Json)) String
+  (begin (let text (json-as-string node)) (field text 1)))
+
+(def items () ((node Json)) (List Json)
+  (begin (let array (json-as-array node)) (field array 1)))
+
+(def copy-map () ((obj Json)) (Map Json)
+  (begin (let fields (json-as-object obj)) (field fields 1)))
+
+(def head () ((node Json)) String
+  (begin (let fields (items node)) (atom (list-get-or fields 0 (json-null)))))
+
+(def tail () ((node Json)) (List Json)
+  (begin
+    (let-mut first #t)
+    (let-mut result (list Json))
+    (for-each child (items node)
+      (if first (begin (assign-root first #f) (unit))
+        (begin (assign-root result (list-push result child)) (unit))))
+    result))
+
+;; Keep simple identifiers readable in contexts. Compound references
+;; have canonical JSON keys distinct from every valid identifier.
+(def reference-key () ((node Json)) String
+  (if (string-equal (json-kind node) "string") (atom node) (json-stringify node)))
+
+;; Human-readable terms for diagnostics. Declaration encoding is confined
+;; to the native checker interface.
+(def render () ((node Json)) String
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (items node))
+      (string-join (list String "(" (string-join (list-map fields (fn-val render)) " ") ")") ""))
+    (atom node)))
+
+(def apply-term () ((f Json) (arg Json)) Json
+  (json-array (list Json (json-string "app") f arg)))
+
+;; Flatten an LF application into its head followed by its arguments.
+(def unapply () ((term Json)) (List Json)
+  (begin
+    (let array (json-as-array term))
+    (let xs (field array 1))
+    (if (if (i64-equal (u32-to-i64 (list-len xs)) +3)
+          (string-equal (atom (list-get-or xs 0 (json-null))) "app") #f)
+      (list-push (unapply (list-get-or xs 1 (json-null))) (list-get-or xs 2 (json-null)))
+      (list Json term))))
+
+;; Separate the ordered Pi binders of a rule from its conclusion.
+(def telescope () ((ty Json) (params (List Json))) (Pair (List Json) Json)
+  (begin
+    (let parts (json-as-array ty))
+    (let fields (field parts 1))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "Pi")
+      (telescope (list-get-or fields 2 (json-null))
+        (list-push params (list-get-or fields 1 (json-null))))
+      (pair params ty))))

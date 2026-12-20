@@ -1,0 +1,107 @@
+(import "../proof.risp" check-proofs)
+(import "../examples/mutual.risp" (proof as mutual-example))
+(import "fixtures.risp" stage-native-input replace-term)
+(import "std/test" expect)
+
+(def mutual-input () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/mutual.risp" name))
+
+(def check-mutual () ((source Json)) (Result Unit)
+  (check-proofs (list (Pair String Json) (pair "mutual.risp" source))))
+
+(def rejected () ((source Json) (reason String)) (Result Unit)
+  (match-result (check-mutual source)
+    (ok _ (err Unit (string-concat "unexpected acceptance, expected " reason)))
+    (err why (expect (string-contains why reason) why))))
+
+(def test-mutual-copy () () (Result Unit)
+  (begin
+    (let-ok file (mutual-example))
+    (check-proofs (list (Pair String Json) file))))
+
+(def wrong-ih () () Datum
+  (quote ((exact ih-tail) (exact ih-head))))
+
+(def test-mutual-hypotheses-have-distinct-sorts () () (Result Unit)
+  (begin
+    (let-ok file (mutual-example))
+    (let-ok broken (replace-term "lf/library/tests/mutual.risp" "wrong-ih" (field file 1)))
+    (rejected broken "StaticError LF type mismatch")))
+
+(def reject-fixture () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok source (mutual-input name))
+    (rejected source reason)))
+
+(def parity () () Datum
+  (quote (mutual (inductive Even (zero) (next Odd)) (inductive Odd (next Even)))))
+
+;; Induction on the second member must still take the Even cases first.
+(def odd-induction () () Datum
+  (cons (parity)
+    (quote
+      ((theorem odd-property
+         (Pi (P Prop) (Pi (Q Prop) (Pi (base (Holds P))
+           (Pi (to-even (Pi (hq (Holds Q)) (Holds P)))
+           (Pi (to-odd (Pi (hp (Holds P)) (Holds Q)))
+           (Pi (n (El Odd)) (Holds Q)))))))
+         (by (intro P Q base to-even to-odd n) (induction n (lam e P))
+           (exact base)
+           (intro o ih-o) (exact (app to-even ih-o))
+           (intro e ih-e) (exact (app to-odd ih-e))))))))
+
+(def test-mutual-induction-on-second-member () () (Result Unit)
+  (begin
+    (let-ok source (mutual-input "odd-induction"))
+    (check-mutual source)))
+
+(def incomplete-induction () () Datum
+  (cons (parity)
+    (quote
+      ((theorem incomplete (Pi (e (El Even)) (Holds True))
+         (by (intro e) (induction e (lam o True))
+           (exact true-intro)
+           (intro o ih) (exact ih)))))))
+
+(def test-mutual-needs-other-cases () () (Result Unit)
+  (reject-fixture "incomplete-induction" "unsolved goal"))
+
+(def negative-occurrence () () Datum
+  (quote
+    ((mutual
+       (inductive T (bad (Pi (x (El U)) (El T))))
+       (inductive U (wrap T))))))
+
+(def test-mutual-disallows-negative-occurrence () () (Result Unit)
+  (reject-fixture "negative-occurrence" "Pi"))
+
+(def forward-reference () () Datum
+  (quote
+    ((mutual (inductive T (node U Later)) (inductive U (wrap T)))
+     (inductive Later (later)))))
+
+(def test-mutual-forward-reference-outside-group () () (Result Unit)
+  (reject-fixture "forward-reference" "Later"))
+
+(def singleton-group () () Datum
+  (quote ((mutual (inductive T (ctor))))))
+
+(def duplicate-member () () Datum
+  (quote ((mutual (inductive T (a)) (inductive T (b))))))
+
+(def record-member () () Datum
+  (quote ((mutual (inductive T (a)) (structure S (x T))))))
+
+(def local-parameters () () Datum
+  (quote ((mutual (inductive T (params A) (a A)) (inductive U (b))))))
+
+(def indexed-member () () Datum
+  (quote ((mutual (inductive T (a)) (inductive U (indices (n T)) (b (result T-a)))))))
+
+(def test-mutual-members-share-parameters () () (Result Unit)
+  (begin
+    (let-ok a (reject-fixture "singleton-group" "at least two"))
+    (let-ok b (reject-fixture "duplicate-member" "duplicate sort"))
+    (let-ok c (reject-fixture "record-member" "only inductive"))
+    (let-ok d (reject-fixture "local-parameters" "share the group's params"))
+    (reject-fixture "indexed-member" "cannot have indices")))

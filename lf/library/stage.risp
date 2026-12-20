@@ -1,0 +1,87 @@
+;; Run only trusted Risp programs here. Check their declarations with the
+;; same proof library as imported declarations.
+(import "binary.risp" risp-path risp-output)
+(import "staged/code.risp" literal tree-code)
+(import "staged/datum.risp" foundation-source module-source)
+(export stage-foundation stage-theorems stage-definitions stage-inductives stage-datatypes
+        stage-universes stage-signature library-template stage-library)
+
+;; A staged program cannot import ordinary definitions. Specialize the
+;; constructors first, then pass them to the imported module. Its main
+;; entry point is never run. Both the residual and client stay in memory.
+(def collect () ((path String) (producer String) (result String) (call String)) (Result String)
+  (begin
+    (let-ok constructors (risp-output (list String (risp-path) "residual"
+      "lf/library/staged/constructors.risp") "" "could not stage proof constructors"))
+    (let program (string-join (list String
+      "(import" (json-stringify (json-string (string-concat path ""))) producer ")" constructors
+      "(def collect () ()" result call ")") " "))
+    (risp-output (list String (risp-path) "run" "-" "collect")
+      program (string-concat "could not load proofs from " path))))
+
+;; Only this fixed import graph contributes core rules.
+(def stage-foundation () () (Result (Pair (List (Pair String Json)) (List Json)))
+  (begin
+    (let-ok output (collect "lf/library/foundation.risp" "foundation"
+      "(List (List (Result Datum)))" "(foundation (fn-val make-definition))"))
+    (foundation-source output)))
+
+(def stage-module () ((path String) (producer String) (call String) (role String))
+    (Result (Pair String Json))
+  (begin
+    (let-ok output (collect (string-concat path "") producer "(List (Result Datum))" call))
+    (match-result (module-source output role)
+      (ok block (ok (pair path block)))
+      (err why (err (Pair String Json) (string-concat (string-concat path " ") why))))))
+
+;; The client constructor accepts theorems only, regardless of filename.
+(def stage-theorems () ((path String)) (Result (Pair String Json))
+  (stage-module path "theorems" "(theorems (fn-val make-theorem))" "theorem"))
+
+(def stage-definitions () ((path String)) (Result (Pair String Json))
+  (stage-module path "declarations"
+    "(declarations (fn-val make-definition) (fn-val make-theorem))" "theorem"))
+
+(def stage-inductives () ((path String)) (Result (Pair String Json))
+  (stage-module path "declarations"
+    "(declarations (fn-val make-definition) (fn-val make-theorem))" "inductive"))
+
+;; Native structures and mutual groups use the existing data elaborator.
+;; This loader cannot supply primitive rules or families.
+(def stage-datatypes () ((path String)) (Result (Pair String Json))
+  (stage-module path "declarations"
+    "(declarations (fn-val make-definition) (fn-val make-theorem))" "data"))
+
+(def stage-universes () ((path String)) (Result (Pair String Json))
+  (stage-module path "declarations" "(declarations (fn-val make-universe))" "universe"))
+
+;; Returning rule syntax does not authorize it. Only library-base chooses
+;; the fixed signatures, and proof-source guards every additional source.
+(def stage-signature () ((path String)) (Result (Pair String Json))
+  (stage-module path "declarations" "(declarations (fn-val make-rule))" "signature"))
+
+;; Each splice captures one complete named block, in dependency order.
+(def library-template () ((files (List (Pair String Json)))) (Result String)
+  (begin
+    (let-ok fragments (list-fold files (ok (list String))
+      (lambda ((prev (Result (List String))) (file (Pair String Json))) (Result (List String))
+        (begin
+          (let-ok acc prev)
+          (let-ok block (tree-code (field file 1)))
+          (ok (list-push acc (string-join (list String
+            "(splice () (Pair String Json) (code () (Pair String Json) (pair"
+            (literal (field file 0)) block ")))") " ")))))))
+    (ok (string-join (list String
+      "(staged 1 (base) (emit proofs () (List (Pair String Json))"
+      "(code () (List (Pair String Json)) (list (Pair String Json)"
+      (string-join fragments "\n") "))))") "\n"))))
+
+;; Only ordinary definitions can be imported. Specialize in memory and
+;; export the public function, leaving stage helpers private. This packs
+;; sources for import. It confers no authority on their declarations.
+(def stage-library () ((files (List (Pair String Json)))) (Result String)
+  (begin
+    (let-ok template (library-template files))
+    (let-ok module (risp-output (list String (risp-path) "residual" "-")
+      template "could not stage the proof library"))
+    (ok (string-concat "(export proofs)\n" module))))

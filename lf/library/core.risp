@@ -1,0 +1,40 @@
+;; The four families and four implication proofs require no assumed rules.
+;; Each binder introduces a Pi in the type and a lam in the proof term.
+(export core)
+
+(def core () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (family Prop type)))
+    (ok (quote (family Holds (Pi (p Prop) type))))
+    (ok (quote (family Sort type)))
+    (ok (quote (family El (Pi (A Sort) type))))
+
+    (invoke define (symbol imp-id)
+      (quote ((p Prop) (hp (Holds p))))
+      (quote (Holds p))
+      (quote hp))
+
+    (invoke define (symbol imp-const)
+      (quote ((p Prop) (q Prop) (hp (Holds p)) (hq (Holds q))))
+      (quote (Holds p))
+      (quote hp))
+
+    ;; Compose proofs of p -> q and q -> r.
+    (invoke define (symbol imp-trans)
+      (quote ((p Prop) (q Prop) (r Prop)
+              (f (Pi (hp (Holds p)) (Holds q)))
+              (g (Pi (hq (Holds q)) (Holds r)))
+              (hp (Holds p))))
+      (quote (Holds r))
+      (quote (app g (app f hp))))
+
+    ;; If P implies Q pointwise and P holds everywhere, so does Q.
+    (invoke define (symbol forall-map)
+      (quote ((A Sort)
+              (P (Pi (x (El A)) Prop))
+              (Q (Pi (x (El A)) Prop))
+              (step (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds (app Q x)))))
+              (all (Pi (x (El A)) (Holds (app P x))))
+              (x (El A))))
+      (quote (Holds (app Q x)))
+      (quote (app (app step x) (app all x))))))

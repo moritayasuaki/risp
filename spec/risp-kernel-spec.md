@@ -1257,13 +1257,13 @@ Run `risp check lf/word-property.risp` from the checkout. The checker reads the 
 
 The reflected body may contain its single word parameter, word literals, and nested binary `add`. The argument has coefficients `(1,0)`, a constant `k` has `(0,k)`, and addition combines coefficients and offsets modulo 2³². The restricted grammar ensures termination and excludes host effects. Programs with calls, conditionals, or mutable local state require another proof method. For example, `by-run` can check an eligible function at a particular input.
 
-Keep a specification in a separate file when someone else supplies the implementation. Running the following command prints `Proved (output-is-twice-input-plus-one)`.
+Keep the specification in a separate module when someone else supplies the implementation. The [word contract](../lf/contracts/word-contract.risp) stages the theorem and passes it to `risp prove` together with the path to the implementation. Running the following command from the repository root prints `Proved (output-is-twice-input-plus-one)`.
 
 ```sh
-risp prove lf/word-property.risp lf/word-contract.lf
+target/debug/risp lf/contracts/word-contract.risp
 ```
 
-The contract has its own LF signature and resolves `core` names against the program's public functions. It must contain at least one theorem. It can declare families and proved lemmas, and an explicit `Pi` binder may express a conditional theorem. A bare `rule` in a contract is rejected because it introduces an assumption. Removing inline proofs or adding assumed rules in the implementation cannot discharge the separate contract. Use `risp prove --json PROGRAM CONTRACT.lf` to get a list of checked theorem names on success or a structured diagnostic on failure. [Independent contract](../lf/word-contract.lf)
+The contract has its own LF signature and resolves `core` names against the program's public functions. It must contain at least one theorem. It can declare families and proved lemmas, and an explicit `Pi` binder may express a conditional theorem. A bare `rule` in a contract is rejected because it introduces an assumption. Removing inline proofs or adding assumed rules in the implementation cannot discharge the separate contract. To see the generated LF, run `target/debug/risp lf/contracts/word-contract.risp --emit`. A saved copy can be checked with `risp prove --json PROGRAM CONTRACT.lf` to get the theorem names on success or a structured diagnostic on failure.
 
 #### Prove which data a function requests to write
 
@@ -1275,13 +1275,13 @@ The contract has its own LF signature and resolves `core` names against the prog
       (by-write-file save)))
 ```
 
-Run `risp prove lf/write-text.risp lf/write-text.lf` to check this claim from a separate specification. For all pairs of strings, the function issues one text-write request with the first argument as its destination and the second as its contents. The host determines whether the write succeeds or fails. Under the restricted host, the denied request preserves the protected files. Changing the body to `(write-file text path)` keeps the same effect row and causes the proof to fail. [Writer](../lf/write-text.risp) · [Independent contract](../lf/write-text.lf) · [Lean semantics](../lf/LFWriteContract.lean)
+Run `target/debug/risp lf/contracts/write-text.risp` to check this claim from a separate specification. For all pairs of strings, the function issues one text-write request with the first argument as its destination and the second as its contents. The host determines whether the write succeeds or fails. Under the restricted host, the denied request preserves the protected files. Changing the body to `(write-file text path)` keeps the same effect row and causes the proof to fail. [Writer](../lf/write-text.risp) · [Independent contract](../lf/contracts/write-text.risp) · [Lean semantics](../lf/LFWriteContract.lean)
 
 The protected family `WritesText` takes one `FileWriter`. Its `file-writer` index identifies a public, monomorphic function with two immutable owned `String` parameters and result `Unit`. The proof form checks that its entire body is a single `write-file` on the two resolved parameter bindings in order. Calls through helpers, conditional writes and additional logging fall outside this rule.
 
 #### Prove what a returned writer does
 
-The `writer` function in `examples/factory-io.risp` takes a path, logs `"opening"` and returns a callback. Keep this LF theorem in a separate file to check both stages against the actual definition.
+The `writer` function in `examples/factory-io.risp` takes a path, logs `"opening"` and returns a callback. The separate contract module produces this LF theorem to check both stages against the actual definition.
 
 ```lisp
 (lf
@@ -1291,16 +1291,16 @@ The `writer` function in `examples/factory-io.risp` takes a path, logs `"opening
 ```
 
 ```sh
-target/debug/risp prove examples/factory-io.risp lf/writer-factory.lf
+target/debug/risp lf/contracts/writer-factory.risp examples/factory-io.risp
 ```
 
-For every path, creating the callback issues exactly one `eprint` request with the source's string literal. A successful log returns the callback with that path in its environment. For every supplied text, invoking that same callback issues exactly one `write-file` request with the captured path as destination and the text as contents. A successful write returns `Unit`. Discarding the callback skips the write. A failed log yields no callback. Both the interpreter and compiled I/O model preserve this order, including on host errors. Checking the proof itself performs no program I/O. [Function](../examples/factory-io.risp) · [Runnable contract](../lf/writer-factory.lf)
+For every path, creating the callback issues exactly one `eprint` request with the source's string literal. A successful log returns the callback with that path in its environment. For every supplied text, invoking that same callback issues exactly one `write-file` request with the captured path as destination and the text as contents. A successful write returns `Unit`. Discarding the callback skips the write. A failed log yields no callback. Both the interpreter and compiled I/O model preserve this order, including on host errors. Checking the proof itself performs no program I/O. [Function](../examples/factory-io.risp) · [Runnable contract](../lf/contracts/writer-factory.risp)
 
 The factory must be public and monomorphic, with one immutable owned `String` parameter and result `(Fn (String) Unit)`. The proof rule recognizes a literal stderr log followed by a returned lambda that captures the parameter and directly writes its own string argument there. Renaming either parameter preserves the proof. Swapping path and text, substituting a constant path or logging again at invocation invalidates it. Changing the log literal alone preserves the claim. The host still decides whether each request succeeds. [Host semantics](risp-host-io.md#capturing-a-factory-argument)
 
 #### Specify the destination and contents of a write
 
-`(WritesFile (write-target f) destination contents)` states which single text-write request calling `f` makes, or which request invoking its returned callback makes. The theorem applies to every choice of string arguments. Write the expected destination and contents in a separate LF file and use `(by-write f)` to check both against the resolved function.
+`(WritesFile (write-target f) destination contents)` states which single text-write request calling `f` makes, or which request invoking its returned callback makes. The theorem applies to every choice of string arguments. Write the expected destination and contents in a separate contract and use `(by-write f)` to check both against the resolved function. The following example shows the resulting LF syntax.
 
 ```lisp
 (lf
@@ -1313,7 +1313,7 @@ The expressions `(arg n)`, `(str "literal")` and `(cat a b)` denote a zero-based
 
 The target's public signature determines which call performs the write. `WritesFile` specifies the two operands of that request. For the original `writer`, retain the `LogsThenWritesCaptured` theorem as well if exactly one stderr request during creation is part of the specification.
 
-For example, `note-writer` takes a directory and a prefix and returns a callback taking a name and text. Its contract specifies the destination as `(cat (arg 0) (cat (str "/") (arg 2)))` and the contents as `(cat (arg 1) (arg 3))`. With factory inputs `"notes"` and `"> "`, a call with `"todo.txt"` and `"buy tea"` requests a write of `"> buy tea"` to `"notes/todo.txt"`. Check it and the direct writer with `risp prove lf/file-write.risp lf/file-write.lf`. [Functions](../lf/file-write.risp) · [Contracts](../lf/file-write.lf)
+For example, `note-writer` takes a directory and a prefix and returns a callback taking a name and text. Its contract specifies the destination as `(cat (arg 0) (cat (str "/") (arg 2)))` and the contents as `(cat (arg 1) (arg 3))`. With factory inputs `"notes"` and `"> "`, a call with `"todo.txt"` and `"buy tea"` requests a write of `"> buy tea"` to `"notes/todo.txt"`. Check it and the direct writer with `target/debug/risp lf/contracts/file-write.risp`. [Functions](../lf/file-write.risp) · [Contracts](../lf/contracts/file-write.risp)
 
 The current proof method accepts public monomorphic functions with immutable owned string parameters. A direct writer returns `Unit` from one `write-file`. A factory returns a string-parameter lambda with the same write body and may issue one literal `eprint` before returning it. Each write operand can use parameters, literals and nested `string-concat`. Within the write body, a `begin` block can name intermediate strings with immutable `let` bindings. The checker expands these local names and compares the resulting expressions, including concatenation order and grouping. The expansion limit is 4096 nodes per expression, counting each argument reference, literal and concatenation as one node. Helper calls, conditional writes and multiple writes are outside this method. The host decides whether the request succeeds. For a factory, a failed creation produces no callback.
 

@@ -1,0 +1,44 @@
+;; Select ordinary Risp modules by library name. A source label alone
+;; cannot install rules. Only library-base uses the fixed signatures.
+(import "stage.risp" stage-signature stage-definitions stage-inductives)
+(export standard-module standard-modules standard-bases standard-lemmas)
+
+(def bases () () (List String)
+  (list String "bool-base" "quantifier-base" "list-base"))
+
+(def lemmas () () (List String)
+  (list String "bool" "quantifiers" "membership" "list"))
+
+(def contains () ((names (List String)) (name String)) Bool
+  (if (is-zero (list-len (list-filter names
+    (lambda ((item String)) Bool (string-equal item name))))) #f #t))
+
+;; Only the three datatype modules need the wider declaration grammar.
+;; Never interpolate an arbitrary input path into a Risp import.
+(def standard-module () ((name String)) (Result (Pair String Json))
+  (begin
+    (let path (string-join (list String "lf/library/std/" (string-concat name "") ".risp") ""))
+    (if (contains (bases) (string-concat name "")) (stage-signature path)
+      (if (contains (list String "nat" "option" "result") (string-concat name ""))
+        (stage-inductives path)
+        (if (if (contains (lemmas) (string-concat name "")) #t
+              (contains (list String "order" "bounds" "guarded-result" "search"
+                "lookup" "lookup-complete" "universe") (string-concat name "")))
+          (stage-definitions path)
+          (err (Pair String Json) (string-concat "unknown standard module " name)))))))
+
+;; Preserve the requested order, including dependencies and diagnostics.
+(def standard-modules () ((names (List String))) (Result (List (Pair String Json)))
+  (list-fold names (ok (list (Pair String Json)))
+    (lambda ((prior (Result (List (Pair String Json)))) (name String))
+        (Result (List (Pair String Json)))
+      (begin
+        (let-ok files prior)
+        (let-ok file (standard-module name))
+        (ok (list-push files file))))))
+
+(def standard-bases () () (Result (List (Pair String Json)))
+  (standard-modules (bases)))
+
+(def standard-lemmas () () (Result (List (Pair String Json)))
+  (standard-modules (lemmas)))

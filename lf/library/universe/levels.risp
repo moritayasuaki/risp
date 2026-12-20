@@ -1,0 +1,261 @@
+;; A plain level is the maximum of a constant and finitely many u + n terms.
+;; Store the largest offset per parameter. The empty key holds a constant
+;; only if it exceeds every offset (all parameters range over naturals).
+;; The empty map denotes zero. Suspend imax with an undecided second
+;; operand and any enclosing max or successor as tagged arrays.
+;; Only parse-level accepts raw syntax.
+(import "../../../bootstrap/reader.risp" lex-digit lex-equal lex-identifier)
+(import "../tactic/syntax.risp" atom items tail copy-map)
+(export parse-level level-var level-succ level-max level-imax level-equal level-substitute level-text)
+
+(def literal () ((n U32)) Json
+  (json-object (if (is-zero n) (map-empty Json)
+    (map-put (map-empty Json) "" (json-string (format-u32 n))))))
+
+;; As with substitution environments, names here have already been scoped.
+(def level-var () ((name String)) Json
+  (json-object (map-put (map-empty Json) name (json-string "0"))))
+
+(def offset () ((value Json)) U32
+  (begin
+    (let parsed (parse-u32 (atom value)))
+    (field parsed 1)))
+
+(def larger () ((a U32) (b U32)) U32
+  (if (i64-gt (u32-to-i64 a) (u32-to-i64 b)) a b))
+
+(def checked-offset () ((a U32) (b U32)) (Result U32)
+  (from-checked (i64-to-u32 (i64-add (u32-to-i64 a) (u32-to-i64 b))) "universe level overflow"))
+
+(def plain-max () ((a Json) (b Json)) Json
+  (begin
+    (let-mut terms (map-empty Json))
+    (let-mut constant 0)
+    (let-mut floor 0)
+    (for-each source (list (Map Json) (copy-map a) (copy-map b))
+      (for-each name (map-keys source)
+        (begin
+          (let n (offset (map-get-or source name (json-string "0"))))
+          (if (string-equal name "")
+            (begin (assign-root constant (larger constant n)) (unit))
+            (begin
+              (let old (offset (map-get-or terms name (json-string "0"))))
+              (assign-root floor (larger floor n))
+              (assign-root terms (map-put terms name (json-string (format-u32 (larger old n)))))
+              (unit))))))
+    (json-object (if (i64-gt (u32-to-i64 constant) (u32-to-i64 floor))
+      (map-put terms "" (json-string (format-u32 constant))) terms))))
+
+(def level-max () ((a Json) (b Json)) Json
+  (if (if (string-equal (json-kind a) "array") #t (string-equal (json-kind b) "array"))
+    (if (string-equal (json-stringify a) "{}") b
+      (if (string-equal (json-stringify b) "{}") a
+        (json-array (list Json (json-string "max") a b))))
+    (plain-max a b)))
+
+;; All offsets are nonnegative. A positive one guarantees a positive
+;; value at every assignment, even with all parameters set to zero.
+(def positive () ((level Json)) Bool
+  (if (string-equal (json-kind level) "array")
+    (begin
+      (let args (items level))
+      (let op (atom (list-get-or args 0 (json-null))))
+      (if (string-equal op "succ") #t
+        (if (string-equal op "max")
+          (if (positive (list-get-or args 1 (json-null))) #t
+            (positive (list-get-or args 2 (json-null))))
+          #f)))
+    (begin
+      (let terms (copy-map level))
+      (list-fold (map-keys terms) #f
+        (lambda ((prior Bool) (name String)) Bool
+          (if (is-zero (offset (map-get-or terms name (json-string "0")))) prior #t))))))
+
+;; An impredicative product into Prop (Sort 0) stays in Prop.
+(def level-imax () ((a Json) (b Json)) Json
+  (if (string-equal (json-stringify b) "{}") b
+    (if (string-equal (json-stringify a) "{}") b
+      (begin
+        (let right (list Json b))
+        (if (positive (list-get-or right 0 (json-null)))
+          (level-max a (list-get-or right 0 (json-null)))
+          (json-array (list Json (json-string "imax") a (list-get-or right 0 (json-null)))))))))
+
+;; Addition distributes over maximum. Widen first so no U32 addition wraps.
+(def shift-plain () ((level Json) (n U32)) (Result Json)
+  (begin
+    (let terms (copy-map level))
+    (if (is-zero (map-len terms)) (ok (literal n))
+      (begin
+        (let-ok shifted (list-fold (map-keys terms) (ok (map-empty Json))
+          (lambda ((prior (Result (Map Json))) (name String)) (Result (Map Json))
+            (begin
+              (let-ok acc prior)
+              (let old (offset (map-get-or terms name (json-string "0"))))
+              (let-ok value (checked-offset old n))
+              (ok (map-put acc name (json-string (format-u32 value))))))))
+        (ok (json-object shifted))))))
+
+;; Keep the whole offset in one node even for large substitutions.
+(def shift () ((level Json) (n U32)) (Result Json)
+  (if (is-zero n) (ok level)
+    (if (string-equal (json-kind level) "array")
+      (begin
+        (let raw (json-as-array level))
+        (let args (field raw 1))
+        (if (string-equal (atom (list-get-or args 0 (json-null))) "succ")
+          (begin
+            (let old (offset (list-get-or args 2 (json-null))))
+            (let-ok value (checked-offset old n))
+            (ok (json-array (list Json (json-string "succ") (list-get-or args 1 (json-null))
+              (json-string (format-u32 value))))))
+          (ok (json-array (list Json (json-string "succ") level (json-string (format-u32 n)))))))
+      (shift-plain level n))))
+
+(def level-succ () ((level Json)) (Result Json)
+  (shift level 1))
+
+;; Simultaneous substitution: leave unmapped parameters free and never
+;; substitute again inside the image of a parameter.
+(def level-substitute () ((level Json) (env (Map Json))) (Result Json)
+  (if (string-equal (json-kind level) "array")
+    (begin
+      (let args (items level))
+      (let op (atom (list-get-or args 0 (json-null))))
+      (let-ok left (level-substitute (list-get-or args 1 (json-null)) (copy-map (json-object env))))
+      (let rhs (list-get-or args 2 (json-null)))
+      (if (string-equal op "succ") (shift left (offset rhs))
+        (begin
+          (let-ok right (level-substitute rhs env))
+          (ok (if (string-equal op "imax") (level-imax left right) (level-max left right))))))
+    (substitute-plain level env)))
+
+(def substitute-plain () ((level Json) (env (Map Json))) (Result Json)
+  (begin
+    (let terms (copy-map level))
+    (list-fold (map-keys terms) (ok (literal 0))
+      (lambda ((prior (Result Json)) (name String)) (Result Json)
+        (begin
+          (let-ok acc prior)
+          (let n (offset (map-get-or terms name (json-string "0"))))
+          (let base (if (string-equal name "") (literal 0)
+            (map-get-or env name (level-var name))))
+          (let-ok term (shift base n))
+          (ok (level-max acc term)))))))
+
+;; Follow suspended operations to an imax whose right operand is a plain
+;; maximum of parameters with no positive offset. Pick one such parameter.
+(def split-name () ((level Json)) String
+  (begin
+    (let args (items level))
+    (let op (atom (list-get-or args 0 (json-null))))
+    (let left (list-get-or args 1 (json-null)))
+    (let right (list-get-or args 2 (json-null)))
+    (if (string-equal op "imax")
+      (if (string-equal (json-kind right) "array") (split-name right)
+        (begin
+          (let terms (copy-map right))
+          (list-get-or (map-keys terms) 0 "")))
+      (if (string-equal (json-kind left) "array") (split-name left)
+        (if (string-equal (json-kind right) "array") (split-name right) "")))))
+
+(def equal-at () ((a Json) (b Json) (name String) (replacement Json)) Bool
+  (begin
+    (let env (map-put (map-empty Json) name replacement))
+    (match-result (level-substitute a (copy-map (json-object env)))
+      (ok left (match-result (level-substitute b env)
+        (ok right (level-equal left right))
+        (err _ #f)))
+      (err _ #f))))
+
+;; Sorted plain maps are canonical: raise a single parameter to observe
+;; its offset, or set all to zero to observe a necessary constant.
+;; A suspended imax splits on u = 0 or u = succ u', reusing the same
+;; spelling for u'. Either branch removes u from all undecided guards:
+;; it vanishes or has a positive offset. Fail closed on a shift overflow.
+(def level-equal () ((a Json) (b Json)) Bool
+  (if (string-equal (json-stringify a) (json-stringify b)) #t
+    (begin
+      (let left (string-equal (json-kind a) "array"))
+      (if (if left #t (string-equal (json-kind b) "array"))
+        (begin
+          (let both (list Json a b))
+          (let name (split-name (list-get-or both (if left 0 1) (json-null))))
+          (if (string-equal name "") #f
+            (if (equal-at (list-get-or both 0 (json-null)) (list-get-or both 1 (json-null))
+                  (string-concat name "") (literal 0))
+              (match-result (level-succ (level-var (string-concat name "")))
+                (ok next (equal-at (list-get-or both 0 (json-null)) (list-get-or both 1 (json-null))
+                  name next))
+                (err _ #f))
+              #f)))
+        #f))))
+
+(def parse-level () ((expr Json) (env (Map Json))) (Result Json)
+  (if (string-equal (json-kind expr) "string")
+    (begin
+      (let token (atom expr))
+      (if (lex-identifier (string-concat token ""))
+        (if (map-has env token) (ok (map-get-or env token (json-null)))
+          (err Json (string-concat "unknown universe level " token)))
+        (if (lex-digit (list-get-or (bytes-to-list (bytes-from-utf8 token)) 0 0))
+          (begin
+            (let-ok n (from-checked (parse-u32 token) "invalid universe level numeral"))
+            (ok (literal n)))
+          (err Json "invalid universe level"))))
+    (begin
+      (let args (items expr))
+      (let op (atom (list-get-or args 0 (json-null))))
+      (if (string-equal op "succ")
+        (if (lex-equal (list-len args) 2)
+          (begin
+            (let-ok arg (parse-level (list-get-or args 1 (json-null)) env))
+            (level-succ arg))
+          (err Json "succ expects one universe level"))
+        (if (string-equal op "max")
+          (if (i64-lt (u32-to-i64 (list-len args)) +3)
+            (err Json "max expects at least two universe levels")
+            (list-fold (tail (json-array args)) (ok (literal 0))
+              (lambda ((prior (Result Json)) (arg Json)) (Result Json)
+                (begin
+                  (let-ok acc prior)
+                  (let-ok term (parse-level arg env))
+                  (ok (level-max acc term))))))
+          (if (string-equal op "imax")
+            (if (lex-equal (list-len args) 3)
+              (begin
+                (let-ok left (parse-level (list-get-or args 1 (json-null)) (copy-map (json-object env))))
+                (let-ok right (parse-level (list-get-or args 2 (json-null)) env))
+                (ok (level-imax left right)))
+              (err Json "imax expects two universe levels"))
+            (err Json "invalid universe level expression")))))))
+
+;; Use compact offsets in diagnostics, including for very large levels.
+(def offset-text () ((base String) (n U32)) String
+  (if (is-zero n) base
+    (if (lex-equal n 1) (string-concat "(succ " (string-concat base ")"))
+      (string-concat base (string-concat "+" (format-u32 n))))))
+
+(def level-text () ((level Json)) String
+  (if (string-equal (json-kind level) "array")
+    (begin
+      (let args (items level))
+      (let op (atom (list-get-or args 0 (json-null))))
+      (let left (level-text (list-get-or args 1 (json-null))))
+      (let rhs (list-get-or args 2 (json-null)))
+      (if (string-equal op "succ")
+        (offset-text left (offset rhs))
+        (string-join (list String "(" op " " left " " (level-text rhs) ")") "")))
+    (plain-text level)))
+
+(def plain-text () ((level Json)) String
+  (begin
+    (let terms (copy-map level))
+    (let pieces (list-map (map-keys terms)
+      (lambda ((name String)) String
+        (begin
+          (let n (offset (map-get-or terms name (json-string "0"))))
+          (if (string-equal name "") (format-u32 n) (offset-text name n))))))
+    (if (is-zero (list-len pieces)) "0"
+      (if (lex-equal (list-len pieces) 1) (list-get-or pieces 0 "")
+        (string-concat "(max " (string-concat (string-join pieces " ") ")"))))))

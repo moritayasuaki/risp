@@ -1,0 +1,75 @@
+;; Translate witness introduction and elimination into ordinary applications.
+;; apply-lemma infers the conclusion, then opens the remaining premises.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items unapply)
+(import "std/test" expect)
+(export witness-plan constructor-plan)
+
+(def proposition () ((ty Json) (why String)) (Result (List Json))
+  (begin
+    (let row (items ty))
+    (let-ok valid (expect (if (lex-equal (list-len row) 2)
+      (string-equal (atom (list-get-or row 0 (json-null))) "Holds") #f) why))
+    (ok (unapply (list-get-or row 1 (json-null))))))
+
+;; Select an introduction rule only for propositions with one constructor.
+;; The ordinary apply tactic opens and checks all of its premises.
+(def constructor-plan () ((args (List Json)) (goal Json)) (Result (List Json))
+  (begin
+    (let-ok arity (expect (is-zero (list-len args)) "constructor takes no arguments"))
+    (let-ok parts (proposition goal "constructor expects a Holds goal"))
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let rule (if (string-equal op "And") "and-intro"
+      (if (string-equal op "Iff") "iff-intro"
+      (if (string-equal op "Imp") "imp-intro"
+      (if (string-equal op "Forall") "forall-intro"
+      (if (string-equal op "True") "true-intro" ""))))))
+    (if (string-equal rule "")
+      (err (List Json) "constructor expects And, Iff, Imp, Forall or True")
+      (ok (list Json (json-string rule))))))
+
+;; A bounded witness has two obligations, membership and the predicate.
+(def give-witness () ((goal (List Json)) (witness Json)) (Result (List Json))
+  (begin
+    (let raw (json-as-string witness))
+    (let-ok supplied (expect (if (string-equal (field raw 1) "_") #f #t)
+      "exists requires an explicit witness"))
+    (let op (atom (list-get-or goal 0 (json-null))))
+    (if (if (lex-equal (list-len goal) 3) (string-equal op "Exists") #f)
+      (ok (list Json (json-string "exists-intro") (json-string "_") (json-string "_") witness))
+      (if (if (lex-equal (list-len goal) 4) (string-equal op "List-some") #f)
+        (ok (list Json (json-string "List-some-intro")
+          (json-string "_") (json-string "_") (json-string "_") witness))
+        (err (List Json) "exists expects an Exists or List-some goal")))))
+
+;; Each eliminator binds the result proposition immediately before the
+;; evidence. Its continuation keeps the witness local to this branch.
+(def open-proof () ((locals (Map Json)) (hyp Json)) (Result (List Json))
+  (begin
+    (let name (atom hyp))
+    (let-ok local (expect (if (lex-identifier (string-concat name ""))
+      (if (string-equal name "_") #f (map-has locals name)) #f)
+      "obtain expects a named local hypothesis"))
+    (let-ok parts (proposition (map-get-or locals name (json-null)) "obtain expects a Holds hypothesis"))
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let lemma (if (string-equal op "Exists") "exists-elim"
+      (if (string-equal op "List-some") "List-some-elim"
+      (if (string-equal op "And") "and-elim"
+      (if (string-equal op "Or") "or-elim" "")))))
+    (let bounded (string-equal op "List-some"))
+    (let-ok supported (expect (if (string-equal lemma "") #f
+      (lex-equal (list-len parts) (if bounded 4 3)))
+      "obtain expects Exists, List-some, And or Or"))
+    (let prefix (list Json (json-string lemma)
+      (list-get-or parts 1 (json-null)) (list-get-or parts 2 (json-null))))
+    (let args (if bounded (list-push prefix (list-get-or parts 3 (json-null))) prefix))
+    (ok (list-push (list-push args (json-string "_")) (json-string name)))))
+
+(def witness-plan () ((locals (Map Json)) (op String) (args (List Json)) (goal Json))
+    (Result (List Json))
+  (begin
+    (let-ok arity (expect (lex-equal (list-len args) 1)
+      (string-concat op " expects one argument")))
+    (let-ok target (proposition goal (string-concat op " expects a Holds goal")))
+    (let arg (list-get-or args 0 (json-null)))
+    (if (string-equal op "exists") (give-witness target arg) (open-proof locals arg))))

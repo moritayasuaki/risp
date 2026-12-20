@@ -1,0 +1,57 @@
+;; One identity function works at every level.
+(import "../stage.risp" stage-universes)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol uid)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (x A) A)))
+      (quote (by (intro A x) (exact x))))
+
+    ;; Type u itself lives one level up.
+    (invoke universe (symbol uid-at-type)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Type u)))
+      (quote (by (intro A) (apply (inst uid (succ u))) (exact A))))
+
+    (invoke universe (symbol uid-at-zero)
+      (quote ())
+      (quote (Type 0))
+      (quote (app (inst uid-at-type 0) Prop)))
+
+    ;; The fibers can be propositions. Then imax u 0 = 0 for any domain.
+    (invoke universe (symbol DependentFunction)
+      (quote (u v))
+      (quote
+        (Pi (A (Sort u)) (Pi (B (Pi (a A) (Sort v)))
+          (Sort (imax u v)))))
+      (quote (lam A (lam B (Pi (x A) (app B x))))))
+
+    (invoke universe (symbol dependent-apply)
+      (quote (u v))
+      (quote
+        (Pi (A (Sort u)) (Pi (B (Pi (a A) (Sort v)))
+        (Pi (f (apps (inst DependentFunction u v) A B))
+        (Pi (x A) (app B x))))))
+      (quote (by (intro A B f x) (exact (app f x)))))
+
+    ;; Sort (succ u) is Type u and Sort 0 is Prop.
+    (invoke universe (symbol dependent-proof)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (P (Pi (a A) Prop))
+        (Pi (h (Pi (a A) (app P a)))
+        (Pi (x A) (app P x))))))
+      (quote (inst dependent-apply (succ u) 0)))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universes.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) client)))
+    (ok (print "Checked dependent-proof"))))

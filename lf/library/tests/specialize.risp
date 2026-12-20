@@ -1,0 +1,91 @@
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "../tactic/syntax.risp" tail)
+(import "../proof.risp" check-standard)
+(import "../tactic/proof.risp" prove-by)
+(import "std/test" expect)
+
+(def source () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/specialize.risp" name))
+
+(def specialization-proofs () () Datum
+  (quote (
+    ;; Each branch starts with the universal proof, even when its sibling
+    ;; specialized twice. The implication is exposed by reducing the lambda.
+    (theorem branch-local (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop)) (Pi (Q (Pi (t (El A)) Prop))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (px (Holds (app P x))) (Pi (py (Holds (app P y)))
+      (Pi (h (Holds (apps Forall A (lam z (apps Imp (app P z) (app Q z))))))
+      (Holds (apps And (app Q x) (app Q y)))))))))))
+      (by (intro A P Q x y px py h) (apply and-intro)
+        (specialize h x) (specialize h px) (exact h)
+        (specialize h y) (specialize h py) (exact h)))
+    ;; Infer the list and predicate from h. Use a local equivalence backwards
+    ;; at the element selected by the tail membership proof.
+    (theorem tail-member (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop)) (Pi (Q (Pi (t (El A)) Prop))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (xs (El (app List A)))
+      (Pi (h (Holds (apps List-all A P (apps List-cons A x xs))))
+      (Pi (m (Holds (apps List-mem A y xs)))
+      (Pi (e (Pi (z (El A)) (Holds (apps Iff (app Q z) (app P z)))))
+      (Holds (app Q y)))))))))))
+      (by (intro A P Q x y xs h m e) (mp h List-all-cons _ _ x) (obtain h)
+        (intro head tail) (specialize tail y m) (mpr tail e) (exact tail)))
+    ;; A Pi argument can depend on an earlier argument.
+    (theorem dependent (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop)) (Pi (x (El A))
+      (Pi (px (Holds (app P x))) (Pi (h (Pi (z (El A)) (Pi (hz (Holds (app P z))) (Holds (app P z)))))
+      (Holds (app P x)))))))
+      (by (intro A P x px h) (have copy from (apps h x px))
+        (specialize h x copy) (exact h))))))
+
+(def test-specialize-and-iff () () (Result Unit)
+  (begin
+    (let-ok src (source "specialization-proofs"))
+    (check-standard (list (Pair String Json) (pair "specialize.risp" src)))))
+
+(def wrong-member () () Datum
+  (quote (
+    (theorem wrong (Pi (A Sort) (Pi (P (Pi (t (El A)) Prop)) (Pi (xs (El (app List A)))
+      (Pi (x (El A)) (Pi (y (El A)) (Pi (h (Holds (apps List-all A P xs)))
+      (Pi (m (Holds (apps List-mem A y xs))) (Holds (app P x)))))))))
+      (by (intro A P xs x y h m) (specialize h x m) (exact h))))))
+
+(def test-specialize-checks-membership-at-the-selected-element () () (Result Unit)
+  (begin
+    (let-ok src (source "wrong-member"))
+    (match-result (check-standard (list (Pair String Json) (pair "specialize.risp" src)))
+      (ok _ (err Unit "accepted membership of a different element"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))
+
+;; Try each invalid step in the same local context. The first term is
+;; the goal, followed by the tactic script.
+(def trial () ((step Datum)) Datum
+  (cons (quote (Pi (p Prop) (Pi (q Prop) (Pi (h (Holds p)) (Pi (e (Holds (app (app Iff p) q)))
+               (Pi (f (Pi (a (Holds p)) (Holds q))) (Holds q)))))))
+    (cons (quote (intro p q h e f)) (cons step (quote ((exact h)))))))
+
+(def wrong-direction () () Datum (trial (quote (mpr h e))))
+(def wrong-proof () () Datum (trial (quote (mp h h))))
+(def missing-argument () () Datum (trial (quote (specialize f))))
+(def extra-argument () () Datum (trial (quote (specialize f h h))))
+(def argument-hole () () Datum (trial (quote (have z from (app f _)))))
+(def shadow-name () () Datum (trial (quote (have h from (app f h)))))
+(def unknown-name () () Datum (trial (quote (specialize unknown h))))
+
+;; Exercise diagnostics without relying on native checking to discover
+;; missing arguments or an equivalence used in the wrong direction.
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok terms (stage-terms "lf/library/tests/specialize.risp" name))
+    (let goal (list-get-or terms 0 (json-null)))
+    (let script (tail (json-array terms)))
+    (match-result (prove-by (map-empty Json) goal script)
+      (ok _ (err Unit "accepted invalid specialization"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-specialize-diagnostics () () (Result Unit)
+  (begin
+    (let-ok direction (reject "wrong-direction" "does not match"))
+    (let-ok wrong (reject "wrong-proof" "Iff proof"))
+    (let-ok missing (reject "missing-argument" "explicit argument"))
+    (let-ok extra (reject "extra-argument" "too many arguments"))
+    (let-ok hole (reject "argument-hole" "explicit argument"))
+    (let-ok shadow (reject "shadow-name" "name already in scope"))
+    (reject "unknown-name" "unknown local hypothesis")))

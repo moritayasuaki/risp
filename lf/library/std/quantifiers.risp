@@ -1,0 +1,121 @@
+;; Transport logical equivalences through predicates and connectives.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol iff-refl)
+      (quote ((p Prop)))
+      (quote (Holds (app (app Iff p) p)))
+      (quote (app (app (app (app iff-intro p) p) (app imp-id p)) (app imp-id p))))
+
+    (invoke define (symbol iff-and)
+      (quote ((p Prop) (q Prop) (r Prop) (s Prop) (h (Holds (app (app Iff p) r)))))
+      (quote
+        (Pi (k (Holds (app (app Iff q) s)))
+          (Holds (app (app Iff (app (app And p) q)) (app (app And r) s)))))
+      (quote
+        (apps via (apps Iff q s) (apps Iff (apps And p q) (apps And r s))
+          (lam k
+            (apps iff-intro (apps And p q) (apps And r s)
+              (apps and-map p q r s (apps iff-forward p r h) (apps iff-forward q s k))
+              (apps and-map r s p q (apps iff-backward p r h) (apps iff-backward q s k)))))))
+
+    (invoke define (symbol iff-not)
+      (quote ((p Prop) (q Prop) (h (Holds (app (app Iff p) q)))))
+      (quote (Holds (app (app Iff (app Not p)) (app Not q))))
+      (quote
+        (app (app (app (app iff-intro (app Not p)) (app Not q))
+          (app (app (app contrapose q) p) (app (app (app iff-backward p) q) h)))
+          (app (app (app contrapose p) q) (app (app (app iff-forward p) q) h)))))
+
+    (invoke define (symbol not-or-iff)
+      (quote ((p Prop) (q Prop)))
+      (quote
+        (Holds (app (app Iff (app Not (app (app Or p) q)))
+          (app (app And (app Not p)) (app Not q)))))
+      (quote
+        (app (app (app (app iff-intro (app Not (app (app Or p) q)))
+          (app (app And (app Not p)) (app Not q)))
+          (lam h
+            (app (app (app (app and-intro (app Not p)) (app Not q))
+              (app (app (app (app contrapose p) (app (app Or p) q))
+                (app (app or-left p) q)) h))
+              (app (app (app (app contrapose q) (app (app Or p) q))
+                (app (app or-right p) q)) h))))
+          (lam h
+            (app (app not-intro (app (app Or p) q))
+              (lam disj
+                (app (app (app (app (app (app or-elim p) q) False) disj)
+                  (app (app not-elim p)
+                    (app (app (app and-left (app Not p)) (app Not q)) h)))
+                  (app (app not-elim q)
+                    (app (app (app and-right (app Not p)) (app Not q)) h)))))))))
+
+    ;; Keep the witness while changing its evidence.
+    (invoke define (symbol exists-map)
+      (quote
+        ((A Sort)
+         (P (Pi (x (El A)) Prop))
+         (Q (Pi (x (El A)) Prop))
+         (step (Pi (x (El A)) (Pi (hx (Holds (app P x))) (Holds (app Q x)))))
+         (h (Holds (app (app Exists A) P)))))
+      (quote (Holds (app (app Exists A) Q)))
+      (quote
+        (app (app (app (app (app exists-elim A) P) (app (app Exists A) Q)) h)
+          (lam x (lam hx
+            (app (app (app (app exists-intro A) Q) x) (app (app step x) hx)))))))
+
+    ;; A predicate has no witness exactly when it fails at every element.
+    (invoke define (symbol not-exists-iff)
+      (quote ((A Sort) (P (Pi (x (El A)) Prop))))
+      (quote
+        (Holds (app (app Iff (app Not (app (app Exists A) P)))
+          (app (app Forall A) (lam x (app Not (app P x)))))))
+      (quote
+        (app (app (app (app iff-intro (app Not (app (app Exists A) P)))
+          (app (app Forall A) (lam x (app Not (app P x)))))
+          (lam h
+            (app (app (app forall-intro A) (lam x (app Not (app P x))))
+              (lam x
+                (app (app (app (app contrapose (app P x)) (app (app Exists A) P))
+                  (app (app (app exists-intro A) P) x)) h)))))
+          (lam h
+            (app (app not-intro (app (app Exists A) P))
+              (lam witness
+                (app (app (app (app (app exists-elim A) P) False) witness)
+                  (lam x
+                    (app (app not-elim (app P x))
+                      (app (app (app (app forall-elim A)
+                        (lam y (app Not (app P y)))) h) x))))))))))
+
+    ;; Rearrange a conjunction of two pairs by columns.
+    (invoke theorem (symbol and-interleave)
+      (quote
+        ((p Prop)
+         (q Prop)
+         (r Prop)
+         (s Prop)
+         (h (Holds (apps And (apps And p q) (apps And r s))))))
+      (quote (Holds (apps And (apps And p r) (apps And q s))))
+      (quote
+        ((intro p q r s h)
+           (apply and-intro)
+             (apply and-intro)
+               (apply and-left _ q) (apply and-left _ (apps And r s)) (exact h)
+               (apply and-left _ s) (apply and-right (apps And p q)) (exact h)
+             (apply and-intro)
+               (apply and-right p) (apply and-left _ (apps And r s)) (exact h)
+               (apply and-right r) (apply and-right (apps And p q)) (exact h))))
+
+    (invoke theorem (symbol iff-interleave)
+      (quote ((p Prop) (q Prop) (r Prop) (s Prop)))
+      (quote
+        (Holds (apps Iff (apps And (apps And p q) (apps And r s))
+          (apps And (apps And p r) (apps And q s)))))
+      (quote
+        ((intro p q r s)
+           (apply iff-intro)
+             (exact (apps and-interleave p q r s))
+             (exact (apps and-interleave p r q s)))))))

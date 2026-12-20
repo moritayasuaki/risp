@@ -1,0 +1,166 @@
+;; Check a datatype before making any of its constants available. A
+;; structure is checked as a one-constructor inductive, with recursion
+;; disabled. Only uniform references in direct field position can
+;; name the type being declared.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier lex-sub)
+(import "../tactic/syntax.risp" items atom head tail copy-map)
+(import "../data/terms.risp" join-args apps pis)
+(import "derived.risp" bindings constructors)
+(import "kernel.risp" signature-env infer-type extend)
+(import "levels.risp" level-max level-equal level-succ level-text)
+(import "std/test" expect)
+(export validate-data)
+
+;; Test the inequality for every assignment of the level parameters.
+(def fits () ((lower Json) (upper Json)) Bool
+  (begin
+    (let bound (list Json upper))
+    (level-equal (level-max lower (list-get-or bound 0 (json-null)))
+      (list-get-or bound 0 (json-null)))))
+
+;; A recursive occurrence retains all parameters. Each index of a child
+;; is a variable whose value is available in the constructor spine.
+;; Its type is checked by the kernel in the constructor signature.
+(def recursive-field () ((ctx (Map Json)) (arity U32) (ty Json)) (Result Unit)
+  (if (is-zero arity)
+    (expect (string-equal (json-kind ty) "string") "recursive field must use the bare family name")
+    (begin
+      (let args (tail ty))
+      (let-ok count (expect (lex-equal (list-len args) arity) "wrong number of recursive indices"))
+      (list-fold args (ok (unit))
+        (lambda ((prior (Result Unit)) (arg Json)) (Result Unit)
+          (begin
+            (let-ok valid prior)
+            (let key (atom arg))
+            (let entry (items (map-get-or ctx key (json-null))))
+            (expect (lex-equal (list-len entry) 2)
+              "recursive index must be an earlier parameter or nonrecursive field")))))))
+
+;; A null bound denotes the parameter telescope. Parameters index the
+;; family and need not fit in its universe. Stored fields must fit.
+(def check-binders () ((env (Map Json)) (base U32) (binders (List Json))
+    (family String) (bound Json) (recursive Bool) (arity U32)) (Result (Map Json))
+  (begin
+    (let labels (list-fold (items (json-array binders)) (map-empty Json)
+      (lambda ((seen (Map Json)) (node Json)) (Map Json)
+        (map-put seen (head node) (json-null)))))
+    (let-ok distinct (expect (lex-equal (map-len labels) (list-len binders))
+      "duplicate field or parameter"))
+    (let initial (map-len env))
+    (let limit (list Json bound))
+    (list-fold binders (ok env)
+      (lambda ((prior (Result (Map Json))) (binder Json)) (Result (Map Json))
+        (begin
+          (let-ok ctx prior)
+          (let depth (add base (lex-sub (map-len ctx) initial)))
+          (let parts (items binder))
+          (let-ok shape (expect (lex-equal (list-len parts) 2) "expected (name type)"))
+          (let name (atom (list-get-or parts 0 (json-null))))
+          (let-ok fresh (expect (if (string-equal name family) #f #t) "binder shadows datatype"))
+          (let self (if (string-equal (atom (list-get-or parts 1 (json-null))) family) #t
+            (string-equal (head (list-get-or parts 1 (json-null))) family)))
+          (if (if recursive self #f)
+            (begin
+              ;; Check freshness, then leave this field out of scope for
+              ;; later domains. The fold replaces it by the result type.
+              (let-ok indices (recursive-field (copy-map (json-object ctx)) arity
+                (list-get-or parts 1 (json-null))))
+              (let-ok valid (extend (copy-map (json-object ctx)) depth name (json-null)))
+              (ok ctx))
+            (begin
+              (let-ok ty (infer-type (copy-map (json-object ctx)) depth (list-get-or parts 1 (json-null))))
+              (let sort (items (field ty 0)))
+              (let-ok size (if (string-equal (json-kind (list-get-or limit 0 (json-null))) "null")
+                (ok (unit))
+                (expect (fits (list-get-or sort 1 (json-null)) (list-get-or limit 0 (json-null)))
+                  (string-join (list String "field " (string-concat name "") " in Sort "
+                    (level-text (list-get-or sort 1 (json-null))) " exceeds datatype Sort "
+                    (level-text (list-get-or limit 0 (json-null)))) ""))))
+              (extend ctx depth name (field ty 1)))))))))
+
+;; Check result indices while the family, constructors and recursive
+;; fields are all unavailable. The private local _dresult represents
+;; only the already checked telescope of index types.
+(def check-case () ((scope (Map Json)) (depth U32) (family String) (bound Json)
+                    (recursive Bool) (arity U32) (ctor Json)) (Result Unit)
+  (begin
+    (let rest (tail ctor))
+    (let fields (list-filter (items (json-array rest))
+      (lambda ((node Json)) Bool (if (string-equal (head node) "result") #f #t))))
+    (let count (list-len rest))
+    (let last (list-get-or rest (if (is-zero count) 0 (lex-sub count 1)) (json-null)))
+    (let-ok shape (expect (if (is-zero arity) (lex-equal (list-len fields) count)
+      (if (lex-equal (add 1 (list-len fields)) count)
+        (string-equal (head last) "result") #f)) "expected one final result per indexed constructor"))
+    (let before (map-len scope))
+    (let-ok ctx (check-binders scope depth fields family bound recursive arity))
+    (if (is-zero arity) (ok (unit))
+      (begin
+        (let last-node (list-get-or rest (lex-sub count 1) (json-null)))
+        (let args (tail last-node))
+        (let-ok n (expect (lex-equal (list-len args) arity) "wrong number of result indices"))
+        (let current (add depth (lex-sub (map-len ctx) before)))
+        (let-ok result (infer-type ctx current (apps (json-string "_dresult") args)))
+        (ok (unit))))))
+
+(def validate-data () ((globals (Map Json)) (decl Json)) (Result Json)
+  (begin
+    (let-ok reserved (expect (if (string-contains (json-stringify decl) "\"_d") #f #t)
+      "the _d prefix is reserved for generated names"))
+    (let fields (items decl))
+    (let record (string-equal (atom (list-get-or fields 0 (json-null))) "structure"))
+    (let-ok kind (expect (if record #t (string-equal (atom (list-get-or fields 0 (json-null))) "inductive"))
+      "expected a structure or inductive"))
+    (let-ok full (expect (i64-ge (u32-to-i64 (list-len fields)) +6)
+      "expected levels, parameters, universe and at least one field or constructor"))
+    (let-ok levels (expect (string-equal (head (list-get-or fields 2 (json-null))) "levels")
+      "expected (levels ...)"))
+    (let-ok params (expect (string-equal (head (list-get-or fields 3 (json-null))) "params")
+      "expected (params (name type) ...)"))
+    (let name (atom (list-get-or fields 1 (json-null))))
+    (let-ok env (signature-env globals (string-concat name "") (tail (list-get-or fields 2 (json-null)))))
+    (let args (tail (list-get-or fields 3 (json-null))))
+    (let depth (list-len args))
+    (let-ok context (check-binders env 0 args (string-concat name "") (json-null) #f 0))
+    (let target (head (list-get-or fields 4 (json-null))))
+    (let-ok universe (expect (if (string-equal target "Type") #t (string-equal target "Sort"))
+      "expected a datatype universe (Type level) or (Sort level)"))
+    (let-ok result (infer-type (copy-map (json-object context)) depth (list-get-or fields 4 (json-null))))
+    (let sort (items (field result 1)))
+    (let-ok one (level-succ (json-object (map-empty Json))))
+    (let-ok large (expect (fits one (list-get-or sort 1 (json-null)))
+      "datatype universe must be strictly above Prop"))
+    (let indexed (if record #f (string-equal (head (list-get-or fields 5 (json-null))) "indices")))
+    (let idx (if indexed (tail (list-get-or fields 5 (json-null))) (list Json)))
+    (let arity (list-len idx))
+    (let-ok scope (if indexed
+      (begin
+        (let-ok nonempty (expect (if (is-zero arity) #f #t) "empty indices"))
+        (let-ok well-formed (check-binders (copy-map (json-object context))
+          depth idx (string-concat name "") (json-null) #f 0))
+        (let signature (pis (bindings (list-get-or fields 5 (json-null))) (list-get-or fields 4 (json-null))))
+        (let-ok ty (infer-type (copy-map (json-object context)) depth signature))
+        (extend context depth "_dresult" (field ty 1)))
+      (ok context)))
+    (let members (constructors (json-array fields)))
+    (let-ok nonempty (expect (if (is-zero (list-len members)) #f #t) "empty datatype"))
+    (let cases (if record
+      (list Json (json-array (join-args (list Json (json-string "mk")) members))) members))
+    (let-ok checked (list-fold (items (json-array cases)) (ok (map-empty Json))
+      (lambda ((prior (Result (Map Json))) (ctor Json)) (Result (Map Json))
+        (begin
+          (let-ok seen prior)
+          (let raw (json-as-array ctor))
+          (let label (atom (list-get-or (field raw 1) 0 (json-null))))
+          (let-ok valid (expect (lex-identifier (string-concat label "")) "expected a constructor name"))
+          (let-ok keyword (expect (if (string-equal label "indices") #f #t) "reserved constructor name"))
+          (let-ok distinct (expect (if (map-has seen label) #f #t)
+            (string-concat "duplicate constructor " label)))
+          (let-ok args (check-case scope (if indexed (add depth 1) depth) (string-concat name "")
+            (list-get-or sort 1 (json-null)) (if record #f #t) arity ctor))
+          (ok (map-put seen label (json-null)))))))
+    (let prefix (list Json (json-string "inductive")
+      (list-get-or fields 1 (json-null)) (list-get-or fields 2 (json-null))
+      (list-get-or fields 3 (json-null)) (list-get-or fields 4 (json-null))))
+    (ok (json-array (join-args
+      (if indexed (list-push prefix (list-get-or fields 5 (json-null))) prefix) cases)))))

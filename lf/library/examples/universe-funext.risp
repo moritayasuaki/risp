@@ -1,0 +1,50 @@
+;; Load after axioms/universe-funext.risp.
+(import "../stage.risp" stage-universes)
+(import "../axioms.risp" universe-funext)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; The pointwise left inverse gives equality of the composite and identity.
+    (invoke universe (symbol Funext-left-inverse)
+      (quote (u v))
+      (quote
+        (Pi (ext (inst Funext u u))
+        (Pi (A (Sort u)) (Pi (B (Sort v))
+        (Pi (f (Pi (x A) B)) (Pi (g (Pi (y B) A))
+        (Pi (inverse (Pi (x A) (apps (inst Funext-Eq u) A (app g (app f x)) x)))
+          (apps (inst Funext-Eq (imax u u)) (Pi (x A) A)
+            (lam x (app g (app f x))) (lam x x)))))))))
+      (quote
+        (by
+          (intro ext A B f g inverse)
+          (exact (apps ext A (lam x A)
+            (lam x (app g (app f x))) (lam x x) inverse)))))
+
+    ;; If every fiber has at most one element, so does the space of sections.
+    (invoke universe (symbol Funext-section-unique)
+      (quote (u v))
+      (quote
+        (Pi (ext (inst Funext u v))
+        (Pi (A (Sort u)) (Pi (B (Pi (x A) (Sort v)))
+        (Pi (unique (Pi (x A) (Pi (a (app B x)) (Pi (b (app B x))
+              (apps (inst Funext-Eq v) (app B x) a b)))))
+        (Pi (f (Pi (x A) (app B x))) (Pi (g (Pi (x A) (app B x)))
+          (apps (inst Funext-Eq (imax u v)) (Pi (x A) (app B x)) f g))))))))
+      (quote
+        (by
+          (intro ext A B unique f g)
+          (exact (apps ext A B f g
+            (lam x (apps unique x (app f x) (app g x))))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-funext.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universe-funext-lemmas (universe-funext))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universe-funext-lemmas client)))
+    (ok (print "Checked Funext-section-unique"))))

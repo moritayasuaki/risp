@@ -1,0 +1,49 @@
+;; Small instances of the PathWard function. A row carries a Boolean
+;; target, and only true is canonical. Query for the path true throughout.
+(import "../../stage.risp" stage-definitions)
+(export declarations proof)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol flag-equal)
+      (quote ((p (El Bool)) (q (El Bool))))
+      (quote (El Bool))
+      (quote (apps Bool-ite Bool p q (app bNot q))))
+
+    (invoke theorem (symbol lookup-empty)
+      (quote ())
+      (quote
+        (Holds (apps Eq (app Option Bool)
+          (apps lookupSpec Bool Bool Bool (lam r r) (lam r r) (lam t t) (lam b b)
+            flag-equal Bool-true (app List-nil Bool))
+          (app Option-none Bool))))
+      (quote ((simp lookupSpec List-lookup-nil))))
+
+    (invoke theorem (symbol lookup-miss-then-hit)
+      (quote ())
+      (quote
+        (Holds (apps Eq (app Option Bool)
+          (apps lookupSpec Bool Bool Bool (lam r r) (lam r r) (lam t t) (lam b b)
+            flag-equal Bool-true
+            (apps List-cons Bool Bool-false (apps List-cons Bool Bool-true (app List-nil Bool))))
+          (apps Option-some Bool Bool-true))))
+      (quote
+        ((simp lookupSpec flag-equal Bool-ite-true Bool-ite-false
+           Option-guard-true List-lookup-cons))))
+
+    ;; Both rows match. The first target fails validation, so the second
+    ;; row must never supply its valid target.
+    (invoke theorem (symbol lookup-invalid-first)
+      (quote ())
+      (quote
+        (Holds (apps Eq (app Option Bool)
+          (apps lookupSpec Bool Bool Bool (lam r Bool-true) (lam r r) (lam t t) (lam b b)
+            flag-equal Bool-true
+            (apps List-cons Bool Bool-false (apps List-cons Bool Bool-true (app List-nil Bool))))
+          (app Option-none Bool))))
+      (quote ((simp lookupSpec flag-equal Bool-ite-true Option-guard-false List-lookup-cons))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/tests/fixtures/lookup.risp"))

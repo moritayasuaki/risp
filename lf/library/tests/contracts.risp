@@ -1,0 +1,102 @@
+;; Exercise both direct imports and the standalone contract interface.
+(import "../../contracts/word-contract.risp" (proof as affine))
+(import "../../contracts/write-text.risp" (proof as text-write))
+(import "../../contracts/writer-factory.risp" (proof as factory))
+(import "../../contracts/file-write.risp" (proof as notes))
+(import "../contract.risp" prove-contract bind-literals)
+(import "../stage.risp" stage-definitions)
+(import "../tree.risp" contains-term)
+(import "../binary.risp" risp-path)
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+
+(def accepted () ((program String) (file (Pair String Json)) (names String)) (Result Unit)
+  (begin
+    (let-ok child (prove-contract program file #f))
+    (let-ok passed (expect (is-zero (field child 0)) (string-concat (field (field child 1) 1) "")))
+    (let-ok quiet (expect (string-equal (field (field child 1) 1) "") "proof ran an effect"))
+    (let output (field (field child 1) 0))
+    (expect (string-equal output (string-join (list String "Proved (" names ")\n") "")) output)))
+
+;; Supply a second implementation without changing the staged contract.
+;; A failure in staging or reading the program is not a proof rejection.
+(def rejected () ((module String) (program String) (reason String)) (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((path String)) (Result Unit)
+    (begin
+      (let-ok saved (try-write-file (string-concat path "") program))
+      (let-ok child (try-run-process (risp-path)
+        (list String (string-concat module "") "--json" path)))
+      (let out (field (field child 1) 0))
+      (let-ok failed (expect (if (is-zero (field child 0)) #f #t) (string-concat out "")))
+      (let-ok report (json-parse (string-concat out "")))
+      (let-ok kind (from-checked (json-get report "code") (string-concat out "")))
+      (let-ok static (expect (string-equal (json-stringify kind) "\"risp.static\"") (string-concat out "")))
+      (let-ok file (from-checked (json-get report "file") (string-concat out "")))
+      (let-ok label (expect (string-equal (json-stringify file)
+        (json-stringify (json-string (string-concat module " (generated LF)")))) (string-concat out "")))
+      (expect (string-contains out reason) out)))))
+
+(def test-independent-affine-law () () (Result Unit)
+  (begin
+    (let-ok law (affine))
+    (let-ok verified (accepted "lf/word-property.risp" law "output-is-twice-input-plus-one"))
+    ;; Omit the original program's inline proofs so only the external law fails.
+    (rejected "lf/contracts/word-contract.risp"
+      "(def twice-plus-one () ((x U32)) U32 (add (add x x) 2))" "WordAffine")))
+
+(def test-write-arguments () () (Result Unit)
+  (begin
+    (let-ok law (text-write))
+    (let-ok verified (accepted "lf/write-text.risp" law "save-writes-its-arguments"))
+    (rejected "lf/contracts/write-text.risp"
+      "(def save () ((path String) (text String)) Unit (write-file text path))" "by-write-file")))
+
+(def test-returned-writer () () (Result Unit)
+  (begin
+    (let-ok law (factory))
+    (let-ok verified (accepted "examples/factory-io.risp" law "writer-logs-then-writes"))
+    (let source (read-file "examples/factory-io.risp"))
+    (rejected "lf/contracts/writer-factory.risp"
+      (string-join (string-split source "(write-file path text)") "(write-file text path)")
+      "returned lambda")))
+
+(def test-write-expressions () () (Result Unit)
+  (begin
+    (let-ok law (notes))
+    (let-ok verified (accepted "lf/file-write.risp" law "save-note-law note-writer-law"))
+    (let source (read-file "lf/file-write.risp"))
+    (rejected "lf/contracts/file-write.risp"
+      (string-join (string-split source "note: ") "memo: ") "contents differ")))
+
+;; Test the literal boundary with text that could terminate a declaration.
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol literal-write) (quote ())
+      (quote (WritesFile (write-target save) (str path) (str body)))
+      (quote (by-write save)))))
+
+(def test-literals-are-data () () (Result Unit)
+  (begin
+    (let-ok template (stage-definitions "lf/library/tests/contracts.risp"))
+    (let destination "雪\"))) ; (str body)")
+    (let path (map-put (map-empty String) "path" (string-concat destination "")))
+    (let-ok file (bind-literals template (map-put path "body" "\\\n\t\u{0}\u{7f}\u{88}")))
+    (let files (list (Pair String Json) file))
+    (let proof (list-get-or files 0 (pair "" (json-null))))
+    (let-ok intact (expect (contains-term (field proof 1)
+        (json-array (list Json (json-string "str") (json-string destination))))
+      "literal was changed before native emission"))
+    ((inst with-temp-file Unit) (lambda ((program String)) (Result Unit)
+      (begin
+        (let-ok saved (try-write-file (string-concat program "")
+          "(def save () () Unit (write-file \"雪\\\"))) ; (str body)\" \"\\\\\\n\\t\\u{0}\\u{7f}\\u{88}\"))"))
+        (accepted program (list-get-or files 0 (pair "" (json-null))) "literal-write"))))))
+
+(def test-unbound-literal () () (Result Unit)
+  (begin
+    (let-ok file (stage-definitions "lf/library/tests/contracts.risp"))
+    (match-result (bind-literals file (map-empty String))
+      (ok _ (err Unit "accepted a missing string literal"))
+      (err why (expect (string-contains why "unbound contract literal path") why)))))

@@ -1,0 +1,140 @@
+(import "../proof.risp" check-proofs)
+(import "../examples/nat.risp" (proof as nat-example))
+(import "../examples/vector.risp" (proof as vector-example))
+(import "../data/indexed.risp" indexed-data)
+(import "fixtures.risp" stage-native-input stage-terms replace-term)
+(import "std/test" expect)
+
+(def fixture-path () () String "lf/library/tests/indexed.risp")
+
+(def check-with-nat () ((file (Pair String Json))) (Result Unit)
+  (begin
+    (let-ok nat (nat-example))
+    (check-proofs (list (Pair String Json) nat file))))
+
+(def check-indexed () ((source Json)) (Result Unit)
+  (check-with-nat (pair "indexed.risp" source)))
+
+(def test-vector-length () () (Result Unit)
+  (begin
+    (let-ok vector (vector-example))
+    (check-with-nat vector)))
+
+(def wrong-ih () () Datum
+  (quote ((exact ih) (exact (app (app eq-refl Nat) k)))))
+
+;; The induction hypothesis is about the tail at k, not an arbitrary length.
+(def test-vector-needs-the-right-ih () () (Result Unit)
+  (begin
+    (let-ok vector (vector-example))
+    (let-ok broken (replace-term (fixture-path) "wrong-ih" (field vector 1)))
+    (match-result (check-indexed broken)
+      (ok _ (err Unit "accepted reflexivity in place of the induction hypothesis"))
+      (err reason (expect (string-contains reason "StaticError LF type mismatch") reason)))))
+
+;; The two recursive children have opposite index orders. In the pair case
+;; only the second hypothesis is about b, the predecessor of the first index.
+(def grid () () Datum
+  (quote
+    ((inductive Grid (indices (m Nat) (n Nat))
+       (unit (result Nat-zero Nat-zero))
+       (pair (a Nat) (b Nat) (x (Grid a b)) (y (Grid b a)) (result (app Nat-succ b) a)))
+     (theorem one-by-zero (El (app (app Grid (app Nat-succ Nat-zero)) Nat-zero))
+       (app (app (app (app Grid-pair Nat-zero) Nat-zero) Grid-unit) Grid-unit))
+     (theorem grid-index
+       (Pi (m (El Nat)) (Pi (n (El Nat)) (Pi (g (El (app (app Grid m) n)))
+         (Holds (app (app (app Eq Nat) m) m)))))
+       (by (intro m n g) (induction g)
+         (apply eq-refl)
+         (intro a b x y ih-x ih-y) (apply eq-congr Nat) (exact ih-y))))))
+
+(def test-two-index-family () () (Result Unit)
+  (begin
+    (let-ok source (stage-native-input (fixture-path) "grid"))
+    (check-indexed source)))
+
+(def function-index () () Datum
+  (quote ((inductive Bad (indices (n Nat)) (bad (result Nat-succ))))))
+
+(def test-index-type-checked-by-lf () () (Result Unit)
+  (begin
+    (let-ok source (stage-native-input (fixture-path) "function-index"))
+    (match-result (check-indexed source)
+      (ok _ (err Unit "accepted a function where a natural number is required"))
+      (err reason (expect (string-contains reason "StaticError LF type mismatch") reason)))))
+
+(def fixed-index () () Datum
+  (quote
+    ((inductive At (indices (n Nat)) (here (result Nat-zero)))
+     (theorem trial (Pi (t (El (app At Nat-zero))) (Holds True))
+       (by (intro t) (induction t) (exact true-intro))))))
+
+(def test-induction-cannot-generalize-a-constructor () () (Result Unit)
+  (begin
+    (let-ok source (stage-native-input (fixture-path) "fixed-index"))
+    (match-result (check-indexed source)
+      (ok _ (err Unit "generalized the global constructor Nat-zero"))
+      (err why (expect (string-contains why "distinct variable indices") why)))))
+
+(def indexed-header () () Datum
+  (quote (inductive T (params A) (indices (n Nat)))))
+
+(def rejects () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok header (stage-terms (fixture-path) "indexed-header"))
+    (let-ok ctor (stage-terms (fixture-path) (string-concat name "")))
+    (let decl (json-array (list-push header (json-array ctor))))
+    (let sorts (map-put (map-put (map-empty U32) "Nat" 0) "List" 1))
+    (match-result (indexed-data decl sorts)
+      (ok _ (err Unit (string-concat "unexpected acceptance of " name)))
+      (err why (expect (string-contains why reason) why)))))
+
+(def missing-result () () Datum
+  (quote (c (x Nat))))
+
+(def extra-result-index () () Datum
+  (quote (c (result Nat-zero Nat-zero))))
+
+(def two-results () () Datum
+  (quote (c (result Nat-zero) (result Nat-zero))))
+
+(def duplicate-field () () Datum
+  (quote (c (x Nat) (x Nat) (result x))))
+
+(def nonuniform-index () () Datum
+  (quote (c (x (T A Nat-zero)) (result Nat-zero))))
+
+(def test-index-shape () () (Result Unit)
+  (begin
+    (let-ok a (rejects "missing-result" "must end with"))
+    (let-ok b (rejects "extra-result-index" "wrong number of indices"))
+    (let-ok c (rejects "two-results" "duplicate result"))
+    (let-ok d (rejects "duplicate-field" "duplicate field"))
+    (rejects "nonuniform-index" "wrong number of indices")))
+
+(def later-field () () Datum
+  (quote (c (xs (T k)) (k Nat) (result k))))
+
+(def recursive-index () () Datum
+  (quote (c (xs (T Nat-zero)) (result xs))))
+
+(def lambda-index () () Datum
+  (quote (c (result (lam x x)))))
+
+(def family-as-index () () Datum
+  (quote (c (result (app T Nat-zero)))))
+
+(def nested-recursion () () Datum
+  (quote (c (x (List (T Nat-zero))) (result Nat-zero))))
+
+(def negative-recursion () () Datum
+  (quote (c (x (Pi (t (T Nat-zero)) Nat)) (result Nat-zero))))
+
+(def test-index-positivity-and-scope () () (Result Unit)
+  (begin
+    (let-ok a (rejects "later-field" "later field"))
+    (let-ok b (rejects "recursive-index" "recursive or later field"))
+    (let-ok c (rejects "lambda-index" "expected an index name"))
+    (let-ok d (rejects "family-as-index" "unknown index name"))
+    (let-ok e (rejects "nested-recursion" "recursive fields"))
+    (rejects "negative-recursion" "field sort")))

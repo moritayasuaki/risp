@@ -26,7 +26,9 @@ In this repository, use `cargo tasks list` to bootstrap from source. The [develo
 
 ## Source preparation
 
-Use `risp prove PROGRAM CONTRACT.lf` to check a separate proof file against the program's public functions. A successful run prints the theorem names. `risp prove --json PROGRAM CONTRACT.lf` reports them in a `theorems` array or emits a versioned diagnostic and exits nonzero. Both inputs are filenames. [Prove an arithmetic property](risp-kernel-spec.md#prove-a-function-property-for-every-word) · [Prove what a returned writer does](risp-kernel-spec.md#prove-what-a-returned-writer-does)
+Use `risp prove PROGRAM CONTRACT.lf` to check a plain LF file against the program's public functions. A successful run prints the theorem names. `risp prove --json PROGRAM CONTRACT.lf` reports them in a `theorems` array or emits a versioned diagnostic and exits nonzero. Both inputs are filenames. [Prove an arithmetic property](risp-kernel-spec.md#prove-a-function-property-for-every-word) · [Prove what a returned writer does](risp-kernel-spec.md#prove-what-a-returned-writer-does)
+
+Run the [repository's contract modules](../lf/contracts) as ordinary Risp scripts from the checkout root. For example, `target/debug/risp lf/contracts/word-contract.risp --json` stages the contract and invokes `prove` on `lf/word-property.risp`. Append a program path to check another implementation. Use `--emit` alone to print the generated LF. The scripts use `target/debug/risp` by default for child processes. To use an installed executable throughout, run `RISP=risp risp lf/contracts/word-contract.risp`.
 
 `risp control-certificate FILE` emits the resolved program's continuation-use certificate as a Lean file. Build `ContUse` with Lake and run `lake env lean` on that file to independently check each CPS function's normal exits. [Control rules](risp-host-io.md#linear-continuations) · [Independent checker](../compiler/lean/ContUse.lean)
 

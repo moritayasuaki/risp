@@ -1,0 +1,51 @@
+;; Pass this source after universe-quotients to check-universes.
+(import "../stage.risp" stage-universes)
+(import "../axioms.risp" universe-quotients)
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; The computation law covers representatives. Induction extends it
+    ;; to every class, even when B lives at a different level from A.
+    (invoke universe (symbol uquot-lift-constant)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (R (Pi (x A) (Pi (y A) Prop)))
+        (Pi (Q (apps (inst Quot u v) A R))
+        (Pi (B (Type v)) (Pi (b B)
+        (Pi (q (apps (inst Quot-carrier u v) A R Q))
+          (apps (inst Quot-Eq v) B (apps (inst uquot-constant u v) A R Q B b q) b))))))))
+      (quote
+        (by
+          (intro A R Q B b q)
+          (exact (apps (inst Quot-induction u v) A R Q
+            (lam t (apps (inst Quot-Eq v) B (apps (inst uquot-constant u v) A R Q B b t) b))
+            (apps (inst Quot-lift-mk u v) A R Q B (lam a b)
+              (lam x (lam y (lam h (lam P (lam px px))))))
+            q)))))
+
+    ;; Specialize the two-level proof to the concrete equality quotient.
+    (invoke universe (symbol equality-constant)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v)) (Pi (b B) (Pi (x A)
+          (apps (inst Quot-Eq v) B
+            (apps (inst uquot-constant u v) A (app (inst Quot-Eq u) A)
+              (app (inst uquot-equality u v) A) B b x) b))))))
+      (quote
+        (by
+          (intro A B b x)
+          (exact (apps (inst uquot-lift-constant u v) A (app (inst Quot-Eq u) A)
+            (app (inst uquot-equality u v) A) B b x)))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-quotients.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universe-quotients-lemmas (universe-quotients))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universe-quotients-lemmas client)))
+    (ok (print "Checked equality-constant"))))

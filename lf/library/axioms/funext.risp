@@ -1,0 +1,46 @@
+;; Native Eq compares elements of an abstract sort. For functions use
+;; Leibniz equality, transport along any predicate on the whole function.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; Evaluation preserves equality without assuming extensionality.
+    (invoke theorem (symbol Funext-eval)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (f (Pi (x (El A)) (El B)))
+         (g (Pi (x (El A)) (El B)))
+         (equal (Pi (P (Pi (h (Pi (x (El A)) (El B))) Prop))
+                    (Pi (pf (Holds (app P f))) (Holds (app P g)))))
+         (x (El A))))
+      (quote (Holds (apps Eq B (app f x) (app g x))))
+      (quote
+        ((intro A B f g equal x)
+         (exact (apps equal (lam h (apps Eq B (app f x) (app h x)))
+           (apps eq-refl B (app f x)))))))
+
+    ;; The converse needs ext. An arbitrary observer k then gives equal
+    ;; results on any two functions agreeing at every argument.
+    (invoke theorem (symbol Funext-congr)
+      (quote
+        ((ext (Pi (X Sort) (Pi (Y Sort)
+                   (Pi (a (Pi (t (El X)) (El Y))) (Pi (b (Pi (t (El X)) (El Y)))
+                   (Pi (pointwise (Pi (t (El X)) (Holds (apps Eq Y (app a t) (app b t)))))
+                   (Pi (P (Pi (h (Pi (t (El X)) (El Y))) Prop))
+                   (Pi (pa (Holds (app P a))) (Holds (app P b))))))))))
+         (A Sort)
+         (B Sort)
+         (C Sort)
+         (f (Pi (x (El A)) (El B)))
+         (g (Pi (x (El A)) (El B)))
+         (same (Pi (x (El A)) (Holds (apps Eq B (app f x) (app g x)))))
+         (k (Pi (h (Pi (x (El A)) (El B))) (El C)))))
+      (quote (Holds (apps Eq C (app k f) (app k g))))
+      (quote
+        ((intro ext A B C f g same k)
+         (exact (apps ext A B f g same
+           (lam h (apps Eq C (app k f) (app k h)))
+           (apps eq-refl C (app k f)))))))))

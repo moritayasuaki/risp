@@ -1,0 +1,25 @@
+;; Specialize double-negation elimination without assuming excluded middle.
+(import "../stage.risp" stage-theorems)
+(export theorems instances proof)
+
+(def instance () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (name Symbol) (claim Datum)) (Result Datum)
+  (invoke theorem name
+    (quote ((em (Pi (r Prop) (Holds (app Classical-EM r)))) (p Prop) (q Prop)))
+    claim
+    (quote ((intro em p q h) (apply Classical-dne em) (exact h)))))
+
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (instance theorem (symbol dne-And)
+      (quote (Pi (h (Holds (app Not (app Not (apps And p q))))) (Holds (apps And p q)))))
+    (instance theorem (symbol dne-Or)
+      (quote (Pi (h (Holds (app Not (app Not (apps Or p q))))) (Holds (apps Or p q)))))))
+
+(def instances () () (Result (Pair String Json))
+  (stage-theorems "lf/library/examples/staged-logic.risp"))
+
+;; Standalone callers receive the same named block as importers.
+(def proof () () (Result (Pair String Json))
+  (instances))

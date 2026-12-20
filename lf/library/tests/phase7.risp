@@ -1,0 +1,93 @@
+(import "../tree.risp" contains-term replace-one same-node)
+(import "universes.risp" check-guide)
+(import "fixtures.risp" stage-universes-input replace-term stage-terms)
+(import "../examples/universes.risp" (proof as universes-example))
+(import "../examples/universe-logic.risp" (proof as logic-example))
+(import "../universe/library.risp" check-universes universe-source replay-universes universe-audit)
+(import "../tactic/syntax.risp" items atom head)
+(import "std/test" expect)
+
+(def examples () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (ok (list (Pair String Json) universes logic))))
+
+(def test-universe-guide () () (Result Unit)
+  (check-guide "## Universe hierarchy and polymorphism"))
+
+(def test-audit-levels () () (Result Unit)
+  (begin
+    (let-ok files (examples))
+    (let-ok report (universe-audit files))
+    (let-ok rules (from-checked (json-get report "rules") "missing rule list"))
+    (let-ok closed (expect (same-node rules (json-array (list Json))) "unexpected assumed rules"))
+    (let-ok decls (from-checked (json-get report "theorems") "missing declaration list"))
+    (let found (list-filter (items decls) (lambda ((decl Json)) Bool
+      (begin
+        (let name (json-get decl "name"))
+        (let params (json-get decl "levels"))
+        (if (string-equal (atom (field name 1)) "uleft-inverse-injective")
+          (same-node (field params 1) (json-array (list Json (json-string "u") (json-string "v")))) #f)))))
+    (let lemma (list-get-or found 0 (json-null)))
+    (let-ok signature (from-checked (json-get lemma "type") "missing theorem signature"))
+    (let-ok structured (expect (string-equal (head signature) "Pi") "expected a structured signature"))
+    (expect (i64-equal (u32-to-i64 (list-len found)) +1) "missing two-level injectivity proof")))
+
+(def test-emit-and-replay () () (Result Unit)
+  (begin
+    (let-ok files (examples))
+    (let-ok output (universe-source files))
+    (let-ok instances (stage-terms "lf/library/tests/phase7.risp" "wrong-instance"))
+    (let terms (items output))
+    (let expected (list-get-or instances 0 (json-null)))
+    (let-ok proof (expect (contains-term (json-array terms) expected) "lost level arguments"))
+    (replay-universes (json-array terms))))
+
+(def missing-proof () () Datum
+  (quote ((theorem bad (levels) Prop missing))))
+
+(def test-source-and-audit-check-proof-terms () () (Result Unit)
+  (begin
+    (let-ok invalid (stage-universes-input "lf/library/tests/phase7.risp" "missing-proof"))
+    (let fields (items invalid))
+    (let-ok rejected (match-result (universe-source (list (Pair String Json)
+        (pair "client.risp" (json-array fields))))
+      (ok _ (err Unit "emitted an unchecked theorem"))
+      (err why (expect (string-contains why "client.risp bad unknown name missing") why))))
+    (match-result (universe-audit (list (Pair String Json) (pair "client.risp" (json-array fields))))
+      (ok _ (err Unit "audited an unchecked theorem"))
+      (err why (expect (string-contains why "client.risp bad unknown name missing") why)))))
+
+;; A hand-built leaf must be one valid atom, even outside the Datum path.
+(def test-replay-rejects-invalid-atom () () (Result Unit)
+  (begin
+    (let-ok block (stage-universes-input "lf/library/tests/phase7.risp" "missing-proof"))
+    (let-ok malformed (replace-one block (json-string "missing") (json-string "bad token")))
+    (match-result (replay-universes malformed)
+      (ok _ (err Unit "accepted a malformed syntax atom"))
+      (err why (expect (string-contains why "invalid syntax atom") why)))))
+
+(def wrong-instance () () Datum
+  (quote ((inst uid (succ u)) (inst uid u))))
+
+(def test-wrong-instance-cannot-replay () () (Result Unit)
+  (begin
+    (let-ok files (examples))
+    (let-ok output (universe-source files))
+    (let-ok broken (replace-term "lf/library/tests/phase7.risp" "wrong-instance" output))
+    (match-result (replay-universes broken)
+      (ok _ (err Unit "accepted identity at the wrong universe"))
+      (err why (expect (string-contains why "uid-at-type expected Sort") why)))))
+
+(def wrong-endpoint () () Datum
+  (quote ((app inverse y) (app inverse x))))
+
+(def test-left-inverse-needs-the-correct-endpoint () () (Result Unit)
+  (begin
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (let-ok broken (replace-term "lf/library/tests/phase7.risp" "wrong-endpoint" (field logic 1)))
+    (match-result (check-universes (list (Pair String Json) universes (pair (field logic 0) broken)))
+      (ok _ (err Unit "accepted an incorrect transport"))
+      (err why (expect (string-contains why "uleft-inverse-injective expected") why)))))

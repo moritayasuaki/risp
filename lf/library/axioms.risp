@@ -1,0 +1,62 @@
+;; Each module carries its path and one declaration block. Loading a
+;; theorem module never loads a postulate.
+(import "stage.risp" stage-definitions stage-universes stage-signature)
+(import "sources.risp" library-base append-files joined-sources)
+(import "tactic/expand.risp" expand-files)
+(export classical quotients propext funext choice
+        universe-classical universe-quotients universe-propext universe-funext universe-choice
+        assume-classical assume-quotients assume-propext assume-funext assume-choice native-source)
+
+(def classical () () (Result (Pair String Json))
+  (stage-definitions "lf/library/axioms/classical.risp"))
+
+(def quotients () () (Result (Pair String Json))
+  (stage-definitions "lf/library/axioms/quotients.risp"))
+
+(def propext () () (Result (Pair String Json))
+  (stage-definitions "lf/library/axioms/propext.risp"))
+
+(def funext () () (Result (Pair String Json))
+  (stage-definitions "lf/library/axioms/funext.risp"))
+
+(def choice () () (Result (Pair String Json))
+  (stage-definitions "lf/library/axioms/choice.risp"))
+
+(def universe-classical () () (Result (Pair String Json))
+  (stage-universes "lf/library/axioms/universe-classical.risp"))
+
+(def universe-quotients () () (Result (Pair String Json))
+  (stage-universes "lf/library/axioms/universe-quotients.risp"))
+
+(def universe-propext () () (Result (Pair String Json))
+  (stage-universes "lf/library/axioms/universe-propext.risp"))
+
+(def universe-funext () () (Result (Pair String Json))
+  (stage-universes "lf/library/axioms/universe-funext.risp"))
+
+(def universe-choice () () (Result (Pair String Json))
+  (stage-universes "lf/library/axioms/universe-choice.risp"))
+
+;; Optional native LF rules for clients that want global instances.
+(def assume-classical () () (Result (Pair String Json))
+  (stage-signature "lf/library/axioms/postulates/classical.risp"))
+
+(def assume-quotients () () (Result (Pair String Json))
+  (stage-signature "lf/library/axioms/postulates/quotients.risp"))
+
+(def assume-propext () () (Result (Pair String Json))
+  (stage-signature "lf/library/axioms/postulates/propext.risp"))
+
+(def assume-funext () () (Result (Pair String Json))
+  (stage-signature "lf/library/axioms/postulates/funext.risp"))
+
+(def assume-choice () () (Result (Pair String Json))
+  (stage-signature "lf/library/axioms/postulates/choice.risp"))
+
+;; Assemble structured blocks for a caller of the native checker. This function
+;; expands tactics only. It neither validates proofs nor grants trust.
+(def native-source () ((files (List (Pair String Json)))) (Result (List Json))
+  (begin
+    (let-ok base (library-base #f))
+    (let-ok expanded (expand-files (append-files (field base 0) files)))
+    (ok (joined-sources expanded))))

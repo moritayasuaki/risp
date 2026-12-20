@@ -1,0 +1,212 @@
+(import "fixtures.risp" stage-native-input)
+(import "axioms.risp" verdict group)
+(import "../axioms.risp" propext funext choice assume-propext assume-funext assume-choice native-source)
+(import "../axioms/report.risp" native-assumptions)
+(import "../standard.risp" standard-module)
+(import "../examples/principles.risp" principles-source)
+(import "../examples/propext.risp" (proof as propext-example))
+(import "../examples/funext.risp" (proof as funext-example))
+(import "../examples/choice.risp" (proof as choice-example))
+(import "../examples/choice-exists.risp" (proof as choice-exists-example))
+(import "../audit.risp" check-foundation)
+(import "../tactic/syntax.risp" copy-map items)
+(import "std/test" expect)
+
+;; Each ordinary source works alone with the unchanged constructive base.
+(def conditional () ((library (Pair String Json)) (example (Pair String Json))) (Result Unit)
+  (begin
+    (let-ok base (native-source (list (Pair String Json))))
+    (let-ok code (native-source (list (Pair String Json) library example)))
+    (let-ok strict (check-foundation (items (json-array code)) base))
+    (verdict code "")))
+
+(def test-propext-conditional () () (Result Unit)
+  (begin
+    (let-ok lib (propext))
+    (let-ok example (propext-example))
+    (conditional lib example)))
+
+(def test-funext-conditional () () (Result Unit)
+  (begin
+    (let-ok lib (funext))
+    (let-ok example (funext-example))
+    (conditional lib example)))
+
+(def test-choice-conditional () () (Result Unit)
+  (begin
+    (let-ok lib (choice))
+    (let-ok example (choice-example))
+    (conditional lib example)))
+
+;; The raw signatures are independent too. Check the application with
+;; the selected signature and reject the identical proof without it.
+(def isolated () ((library (Pair String Json)) (postulate (Pair String Json))
+    (example (Pair String Json)) (client Json)) (Result Unit)
+  (begin
+    (let files (list (Pair String Json) library example (pair "client.risp" client)))
+    (let-ok without (native-source (list-map files
+      (lambda ((f (Pair String Json))) (Pair String Json) f))))
+    (let-ok missing (verdict without "unresolved LF term"))
+    (let-ok with-postulate (native-source (list (Pair String Json)
+      (list-get-or files 0 (pair "" (json-null))) postulate
+      (list-get-or files 1 (pair "" (json-null))) (list-get-or files 2 (pair "" (json-null))))))
+    (verdict with-postulate "")))
+
+(def propext-client () () Datum
+  (quote
+    ((theorem transport
+       (Pi (p Prop)
+         (Pi (P (Pi (r Prop) Prop)) (Pi (hp (Holds (app P (apps And p True)))) (Holds (app P p)))))
+       (app Propext-and-true propext)))))
+
+(def test-propext-alone () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/principles.risp" "propext-client"))
+    (let-ok lib (propext))
+    (let-ok ax (assume-propext))
+    (let-ok example (propext-example))
+    (isolated lib ax example input)))
+
+(def funext-client () () Datum
+  (quote
+    ((theorem inverse-law
+       (Pi (A Sort)
+         (Pi (B Sort)
+           (Pi (C Sort)
+             (Pi (f (Pi (x (El A)) (El B)))
+               (Pi (g (Pi (y (El B)) (El A)))
+                 (Pi (inv (Pi (x (El A)) (Holds (apps Eq A (app g (app f x)) x))))
+                   (Pi (k (Pi (h (Pi (x (El A)) (El A))) (El C)))
+                     (Holds (apps Eq C (app k (lam x (app g (app f x)))) (app k (lam x x)))))))))))
+       (app Funext-left-inverse funext)))))
+
+(def test-funext-alone () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/principles.risp" "funext-client"))
+    (let-ok lib (funext))
+    (let-ok ax (assume-funext))
+    (let-ok example (funext-example))
+    (isolated lib ax example input)))
+
+(def choice-client () () Datum
+  (quote
+    ((theorem right-inverse
+       (Pi (A Sort)
+         (Pi (B Sort)
+           (Pi (f (Pi (x (El A)) (El B)))
+             (Pi (onto (Pi (y (El B)) (Pi (p Prop) (Pi (k (Pi (x (El A)) (Pi (h (Holds (apps Eq B (app f x) y))) (Holds p)))) (Holds p)))))
+               (Pi (y (El B))
+                 (Holds
+                   (apps Eq B (app f (apps surj-section A B f (app Classical-choose A) onto y)) y)))))))
+       (by
+         (intro A B f onto y)
+         (exact
+           (apps surj-section-spec
+             A
+             B
+             f
+             (app Classical-choose A)
+             (app Classical-choose-spec A)
+             onto
+             y)))))))
+
+(def test-choice-alone () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/principles.risp" "choice-client"))
+    (let-ok lib (choice))
+    (let-ok ax (assume-choice))
+    (let-ok example (choice-example))
+    (isolated lib ax example input)))
+
+(def dependencies () ((proof Json) (p String) (f String) (c String)) (Result Unit)
+  (begin
+    (let fields (copy-map proof))
+    (let-ok prop (group (json-object fields) "propext" p))
+    (let-ok fun (group (json-object fields) "funext" f))
+    (let-ok pick (group (json-object fields) "choice" c))
+    (let-ok em (group (json-object fields) "classical" "[]"))
+    (let-ok quot (group (json-object fields) "quotients" "[]"))
+    (group (json-object fields) "other" "[]")))
+
+(def test-transitive-dependencies () () (Result Unit)
+  (begin
+    (let-ok code (principles-source))
+    (let-ok checked (verdict (items (json-array code)) ""))
+    (let-ok report (native-assumptions code))
+    (let-ok table (from-checked (json-get report "theorems") "missing theorem table"))
+    (let proofs (copy-map table))
+    (let-ok pure (dependencies (map-get-or proofs "Choice-select-spec" (json-null)) "[]" "[]" "[]"))
+    (let-ok witness (dependencies (map-get-or proofs "chosen-copy" (json-null)) "[]" "[]"
+      "[\"Classical-choose\"]"))
+    (let both "[\"Classical-choose\",\"Classical-choose-spec\"]")
+    (let-ok spec (dependencies (map-get-or proofs "chosen-copy-spec" (json-null))
+      "[]" "[]" (string-concat both "")))
+    (let-ok observed (dependencies (map-get-or proofs "copy-observation" (json-null))
+      "[]" "[\"funext\"]" (string-concat both "")))
+    (dependencies (map-get-or proofs "copy-specification" (json-null))
+      "[\"propext\"]" "[\"funext\"]" both)))
+
+(def arbitrary-witness () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort)
+         (Pi (P (Pi (x (El A)) Prop))
+           (Pi (ex (Pi (p Prop) (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+             (Pi (z (El A)) (Holds (app P z))))))
+       (by (intro A P ex z) (exact (apps Classical-choose-spec A P ex)))))))
+
+(def test-reject-wrong-choice-witness () () (Result Unit)
+  (begin
+    (let-ok ax (assume-choice))
+    (let-ok bad (stage-native-input "lf/library/tests/principles.risp" "arbitrary-witness"))
+    (let-ok code (native-source (list (Pair String Json) ax (pair "wrong.risp" bad))))
+    (verdict code "LF type mismatch")))
+
+(def test-existing-existential-proof () () (Result Unit)
+  (begin
+    (let-ok ax (assume-choice))
+    (let-ok base (standard-module "quantifier-base"))
+    (let-ok example (choice-exists-example))
+    (let-ok code (native-source (list (Pair String Json) base ax example)))
+    (let-ok checked (verdict (items (json-array code)) ""))
+    (let-ok report (native-assumptions code))
+    (let-ok table (from-checked (json-get report "theorems") "no dependencies"))
+    (let-ok spec (from-checked (json-get table "choose-existing-spec") "missing choice proof"))
+    (let fields (copy-map spec))
+    (let-ok standard (group (json-object fields) "standard" "[\"Exists\",\"exists-elim\"]"))
+    (dependencies (json-object fields) "[]" "[]" "[\"Classical-choose\",\"Classical-choose-spec\"]")))
+
+(def reversed-equivalence () () Datum
+  (quote
+    ((theorem backwards
+       (Pi (p Prop)
+         (Pi (q Prop)
+           (Pi (h (Holds (apps Iff q p)))
+             (Pi (C (Pi (r Prop) Prop)) (Pi (hp (Holds (app C p))) (Holds (app C q)))))))
+       (by (intro p q h C hp) (exact (apps propext p q h C hp)))))))
+
+(def test-reject-reversed-equivalence () () (Result Unit)
+  (begin
+    (let-ok ax (assume-propext))
+    (let-ok bad (stage-native-input "lf/library/tests/principles.risp" "reversed-equivalence"))
+    (let-ok code (native-source (list (Pair String Json) ax (pair "bad.risp" bad))))
+    (verdict code "LF type mismatch")))
+
+(def false-reflexivity () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort)
+         (Pi (f (Pi (x (El A)) (El A)))
+           (Pi (g (Pi (x (El A)) (El A)))
+             (Pi (P (Pi (h (Pi (x (El A)) (El A))) Prop))
+               (Pi (pf (Holds (app P f))) (Holds (app P g)))))))
+       (by
+         (intro A f g P pf)
+         (exact (apps funext A A f g (lam x (apps eq-refl A (app f x))) P pf)))))))
+
+(def test-reject-reflexivity-for-different-functions () () (Result Unit)
+  (begin
+    (let-ok ax (assume-funext))
+    (let-ok bad (stage-native-input "lf/library/tests/principles.risp" "false-reflexivity"))
+    (let-ok code (native-source (list (Pair String Json) ax (pair "bad.risp" bad))))
+    (verdict code "LF type mismatch")))

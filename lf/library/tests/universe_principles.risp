@@ -1,0 +1,101 @@
+(import "../tactic/syntax.risp" items)
+(import "fixtures.risp" stage-universes-input)
+(import "../axioms.risp" universe-propext universe-funext universe-choice)
+(import "../universe/library.risp" check-universes universe-source replay-universes)
+(import "../examples/universe-propext.risp" (proof as propext-example))
+(import "../examples/universe-funext.risp" (proof as funext-example))
+(import "../examples/universe-choice.risp" (proof as choice-example))
+(import "../examples/universe-set-ext.risp" (proof as set-ext-example))
+(import "universe_axioms.risp" reject closed-output)
+(import "std/test" expect)
+
+(def test-universe-propext () () (Result Unit)
+  (begin
+    (let-ok p (universe-propext))
+    (let-ok example (propext-example))
+    (check-universes (list (Pair String Json) p example))))
+
+(def test-universe-funext () () (Result Unit)
+  (begin
+    (let-ok f (universe-funext))
+    (let-ok example (funext-example))
+    (check-universes (list (Pair String Json) f example))))
+
+(def test-universe-choice () () (Result Unit)
+  (begin
+    (let-ok c (universe-choice))
+    (let-ok example (choice-example))
+    (check-universes (list (Pair String Json) c example))))
+
+(def test-set-extensionality () () (Result Unit)
+  (begin
+    (let-ok p (universe-propext))
+    (let-ok f (universe-funext))
+    (let-ok example (set-ext-example))
+    (check-universes (list (Pair String Json) p f example))))
+
+(def test-principles-replay-with-no-axioms () () (Result Unit)
+  (begin
+    (let-ok p (universe-propext))
+    (let-ok f (universe-funext))
+    (let-ok c (universe-choice))
+    (let-ok props (propext-example))
+    (let-ok functions (funext-example))
+    (let-ok selection (choice-example))
+    (let-ok sets (set-ext-example))
+    (let files (list (Pair String Json) p f c props functions selection sets))
+    (let-ok block (universe-source files))
+    (let terms (items block))
+    (let-ok closed (closed-output (json-array terms)))
+    (replay-universes (json-array terms))))
+
+(def fixture () ((name String)) (Result Json)
+  (stage-universes-input "lf/library/tests/universe_principles.risp" name))
+
+;; The forward and backward maps by themselves cannot transport an
+;; arbitrary predicate on propositions.
+(def bad-propext () () Datum
+  (quote ((theorem bad-propext (levels) Propext (lam p (lam q (lam h h)))))))
+
+(def test-iff-is-not-equality () () (Result Unit)
+  (begin
+    (let-ok p (universe-propext))
+    (let-ok bad (fixture "bad-propext"))
+    (reject (list (Pair String Json) p (pair "bad.risp" bad)) "bad-propext expected")))
+
+(def bad-funext () () Datum
+  (quote (
+    (theorem bad-funext (levels u v) (inst Funext u v)
+      (lam A (lam B (lam f (lam g (lam pointwise pointwise)))))))))
+
+(def test-pointwise-is-not-function-equality () () (Result Unit)
+  (begin
+    (let-ok f (universe-funext))
+    (let-ok bad (fixture "bad-funext"))
+    (reject (list (Pair String Json) f (pair "bad.risp" bad)) "bad-funext expected")))
+
+;; Nonempty only eliminates into Prop, so a witness cannot be extracted
+;; by specializing the elimination target to an arbitrary data type.
+(def bad-choice () () Datum
+  (quote (
+    (theorem bad-choice (levels u) (inst Choice (succ u))
+      (lam A (lam h (apps h A (lam x x))))))))
+
+(def test-choice-cannot-be-derived-by-elimination () () (Result Unit)
+  (begin
+    (let-ok c (universe-choice))
+    (let-ok bad (fixture "bad-choice"))
+    (reject (list (Pair String Json) c (pair "bad.risp" bad)) "bad-choice expected Sort 0")))
+
+(def bad-spec () () Datum
+  (quote (
+    (theorem bad-spec (levels u)
+      (Pi (sel (inst Choice (succ u))) (Pi (A (Type u)) (Pi (P (Pi (x A) Prop))
+      (Pi (ex (apps (inst Choice-Exists u) A P)) (Pi (z A) (app P z))))))
+      (by (intro sel A P ex z) (exact (apps (inst choose-spec u) sel A P ex)))))))
+
+(def test-choose-spec-must-use-chosen-witness () () (Result Unit)
+  (begin
+    (let-ok c (universe-choice))
+    (let-ok bad (fixture "bad-spec"))
+    (reject (list (Pair String Json) c (pair "bad.risp" bad)) "bad-spec expected")))

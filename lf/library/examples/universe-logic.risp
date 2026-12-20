@@ -1,0 +1,65 @@
+;; Load after universes.risp. Leibniz equality lives in Prop at every level.
+(import "../stage.risp" stage-universes)
+(import "universes.risp" (proof as universes-proof))
+(import "../universe/library.risp" check-universes)
+(export declarations proof main)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol UEq)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (x A) (Pi (y A) Prop))))
+      (quote
+        (lam A (lam x (lam y
+          (Pi (P (Pi (z A) Prop)) (Pi (px (app P x)) (app P y))))))))
+
+    (invoke universe (symbol ueq-refl)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (x A) (apps (inst UEq u) A x x))))
+      (quote (lam A (lam x (lam P (lam px px))))))
+
+    (invoke universe (symbol ueq-symm)
+      (quote (u))
+      (quote
+        (Pi (A (Type u)) (Pi (x A) (Pi (y A)
+        (Pi (xy (apps (inst UEq u) A x y)) (apps (inst UEq u) A y x))))))
+      (quote
+        (by
+          (intro A x y xy)
+          (exact (apps xy (lam z (apps (inst UEq u) A z x))
+                          (apps (inst ueq-refl u) A x))))))
+
+    ;; Transport P from x to g(f(x)), then g(f(y)), then y.
+    (invoke universe (symbol uleft-inverse-injective)
+      (quote (u v))
+      (quote
+        (Pi (A (Type u)) (Pi (B (Type v))
+        (Pi (f (Pi (a A) B)) (Pi (g (Pi (b B) A))
+        (Pi (inverse (Pi (t A) (apps (inst UEq u) A (app g (app f t)) t)))
+        (Pi (x A) (Pi (y A)
+        (Pi (same (apps (inst UEq v) B (app f x) (app f y)))
+          (apps (inst UEq u) A x y))))))))))
+      (quote
+        (by
+          (intro A B f g inverse x y same)
+          (exact (lam P (lam px
+            (apps (app inverse y) P
+              (apps same (lam z (app P (app g z)))
+                (apps (inst ueq-symm u) A (app g (app f x)) x (app inverse x) P px)))))))))
+
+    ;; An equality between types, using the identity defined in universes.risp.
+    (invoke universe (symbol uid-at-zero-eq)
+      (quote ())
+      (quote (apps (inst UEq 1) (Type 0) uid-at-zero Prop))
+      (quote (apps (inst ueq-refl 1) (Type 0) Prop)))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-universes "lf/library/examples/universe-logic.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok universes (universes-proof))
+    (let-ok client (proof))
+    (let-ok checked (check-universes (list (Pair String Json) universes client)))
+    (ok (print "Checked uid-at-zero-eq"))))

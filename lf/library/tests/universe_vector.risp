@@ -1,0 +1,210 @@
+(import "../tactic/syntax.risp" items)
+(import "../universe/library.risp" check-universes)
+(import "../examples/universes.risp" (proof as universes-example))
+(import "../examples/universe-logic.risp" (proof as logic-example))
+(import "../examples/universe-vector.risp" (proof as vector-example))
+(import "fixtures.risp" stage-universes-input)
+(import "universes.risp" reject-universe-cases)
+
+(def nat () () Datum
+  (quote (inductive Nat (levels) (params) (Type 0) (zero) (succ (k Nat)))))
+
+(def naturals () () Datum
+  (cons (nat) (quote ())))
+
+(def paths () () Datum
+  (cons (nat) (quote (
+    (inductive Path (levels) (params) (Type 0) (indices (start Nat) (stop Nat))
+      (stay (i Nat) (result i i))
+      (step (i Nat) (j Nat) (prev (Path i j)) (result i (app Nat-succ j))))))))
+
+(def fixture-path () () String "lf/library/tests/universe_vector.risp")
+
+(def check-source () ((base Json) (source Json)) (Result Unit)
+  (check-universes (list (Pair String Json)
+    (pair "data.risp" base) (pair "indexed.risp" source))))
+
+(def check () ((data String) (name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) data))
+    (let-ok source (stage-universes-input (fixture-path) name))
+    (check-source base source)))
+
+(def reject () ((data String) (name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) data))
+    (let declarations (items base))
+    (reject-universe-cases (fixture-path) name
+      (lambda ((source Json)) (Result Unit) (check-source (json-array declarations) source)))))
+
+;; Both computation rules must fire on cons while the recursive call
+;; stays neutral, even though the index of the unknown tail is zero.
+(def vector-computation () () Datum
+  (quote (
+    (theorem one (levels) Nat (app Nat-succ Nat-zero))
+    (theorem count-cons (levels u)
+      (Pi (A (Type u)) (Pi (x A) (Pi (xs (apps (inst Vec u) A Nat-zero))
+        (apps (inst UEq 0) Nat
+          (apps (inst vec-length u) A one (apps (inst Vec-cons u) A Nat-zero x xs))
+          (app Nat-succ (apps (inst vec-length u) A Nat-zero xs))))))
+      (by (intro A x xs) (exact (apps (inst ueq-refl 0) Nat
+        (app Nat-succ (apps (inst vec-length u) A Nat-zero xs))))))
+    (theorem map-cons (levels u v)
+      (Pi (A (Type u)) (Pi (B (Type v)) (Pi (f (Pi (a A) B))
+      (Pi (x A) (Pi (xs (apps (inst Vec u) A Nat-zero))
+        (apps (inst UEq v) (apps (inst Vec v) B one)
+          (apps (inst vec-map u v) A B f one (apps (inst Vec-cons u) A Nat-zero x xs))
+          (apps (inst Vec-cons v) B Nat-zero (app f x)
+            (apps (inst vec-map u v) A B f Nat-zero xs))))))))
+      (by (intro A B f x xs) (exact (apps (inst ueq-refl v) (apps (inst Vec v) B one)
+        (apps (inst Vec-cons v) B Nat-zero (app f x)
+          (apps (inst vec-map u v) A B f Nat-zero xs)))))))))
+
+(def test-vector-examples-and-computation () () (Result Unit)
+  (begin
+    (let-ok cases (stage-universes-input (fixture-path) "vector-computation"))
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (let-ok vector (vector-example))
+    (check-universes (list (Pair String Json) universes logic vector
+      (pair "computation.risp" cases)))))
+
+;; The motive must receive both indices in order, including for the IH.
+(def path-copy () () Datum
+  (quote (
+    (theorem copy (levels) (Pi (a Nat) (Pi (b Nat) (Pi (p (apps Path a b)) (apps Path a b))))
+      (lam a (lam b (lam p (apps (inst Path-rec 1)
+        (lam s (lam t (lam q (apps Path s t)))) Path-stay
+        (lam i (lam j (lam prev (lam ih (apps Path-step i j ih))))) a b p)))))
+    (theorem copy-step (levels) (Pi (a Nat) (Pi (b Nat) (Pi (p (apps Path a b))
+      (Pi (P (Pi (q (apps Path a (app Nat-succ b))) Prop))
+      (Pi (h (app P (apps Path-step a b (apps copy a b p))))
+        (app P (apps copy a (app Nat-succ b) (apps Path-step a b p))))))))
+      (by (intro a b p P h) (exact h))))))
+
+(def test-two-indices () () (Result Unit)
+  (check "paths" "path-copy"))
+
+(def parameter-index () () Datum
+  (quote (
+    (inductive Point (levels) (params (a Nat)) (Type 0) (indices (i Nat))
+      (base (result a)) (lift (p (Point a)) (result (app Nat-succ a))))
+    (theorem compute (levels) (Pi (a Nat) (Pi (P (Pi (z Nat) Prop))
+      (Pi (h (app P (app Nat-succ a))) (app P (apps (inst Point-fold 1) a Nat a Nat-succ
+        (app Nat-succ a) (apps Point-lift a (app Point-base a)))))))
+      (by (intro a P h) (exact h))))))
+
+(def test-recursive-index-from-parameter () () (Result Unit)
+  (check "naturals" "parameter-index"))
+
+;; The second index has a type determined by the first.
+(def dependent-indices () () Datum
+  (quote (
+    (inductive Mark (levels u) (params (B (Pi (i Nat) (Type u)))) (Type u)
+      (indices (n Nat) (v (app B n))) (mk (k Nat) (x (app B k)) (result k x)))
+    (theorem read (levels u) (Pi (B (Pi (i Nat) (Type u))) (Pi (a Nat) (Pi (b (app B a))
+      (Pi (p (apps (inst Mark u) B a b)) (app B a)))))
+      (lam B (lam a (lam b (lam p (apps (inst Mark-rec u (succ u)) B
+        (lam n (lam v (lam m (app B n)))) (lam k (lam x x)) a b p)))))))))
+
+(def mismatched-indices () () Datum
+  (quote (
+    (universes
+      (inductive Mark (levels u) (params (B (Pi (i Nat) (Type u)))) (Type u)
+        (indices (n Nat) (v (app B n)))
+        (mk (k Nat) (x (app B k)) (result (app Nat-succ k) x)))))))
+
+(def test-dependent-indices () () (Result Unit)
+  (begin
+    (let-ok valid (check "naturals" "dependent-indices"))
+    (reject "naturals" "mismatched-indices")))
+
+(def invalid-indices () () Datum
+  (quote (
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat-zero)) (mk (result Nat-zero))))
+    (universes (inductive Bad (levels) (params) (Type 0) (indices (i Nat)) (mk)))
+    (universes (inductive Bad (levels) (params) (Type 0) (indices (i Nat)) (mk (result Nat))))
+    (universes (inductive Bad (levels) (params) (Type 0) (indices (i Nat)) (mk (result i))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat) (j Nat)) (mk (result Nat-zero)))))))
+
+(def test-invalid-indices-and-results () () (Result Unit)
+  (reject "naturals" "invalid-indices"))
+
+(def invalid-recursive-indices () () Datum
+  (quote (
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (xs Bad) (result Nat-zero))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (xs (Bad k)) (k Nat) (result k))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (k Prop) (xs (Bad k)) (result Nat-zero))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (k Nat) (xs (Bad k k)) (result k))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (xs (Bad Nat-zero)) (result Nat-zero))))
+    (universes
+      (inductive Bad (levels) (params) (Type 0) (indices (i Nat))
+        (mk (k Nat) (xs (Bad (app Nat-succ k))) (result k)))))))
+
+(def test-invalid-recursive-indices () () (Result Unit)
+  (reject "naturals" "invalid-recursive-indices"))
+
+;; The endpoints alone cannot trigger reduction. The recursor needs a constructor.
+(def neutral-fold () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels)
+        (Pi (p (apps Path Nat-zero Nat-zero)) (Pi (P (Pi (t Nat) Prop))
+        (Pi (h (app P Nat-zero)) (app P (apps (inst Path-fold 1) Nat (lam i i)
+          (lam i (lam j (lam prev (app Nat-succ prev)))) Nat-zero Nat-zero p)))))
+        (by (intro p P h) (exact h)))))))
+
+(def test-index-does-not-select-a-branch () () (Result Unit)
+  (reject "paths" "neutral-fold"))
+
+(def wrong-endpoints () () Datum
+  (quote (
+    (universes (theorem bad (levels) (Pi (n Nat) (apps Path n (app Nat-succ n))) Path-stay))
+    (universes
+      (theorem bad (levels) (Pi (a Nat) (Pi (b Nat) (Pi (p (apps Path a b)) (apps Path b a))))
+        (lam a (lam b (lam p p)))))
+    (universes
+      (theorem bad (levels) Nat (apps (inst Path-fold 1) Nat (lam i i)
+        (lam i (lam j (lam prev prev))) Nat-zero (app Nat-succ Nat-zero) (app Path-stay Nat-zero)))))))
+
+(def test-index-mismatches () () (Result Unit)
+  (reject "paths" "wrong-endpoints"))
+
+;; Two neutral children need different recursive calls. Swapping their
+;; indices or reusing the parent indices changes the type of the result.
+(def indexed-recursion () () Datum
+  (quote (
+    (inductive Path (levels u) (params (A (Type u))) (Type u)
+       (indices (start A) (stop A))
+       (identity (i A) (result i i))
+       (concat (i A) (j A) (k A) (p (Path i j)) (q (Path j k)) (result i k)))
+    (theorem copy (levels u)
+       (Pi (A (Type u)) (Pi (i A) (Pi (j A) (Pi (p (apps (inst Path u) A i j)) (apps (inst Path u) A i j)))))
+       (lam A (lam i (lam j (lam p
+         (apps (inst Path-rec u (succ u)) A
+           (lam s (lam t (lam edge (apps (inst Path u) A s t))))
+           (app (inst Path-identity u) A)
+           (lam a (lam b (lam c (lam l (lam r (lam il (lam ir (apps (inst Path-concat u) A a b c il ir))))))))
+           i j p))))))
+    (theorem copy-concat (levels u)
+       (Pi (A (Type u)) (Pi (i A) (Pi (j A) (Pi (k A)
+       (Pi (p (apps (inst Path u) A i j)) (Pi (q (apps (inst Path u) A j k))
+       (Pi (P (Pi (r (apps (inst Path u) A i k)) Prop))
+       (Pi (h (app P (apps (inst Path-concat u) A i j k (apps (inst copy u) A i j p) (apps (inst copy u) A j k q))))
+        (app P (apps (inst copy u) A i k (apps (inst Path-concat u) A i j k p q)))))))))))
+       (by (intro A i j k p q P h) (exact h))))))
+
+(def test-indexed-recursion-on-both-children () () (Result Unit)
+  (check "naturals" "indexed-recursion"))

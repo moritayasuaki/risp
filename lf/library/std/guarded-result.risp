@@ -1,0 +1,44 @@
+;; Load after option.risp and result.risp with the standard signature.
+;; The selected value is itself optional, so passing the guard alone
+;; cannot establish success.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke theorem (symbol guarded-result-iff)
+      (quote ((A Sort) (b (El Bool)) (v (El (app Option A))) (y (El A))))
+      (quote
+        (Holds (apps Iff
+          (apps Eq (app Result (app Option A))
+            (apps Result-ok (app Option A)
+              (apps Bool-ite (app Option A) b v (app Option-none A)))
+            (apps Result-ok (app Option A) (apps Option-some A y)))
+          (apps And (app IsTrue b) (apps Eq (app Option A) v (apps Option-some A y))))))
+      (quote
+        ((intro A b v y)
+         (apply iff-trans _ (apps Eq (app Option A)
+           (apps Bool-ite (app Option A) b v (app Option-none A)) (apps Option-some A y)))
+           (apply Result-ok-iff)
+         (cases b)
+           (simp Bool-ite IsTrue)
+           (rw Bool-ite-true)
+           (apply iff-intro)
+             (intro hit) (apply and-intro) (exact true-is-true) (exact hit)
+             (intro both) (apply and-right (app IsTrue Bool-true)) (exact both))))
+
+    ;; Once an outer condition has been proved, remove just that condition
+    ;; and pass the remaining checks to a more specific equivalence.
+    (invoke theorem (symbol iff-discharge-guard)
+      (quote
+        ((result Prop)
+         (bound Prop)
+         (allowed Prop)
+         (hit Prop)
+         (pair Prop)
+         (limit (Holds bound))
+         (outer (Holds (apps Iff result (apps And (apps And bound allowed) hit))))
+         (inner (Holds (apps Iff (apps And allowed hit) pair)))))
+      (quote (Holds (apps Iff result pair)))
+      (quote ((intro result bound allowed hit pair limit outer inner) (tauto))))))

@@ -1,0 +1,79 @@
+(import "fixtures.risp" stage-terms)
+(import "../examples/left-inverse.risp" (theorems as injectivity-lemmas))
+(import "../stage.risp" stage-theorems)
+(import "../proof.risp" proof-audit proof-source)
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../tree.risp" replace-one)
+(import "../tactic/syntax.risp" render)
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+
+;; A client extends the imported list before any LF has been serialized.
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list-push (injectivity-lemmas theorem)
+    (invoke theorem (symbol identity-injective)
+      (quote ((A Sort) (x (El A)) (y (El A)) (same (Holds (apps Eq A x y)))))
+      (quote (Holds (apps Eq A x y)))
+      (quote ((intro A x y same)
+              (apply involution-injective A (the (Pi (t (El A)) (El A)) (lam t t)))
+                (intro t)
+                (rfl)
+              (exact same))))))
+
+(def test-import-and-specialize () () (Result Unit)
+  (begin
+    (let-ok file (stage-theorems "lf/library/tests/inline.risp"))
+    (let-ok report (proof-audit (list (Pair String Json) file) #f #f))
+    (list-fold (list String "left-inverse-injective" "involution-injective" "identity-injective")
+      (ok (unit)) (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (let-ok deps (from-checked (json-get report name) (string-concat "missing " name)))
+          (expect (string-contains (json-stringify deps) "eq-subst") "missing equality evidence"))))))
+
+;; Use the actual quoted example in the guide, including its function type.
+(def guide () () String
+  (begin
+    (let text (read-file "lf/library/README.md"))
+    (let block (list-get-or (string-split text "```risp\n") 1 ""))
+    (list-get-or (string-split block "\n```") 0 "")))
+
+(def verify () ((program String)) (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((path String)) (Result Unit)
+    (begin
+      (let-ok saved (try-write-file (string-concat path "") program))
+      (let-ok file (stage-theorems path))
+      (let-ok text (proof-source (list (Pair String Json) file) #f #f))
+      (ok (unit))))))
+
+(def test-guide () () (Result Unit)
+  (verify (guide)))
+
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    ;; Modify the quoted syntax of the Risp producer itself before stage.
+    (let-ok program (boot-read (guide)))
+    (let-ok edits (stage-terms "lf/library/tests/inline.risp" name))
+    (let-ok broken (replace-one (list-get-or program 0 (json-null))
+      (list-get-or edits 0 (json-null)) (list-get-or edits 1 (json-null))))
+    (match-result (verify (render broken))
+      (ok _ (err Unit "accepted an invalid inline theorem"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def false-evidence () () Datum
+  (quote ((exact hp) (exact true-intro))))
+
+(def test-false-evidence () () (Result Unit)
+  (reject "false-evidence" "LF type mismatch"))
+
+(def improper-binders () () Datum
+  (quote ((quote ((p Prop) (hp (Holds p)))) (cons (quote (p Prop)) (quote invalid)))))
+
+(def test-improper-binders () () (Result Unit)
+  (reject "improper-binders" "expected a list of theorem binders"))
+
+(def improper-proof () () Datum
+  (quote ((quote ((intro p hp) (exact hp))) (cons (quote (intro p hp)) (quote invalid)))))
+
+(def test-improper-proof () () (Result Unit)
+  (reject "improper-proof" "expected a proper list in theorem syntax"))

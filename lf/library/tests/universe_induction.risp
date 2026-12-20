@@ -1,0 +1,126 @@
+(import "../tactic/syntax.risp" items)
+(import "../tree.risp" contains-term)
+(import "fixtures.risp" stage-universes-input)
+(import "../universe/library.risp" check-universes universe-source replay-universes)
+(import "std/test" expect)
+
+(def nat () () Datum
+  (quote (inductive Nat (levels) (params) (Type 0) (zero) (succ (n Nat)))))
+
+(def naturals () () Datum
+  (cons (nat) (quote ())))
+
+(def vectors () () Datum
+  (cons (nat) (quote (
+    (inductive Vec (levels u) (params (A (Type u))) (Type u) (indices (n Nat))
+      (nil (result Nat-zero)) (cons (k Nat) (x A) (xs (Vec k)) (result (app Nat-succ k))))))))
+
+(def fixture () ((name String)) (Result Json)
+  (stage-universes-input "lf/library/tests/universe_induction.risp" name))
+
+(def files () ((data String) (proof String)) (Result (List (Pair String Json)))
+  (begin
+    (let-ok declarations (fixture data))
+    (let-ok client (fixture proof))
+    (ok (list (Pair String Json)
+      (pair "data.risp" declarations) (pair "proof.risp" client)))))
+
+(def reject () ((data String) (proof String) (reason String)) (Result Unit)
+  (begin
+    (let-ok inputs (files data (string-concat proof "")))
+    (match-result (check-universes inputs)
+      (ok _ (err Unit (string-concat "accepted invalid induction " proof)))
+      (err why (expect (string-contains why reason) why)))))
+
+;; The declaration and the client use different universe parameters. The
+;; induction hypothesis should solve the last premise of step directly.
+(def sequences () () Datum
+  (quote (
+    (inductive Seq (levels u) (params (A (Type u))) (Type u)
+      (nil) (cons (x A) (xs Seq))))))
+
+(def seq-elim () () Datum
+  (quote (
+    (theorem seq-elim (levels v) (Pi (A (Type v)) (Pi (P (Pi (ys (app (inst Seq v) A)) Prop))
+      (Pi (base (app P (app (inst Seq-nil v) A)))
+      (Pi (step (Pi (x A) (Pi (xs (app (inst Seq v) A))
+        (Pi (h (app P xs)) (app P (apps (inst Seq-cons v) A x xs))))))
+      (Pi (xs (app (inst Seq v) A)) (app P xs))))))
+      (by (intro A P base step xs) (induction xs)
+          (apply base) (intro x rest ih) (apply step) (apply ih))))))
+
+(def test-sequence-induction-and-replay () () (Result Unit)
+  (begin
+    (let-ok inputs (files "sequences" "seq-elim"))
+    (let-ok block (universe-source inputs))
+    (let body (items block))
+    (let-ok uses-ind (expect (contains-term (json-array body) (json-string "Seq-ind")) "missing Seq-ind application"))
+    (replay-universes (json-array body))))
+
+;; Both the length and the vector must be abstracted in the motive.
+(def vec-elim () () Datum
+  (quote (
+    (theorem vec-elim (levels v)
+      (Pi (A (Type v)) (Pi (P (Pi (i Nat) (Pi (ys (apps (inst Vec v) A i)) Prop)))
+      (Pi (base (apps P Nat-zero (app (inst Vec-nil v) A)))
+      (Pi (step (Pi (k Nat) (Pi (x A) (Pi (tail (apps (inst Vec v) A k))
+        (Pi (h (apps P k tail)) (apps P (app Nat-succ k) (apps (inst Vec-cons v) A k x tail)))))))
+      (Pi (n Nat) (Pi (xs (apps (inst Vec v) A n)) (apps P n xs)))))))
+      (by (intro A P base step n xs) (induction xs)
+          (apply base) (intro k x rest ih) (apply step) (apply ih))))))
+
+(def test-indexed-induction () () (Result Unit)
+  (begin
+    (let-ok inputs (files "vectors" "vec-elim"))
+    (check-universes inputs)))
+
+;; Avoid the current level, an earlier global and a binder in the goal.
+;; A single intro can continue into the product returned by the motive.
+(def shadowing () () Datum
+  (quote (
+    (theorem _ind0_ (levels) (Type 0) Prop)
+    (theorem shadow (levels _ind0) (Pi (n Nat) (Pi (_ind0__ Prop) (Pi (h _ind0__) _ind0__)))
+      (by (intro n) (induction n) (intro p h) (exact h)
+          (intro k ih p h) (apply ih) (exact h))))))
+
+(def test-fresh-motive-binders () () (Result Unit)
+  (begin
+    (let-ok inputs (files "naturals" "shadowing"))
+    (check-universes inputs)))
+
+(def constant-index () () Datum
+  (quote (
+    (theorem bad (levels u) (Pi (A (Type u)) (Pi (xs (apps (inst Vec u) A Nat-zero))
+      (Pi (p Prop) (Pi (h p) p)))) (by (intro A xs) (induction xs))))))
+
+(def test-index-must-be-a-local-variable () () (Result Unit)
+  (reject "vectors" "constant-index" "distinct variable indices"))
+
+(def global-target () () Datum
+  (quote ((theorem bad (levels) Prop (by (induction Nat-zero))))))
+
+(def proof-target () () Datum
+  (quote (
+    (theorem bad (levels) (Pi (p Prop) (Pi (h p) p))
+      (by (intro p h) (induction h))))))
+
+(def test-induction-requires-a-datatype-variable () () (Result Unit)
+  (begin
+    (let-ok a (reject "naturals" "global-target" "one local datatype variable"))
+    (reject "naturals" "proof-target" "missing induction principle")))
+
+(def wrong-index () () Datum
+  (quote (
+    (theorem bad (levels) (Pi (P (Pi (x Nat) Prop)) (Pi (z (app P Nat-zero)) (Pi (n Nat) (app P n))))
+      (by (intro P z n) (induction n) (exact z) (intro k ih) (exact ih))))))
+
+(def test-induction-hypothesis-has-the-smaller-index () () (Result Unit)
+  (reject "naturals" "wrong-index" "Nat-succ"))
+
+(def data-motive () () Datum
+  (quote (
+    (theorem bad (levels) (Pi (n Nat) (Type 0))
+      (by (intro n) (induction n) (exact Prop) (intro k ih) (exact Prop))))))
+
+(def test-induction-requires-prop-motive () () (Result Unit)
+  (reject "naturals" "data-motive" "expected Sort 0"))

@@ -1,0 +1,106 @@
+;; Produce a local proof and its Holds type. The native checker checks
+;; every argument of the application, even when the result goes unused.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" atom items tail copy-map telescope unapply)
+(import "match.risp" slots infer-args substitute beta instantiate)
+(import "../data/terms.risp" holds apps join-args)
+(import "std/test" expect)
+(export infer-proof specialize-fact apply-iff)
+
+;; Fully apply a named proof. Substitute in its conclusion simultaneously,
+;; so that names in the caller cannot be captured by the lemma's binders.
+(def infer-proof () ((env (Map Json)) (call (List Json))) (Result (Pair Json Json))
+  (begin
+    (let name (atom (list-get-or call 0 (json-null))))
+    (let-ok known (expect (map-has env name) (string-concat "unknown proof " name)))
+    (let split (telescope (map-get-or env name (json-null)) (list Json)))
+    (let result (items (field split 1)))
+    (let-ok prop (expect (string-equal (atom (list-get-or result 0 (json-null))) "Holds")
+      "expected a proof ending in Holds"))
+    (let-ok args (slots (items (json-array (field split 0))) (tail (json-array call))))
+    (let-ok term (instantiate name (field split 0) (copy-map (json-object args))))
+    (let conclusion (list-get-or result 1 (json-null)))
+    (ok (pair (holds (beta (substitute conclusion args))) term))))
+
+;; Match one side of a named equivalence. A local fact supplies the
+;; source of the implication, while a goal supplies its destination.
+(def match-iff () ((env (Map Json)) (call (List Json)) (label String) (ty Json) (right Bool))
+    (Result (Pair (List Json) Json))
+  (begin
+    (let name (atom (list-get-or call 0 (json-null))))
+    (let-ok known (expect (map-has env name) (string-concat "unknown equivalence " name)))
+    (let split (telescope (map-get-or env name (json-null)) (list Json)))
+    (let result (items (field split 1)))
+    (let parts (unapply (list-get-or result 1 (json-null))))
+    (let-ok valid (expect (if (string-equal (atom (list-get-or result 0 (json-null))) "Holds")
+      (if (lex-equal (list-len parts) 3) (string-equal (atom (list-get-or parts 0 (json-null))) "Iff") #f) #f)
+      (string-concat "expected an Iff proof from " name)))
+    (let-ok explicit (slots (items (json-array (field split 0))) (tail (json-array call))))
+    (let src (list-get-or parts (if right 2 1) (json-null)))
+    (let-ok args (match-result (infer-args src (list-get-or (items ty) 1 (json-null)) explicit)
+      (ok bindings (ok bindings))
+      (err why (err (Map Json) (string-join (list String (string-concat name "")
+        " does not match " label ". " why) "")))))
+    (let-ok term (instantiate name (field split 0) (copy-map (json-object args))))
+    (let sides (unapply (beta (substitute (list-get-or result 1 (json-null)) args))))
+    (ok (pair sides term))))
+
+(def use-iff () ((env (Map Json)) (call (List Json)) (h String) (ty Json) (rev Bool))
+    (Result (Pair Json Json))
+  (begin
+    (let-ok lemma (match-iff env call (string-concat h "") ty rev))
+    (let sides (field lemma 0))
+    (let evidence (apps (json-string (if rev "iff-backward" "iff-forward"))
+      (list Json (list-get-or sides 1 (json-null)) (list-get-or sides 2 (json-null))
+        (field lemma 1) (json-string h))))
+    (ok (pair (holds (list-get-or sides (if rev 1 2) (json-null))) evidence))))
+
+;; Leave the other side as the last premise of iff-forward/iff-backward.
+(def apply-iff () ((env (Map Json)) (args (List Json)) (goal Json)) (Result (List Json))
+  (begin
+    (let spec (list-get-or args 0 (json-null)))
+    (let direction (atom (list-get-or (items spec) 0 (json-null))))
+    (let forward (string-equal direction "mp"))
+    (let-ok form (expect (if (lex-equal (list-len args) 1)
+      (if forward #t (string-equal direction "mpr")) #f)
+      "expected (apply (mp lemma ...)) or (apply (mpr lemma ...))"))
+    (let ty (items goal))
+    (let-ok prop (expect (string-equal (atom (list-get-or ty 0 (json-null))) "Holds")
+      "applying an equivalence expects a Holds goal"))
+    (let-ok lemma (match-iff env (tail (list-get-or args 0 (json-null))) "goal" (json-array ty) forward))
+    (ok (list Json (json-string (if forward "iff-forward" "iff-backward"))
+      (list-get-or (field lemma 0) 1 (json-null)) (list-get-or (field lemma 0) 2 (json-null))
+      (field lemma 1)))))
+
+;; Turn a logical specialization into the corresponding ordinary lemma
+;; application. List-all needs the selected element and its membership.
+(def elimination () ((name String) (ty Json) (args (List Json))) (Result (List Json))
+  (begin
+    (let parts (unapply (list-get-or (items ty) 1 (json-null))))
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let rule (if (string-equal op "Forall") "forall-elim"
+      (if (string-equal op "List-all") "List-all-elim"
+      (if (string-equal op "Imp") "imp-elim" ""))))
+    (let-ok valid (expect (if (string-equal rule "") #f #t)
+      "specialize expects Pi, Forall, List-all or Imp"))
+    (let prefix (join-args (list Json (json-string rule)) (tail (json-array parts))))
+    (ok (join-args (list-push prefix (json-string name)) args))))
+
+(def specialize-fact () ((env (Map Json)) (locals (Map Json)) (op String) (args (List Json)))
+    (Result (Pair Json Json))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let-ok local (expect (map-has locals name) (string-concat "unknown local hypothesis " name)))
+    (let ty (items (map-get-or locals name (json-null))))
+    (let kind (atom (list-get-or ty 0 (json-null))))
+    (let specialize (string-equal op "specialize"))
+    (if (if specialize (string-equal kind "Pi") #f)
+      (infer-proof env args)
+      (begin
+        (let-ok valid (expect (string-equal kind "Holds") (string-concat op " expects a Holds hypothesis")))
+        (let rest (tail (json-array args)))
+        (if specialize
+          (begin
+            (let-ok call (elimination name (json-array ty) rest))
+            (infer-proof env call))
+          (use-iff env rest name (json-array ty) (string-equal op "mpr")))))))

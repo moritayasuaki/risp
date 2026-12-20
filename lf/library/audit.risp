@@ -1,0 +1,152 @@
+;; Inspect the same expanded LF that goes to the native checker. The checker
+;; establishes validity and resolution. This pass accounts for assumptions.
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "tree.risp" validate-tree same-node)
+(import "tactic/syntax.risp" atom items tail copy-map)
+(import "std/test" expect)
+(export audit audit-json check-foundation audit-strict declarations allowed-rules references inventory)
+
+;; Keep the declaration order across blocks. Fail closed on input outside
+;; the expanded LF grammar, including duplicate names that could mask a rule.
+(def declarations () ((blocks (List Json))) (Result (List Json))
+  (begin
+    (let-ok tokens (validate-tree (json-array blocks)))
+    (let-ok state (list-fold blocks (ok (pair (map-empty Bool) (list Json)))
+      (lambda ((prior (Result (Pair (Map Bool) (List Json)))) (block Json))
+          (Result (Pair (Map Bool) (List Json)))
+        (begin
+          (let-ok acc prior)
+          (let raw (json-as-array block))
+          (let-ok lf (expect (string-equal (atom (list-get-or (field raw 1) 0 (json-null))) "lf")
+            "audit expects only expanded LF blocks"))
+          (list-fold (tail block) (ok acc)
+            (lambda ((prev (Result (Pair (Map Bool) (List Json)))) (decl Json))
+                (Result (Pair (Map Bool) (List Json)))
+              (begin
+                (let-ok current prev)
+                (let raw (json-as-array decl))
+                (let row (field raw 1))
+                (let tag (atom (list-get-or row 0 (json-null))))
+                (let name (atom (list-get-or row 1 (json-null))))
+                (let valid (if (string-equal tag "theorem") (lex-equal (list-len row) 4)
+                  (if (if (string-equal tag "rule") #t (string-equal tag "family"))
+                    (lex-equal (list-len row) 3) #f)))
+                (let-ok shape (expect (if (lex-identifier (string-concat name "")) valid #f)
+                  "audit expects expanded LF declarations"))
+                (let-ok fresh (expect (if (map-has (field current 0) name) #f #t)
+                  (string-concat "duplicate LF declaration " name)))
+                (ok (pair (map-put (field current 0) name #t) (list-push (field current 1) decl))))))))))
+    (ok (field state 1))))
+
+;; Compare complete type trees. A name match by itself never grants a rule.
+(def rule-types () ((decls (List Json))) (Map Json)
+  (begin
+    (let-mut rules (map-empty Json))
+    (for-each decl decls
+      (begin
+        (let row (items decl))
+        (if (string-equal (atom (list-get-or row 0 (json-null))) "rule")
+          (begin
+            (let name (atom (list-get-or row 1 (json-null))))
+            (assign-root rules (map-put rules name (list-get-or row 2 (json-null))))
+            (unit))
+          (unit))))
+    rules))
+
+(def allowed-rules () ((decls (List Json)) (trusted (List Json))) (Result Unit)
+  (begin
+    (let-ok foundation (declarations trusted))
+    (let allowed (rule-types foundation))
+    (let actual (rule-types decls))
+    (list-fold (map-keys actual) (ok (unit))
+      (lambda ((prev (Result Unit)) (id String)) (Result Unit)
+        (begin
+          (let-ok checked prev)
+          (expect (if (map-has allowed id)
+            (same-node (map-get-or actual id (json-null)) (map-get-or allowed id (json-null))) #f)
+            (string-concat "rule outside the trusted foundation " id)))))))
+
+(def check-foundation () ((source (List Json)) (trusted (List Json))) (Result Unit)
+  (begin
+    (let-ok decls (declarations source))
+    (allowed-rules decls trusted)))
+
+;; Follow the native resolver's distinct namespaces for types and terms.
+;; The head of a family application is always global. A Pi name binds in
+;; the codomain only, and lambda names bind only within their own bodies.
+(def references () ((node Json) (ty Bool) (locals (Map Json)) (seen (Map Bool))) (Map Bool)
+  (if (string-equal (json-kind node) "string")
+    (begin
+      (let name (atom node))
+      (if (if ty #f (map-has locals name)) seen (map-put seen name #t)))
+    (begin
+      (let xs (items node))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (string-equal op "Pi")
+        (begin
+          (let param (items (list-get-or xs 1 (json-null))))
+          (let name (atom (list-get-or param 0 (json-null))))
+          (let before (references (list-get-or param 1 (json-null)) #t (copy-map (json-object locals)) seen))
+          (references (list-get-or xs 2 (json-null)) #t (map-put locals name (json-null)) before))
+        (if ty
+          (list-fold (tail (json-array xs)) (map-put seen op #t)
+            (lambda ((refs (Map Bool)) (arg Json)) (Map Bool)
+              (references arg #f (copy-map (json-object locals)) refs)))
+          (if (string-equal op "lam")
+            (begin
+              (let name (atom (list-get-or xs 1 (json-null))))
+              (references (list-get-or xs 2 (json-null)) #f (map-put locals name (json-null)) seen))
+            (if (string-equal op "arg")
+              (references (list-get-or xs 1 (json-null)) #f locals seen)
+              (if (if (string-equal op "app") #t (if (string-equal op "the") #t (string-equal op "cat")))
+                (begin
+                  (let left (references (list-get-or xs 1 (json-null)) (string-equal op "the")
+                    (copy-map (json-object locals)) seen))
+                  (references (list-get-or xs 2 (json-null)) #f locals left))
+                ;; Other checked term forms name executables or literals.
+                seen))))))))
+
+;; Declarations only mention earlier names. Cache each closure once,
+;; then union the closures of the direct dependencies of each new entry.
+(def inventory () ((decls (List Json))) Json
+  (begin
+    (let-mut known (map-empty (List String)))
+    (let-mut report (map-empty Json))
+    (for-each decl decls
+      (begin
+        (let row (items decl))
+        (let tag (atom (list-get-or row 0 (json-null))))
+        (let name (atom (list-get-or row 1 (json-null))))
+        (let proof (string-equal tag "theorem"))
+        (let signature (references (list-get-or row 2 (json-null)) #t (map-empty Json) (map-empty Bool)))
+        (let direct (if proof
+          (references (list-get-or row 3 (json-null)) #f (map-empty Json) signature) signature))
+        (let-mut rules (if (string-equal tag "rule")
+          (map-put (map-empty Bool) (string-concat name "") #t) (map-empty Bool)))
+        (for-each id (map-keys direct)
+          (for-each rule (map-get-or known id (list String))
+            (begin (assign-root rules (map-put rules rule #t)) (unit))))
+        (let deps (map-keys rules))
+        (assign-root report (if proof (map-put report (string-concat name "")
+          (json-array (list-map deps (lambda ((id String)) Json (json-string id))))) report))
+        (assign-root known (map-put known name deps))
+        (unit)))
+    (json-object report)))
+
+(def audit-json () ((source (List Json))) (Result Json)
+  (begin
+    (let-ok decls (declarations source))
+    (ok (inventory decls))))
+
+;; The text interface exports a report, never the proof declarations.
+(def audit () ((source (List Json))) (Result String)
+  (begin
+    (let-ok report (audit-json source))
+    (ok (json-stringify report))))
+
+;; In combined mode inspect the same declarations for both checks.
+(def audit-strict () ((source (List Json)) (trusted (List Json))) (Result String)
+  (begin
+    (let-ok decls (declarations source))
+    (let-ok checked (allowed-rules (items (json-array decls)) trusted))
+    (ok (json-stringify (inventory decls)))))

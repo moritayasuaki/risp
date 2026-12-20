@@ -1,0 +1,123 @@
+;; Define negation, truth and equivalence using the primitive connectives.
+;; These definitions unfold when LF compares two types.
+(export logic)
+
+(def logic () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Not)
+      (quote ((p Prop)))
+      (quote Prop)
+      (quote (app (app Imp p) False)))
+
+    (invoke define (symbol True)
+      (quote ())
+      (quote Prop)
+      (quote (app Not False)))
+
+    (invoke define (symbol true-intro)
+      (quote ())
+      (quote (Holds True))
+      (quote (app (app (app imp-intro False) False) (app imp-id False))))
+
+    (invoke define (symbol not-intro)
+      (quote ((p Prop)))
+      (quote (Pi (f (Pi (hp (Holds p)) (Holds False))) (Holds (app Not p))))
+      (quote (app (app imp-intro p) False)))
+
+    (invoke define (symbol not-elim)
+      (quote ((p Prop)))
+      (quote (Pi (hn (Holds (app Not p))) (Pi (hp (Holds p)) (Holds False))))
+      (quote (app (app imp-elim p) False)))
+
+    ;; A contradiction between hp and hn proves any q.
+    (invoke define (symbol absurd)
+      (quote ((p Prop) (q Prop)
+              (hp (Holds p))
+              (hn (Holds (app Not p)))))
+      (quote (Holds q))
+      (quote (app (app false-elim q) (app (app (app not-elim p) hn) hp))))
+
+    (invoke define (symbol double-neg-intro)
+      (quote ((p Prop)
+              (hp (Holds p))))
+      (quote (Holds (app Not (app Not p))))
+      (quote (app (app not-intro (app Not p)) (lam hn (app (app (app not-elim p) hn) hp)))))
+
+    ;; Given p -> q, a refutation of q refutes p.
+    (invoke define (symbol contrapose)
+      (quote ((p Prop) (q Prop)
+              (f (Pi (hp (Holds p)) (Holds q)))
+              (hn (Holds (app Not q)))))
+      (quote (Holds (app Not p)))
+      (quote (app (app not-intro p) (lam hp (app (app (app not-elim q) hn) (app f hp))))))
+
+    ;; Eliminate the left alternative using a proof of its negation.
+    (invoke define (symbol or-resolve-left)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (app (app Or p) q)))
+              (hn (Holds (app Not p)))))
+      (quote (Holds q))
+      (quote
+        (app (app (app (app (app (app or-elim p) q) q) h)
+          (lam hp (app (app (app (app absurd p) q) hp) hn)))
+          (app imp-id q))))
+
+    (invoke define (symbol Iff)
+      (quote ((p Prop) (q Prop)))
+      (quote Prop)
+      (quote (app (app And (app (app Imp p) q)) (app (app Imp q) p))))
+
+    (invoke define (symbol iff-intro)
+      (quote ((p Prop) (q Prop)
+              (f (Pi (hp (Holds p)) (Holds q)))
+              (g (Pi (hq (Holds q)) (Holds p)))))
+      (quote (Holds (app (app Iff p) q)))
+      (quote
+        (app (app (app (app and-intro (app (app Imp p) q)) (app (app Imp q) p))
+          (app (app (app imp-intro p) q) f))
+          (app (app (app imp-intro q) p) g))))
+
+    (invoke define (symbol iff-forward)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (app (app Iff p) q)))))
+      (quote (Pi (hp (Holds p)) (Holds q)))
+      (quote
+        (app (app (app imp-elim p) q)
+          (app (app (app and-left (app (app Imp p) q)) (app (app Imp q) p)) h))))
+
+    (invoke define (symbol iff-symm)
+      (quote ((p Prop) (q Prop)))
+      (quote (Pi (h (Holds (app (app Iff p) q))) (Holds (app (app Iff q) p))))
+      (quote (app (app and-swap (app (app Imp p) q)) (app (app Imp q) p))))
+
+    (invoke define (symbol iff-backward)
+      (quote ((p Prop) (q Prop)
+              (h (Holds (app (app Iff p) q)))))
+      (quote (Pi (hq (Holds q)) (Holds p)))
+      (quote
+        (app (app (app imp-elim q) p)
+          (app (app (app and-right (app (app Imp p) q)) (app (app Imp q) p)) h))))
+
+    ;; Factor a proof through an intermediate proposition. Partial application
+    ;; ends in imp-elim, so LF does not duplicate a large final argument when
+    ;; both directions of an equivalence use the same evidence.
+    (invoke define (symbol via)
+      (quote ((p Prop) (q Prop)
+              (f (Pi (h (Holds p)) (Holds q)))))
+      (quote (Pi (h (Holds p)) (Holds q)))
+      (quote (app (app (app imp-elim p) q) (app (app (app imp-intro p) q) f))))
+
+    (invoke define (symbol iff-trans)
+      (quote ((p Prop) (q Prop) (r Prop)
+              (h (Holds (app (app Iff p) q)))))
+      (quote (Pi (k (Holds (app (app Iff q) r))) (Holds (app (app Iff p) r))))
+      (quote
+        (app (app (app via (app (app Iff q) r)) (app (app Iff p) r))
+          (lam k
+            (app (app (app (app iff-intro p) r)
+              (app (app (app (app (app imp-trans p) q) r)
+                (app (app (app iff-forward p) q) h))
+                (app (app (app iff-forward q) r) k)))
+              (app (app (app (app (app imp-trans r) q) p)
+                (app (app (app iff-backward q) r) k))
+                (app (app (app iff-backward p) q) h)))))))))

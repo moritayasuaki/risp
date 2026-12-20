@@ -1,0 +1,145 @@
+(import "fixtures.risp" stage-native-input)
+(import "../axioms.risp" classical quotients assume-classical assume-quotients native-source)
+(import "../axioms/report.risp" native-assumptions)
+(import "../examples/assumptions.risp" example-source)
+(import "../examples/classical.risp" (proof as classical-example))
+(import "../examples/quotients.risp" (proof as quotient-example))
+(import "fixtures/axioms.risp" (proof as axiom-fixture))
+(import "../audit.risp" check-foundation declarations)
+(import "../native.risp" verify-module)
+(import "../tactic/syntax.risp" copy-map items atom)
+(import "std/test" expect)
+
+;; Feed the library's actual expanded output to the existing LF checker.
+(def verdict () ((source (List Json)) (failure String)) (Result Unit)
+  (match-result (verify-module "axioms" source)
+    (ok _ (expect (string-equal failure "") (string-concat "expected " failure)))
+    (err why (expect (if (string-equal failure "") #f (string-contains why failure)) why))))
+
+(def group () ((proof Json) (name String) (expected String)) (Result Unit)
+  (begin
+    (let-ok actual (from-checked (json-get proof name) (string-concat "missing group " name)))
+    (expect (string-equal (json-stringify actual) expected) (json-stringify proof))))
+
+(def test-libraries-add-no-assumptions () () (Result Unit)
+  (begin
+    (let-ok c (classical))
+    (let-ok q (quotients))
+    (let-ok base (native-source (list (Pair String Json))))
+    (let-ok em (classical-example))
+    (let-ok quot (quotient-example))
+    (let-ok source (native-source (list (Pair String Json) c q em quot)))
+    (let-ok strict (check-foundation (items (json-array source)) base))
+    (let-ok checked (verdict (items (json-array source)) ""))
+    (let-ok report (native-assumptions source))
+    (let-ok table (from-checked (json-get report "theorems") "missing dependency table"))
+    (let proofs (copy-map table))
+    (let-ok no-em (group (map-get-or proofs "Classical-peirce" (json-null)) "classical" "[]"))
+    (group (map-get-or proofs "first-field-lift-mk" (json-null)) "quotients" "[]")))
+
+(def test-explicit-postulates-and-transitive-dependencies () () (Result Unit)
+  (begin
+    (let-ok example (example-source))
+    (let-ok fixture (axiom-fixture))
+    (let source (list-push example (field fixture 1)))
+    (let-ok checked (verdict (items (json-array source)) ""))
+    (let-ok report (native-assumptions source))
+    (let-ok table (from-checked (json-get report "theorems") "missing theorem dependencies"))
+    (let proofs (copy-map table))
+    (let-ok pure (group (map-get-or proofs "Classical-dne" (json-null)) "classical" "[]"))
+    (let-ok shadow (group (map-get-or proofs "local-only" (json-null)) "classical" "[]"))
+    (let-ok em (group (map-get-or proofs "double-negation-elim" (json-null)) "classical" "[\"Classical-em\"]"))
+    (let-ok no-em (group (map-get-or proofs "related-classes" (json-null)) "classical" "[]"))
+    (let-ok q (group (map-get-or proofs "quotient-constant" (json-null)) "quotients"
+      "[\"Quotient\",\"Quotient-ind\",\"Quotient-lift\",\"Quotient-lift-mk\",\"Quotient-mk\"]"))
+    (let-ok type-only (group (map-get-or proofs "class-property-dne" (json-null)) "quotients" "[\"Quotient\"]"))
+    (let-ok both (group (map-get-or proofs "related-classes-dne" (json-null)) "classical" "[\"Classical-em\"]"))
+    (group (map-get-or proofs "related-classes-dne" (json-null)) "quotients"
+      "[\"Quotient\",\"Quotient-mk\",\"Quotient-sound\"]")))
+
+(def use-em () () Datum
+  (quote
+    ((theorem em
+       (Pi (p Prop) (Holds (app Classical-EM p)))
+       Classical-em))))
+
+(def use-quotient () () Datum
+  (quote
+    ((theorem make
+       (Pi (A Sort) Sort)
+       (lam A (apps Quotient A (app Eq A)))))))
+
+(def no-rule () ((source (List Json)) (prefix String)) (Result Unit)
+  (begin
+    (let-ok rows (declarations source))
+    (let found (list-filter rows (lambda ((decl Json)) Bool
+      (begin
+        (let fields (items decl))
+        (let name (atom (list-get-or fields 1 (json-null))))
+        (if (string-equal (atom (list-get-or fields 0 (json-null))) "rule")
+          (string-equal (list-get-or (string-split name (string-concat prefix "")) 0 "missing") "") #f)))))
+    (expect (is-zero (list-len found)) "unexpected rule in the signature")))
+
+(def test-no-implicit-postulates () () (Result Unit)
+  (begin
+    (let-ok em-client (stage-native-input "lf/library/tests/axioms.risp" "use-em"))
+    (let-ok quotient-client (stage-native-input "lf/library/tests/axioms.risp" "use-quotient"))
+    (let-ok c (classical))
+    (let-ok q (quotients))
+    (let-ok missing-em (native-source (list (Pair String Json) c
+      (pair "implicit.risp" em-client))))
+    (let-ok checked (verdict missing-em "unresolved LF term"))
+    (let-ok missing-quot (native-source (list (Pair String Json) q
+      (pair "implicit.risp" quotient-client))))
+    (verdict missing-quot "unresolved LF term")))
+
+(def test-classical-is-separate () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/axioms.risp" "use-em"))
+    (let-ok c (classical))
+    (let-ok em (assume-classical))
+    (let-ok source (native-source (list (Pair String Json) c em
+      (pair "em.risp" input))))
+    (let-ok no-q (no-rule (items (json-array source)) "Quotient"))
+    (let-ok checked (verdict (items (json-array source)) ""))
+    (let-ok base (native-source (list (Pair String Json))))
+    (match-result (check-foundation source base)
+      (ok _ (err Unit "a postulate passed as part of the ordinary foundation"))
+      (err why (expect (string-contains why "foundation Classical-em") why)))))
+
+(def disrespectful-lift () () Datum
+  (quote
+    ((theorem bad-lift
+       (Pi (A Sort)
+         (Pi (R (Pi (x (El A)) (Pi (y (El A)) Prop))) (Pi (q (El (apps Quotient A R))) (El A))))
+       (by
+         (intro A R q)
+         (exact (apps Quotient-lift A R A (lam a a) (lam x (lam y (lam h (apps eq-refl A x)))) q)))))))
+
+(def test-quotients-require-respectfulness () () (Result Unit)
+  (begin
+    (let-ok q (assume-quotients))
+    ;; Reflexivity gives x = x. It cannot show x = y for arbitrary R.
+    (let-ok bad (stage-native-input "lf/library/tests/axioms.risp" "disrespectful-lift"))
+    (let-ok source (native-source (list (Pair String Json) q (pair "bad.risp" bad))))
+    (let-ok no-em (no-rule (items (json-array source)) "Classical-em"))
+    (verdict source "LF type mismatch")))
+
+(def impostor () () Datum
+  (quote
+    ((rule Classical-em Prop)
+     (theorem unrelated
+       Prop
+       Classical-em))))
+
+(def test-audit-matches-complete-declarations () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/axioms.risp" "impostor"))
+    (let-ok source (native-source (list (Pair String Json)
+      (pair "lf/library/axioms/postulates/classical.risp"
+        input))))
+    (let-ok checked (verdict (items (json-array source)) ""))
+    (let-ok report (native-assumptions source))
+    (let-ok table (from-checked (json-get report "theorems") "missing dependencies"))
+    (let-ok proof (from-checked (json-get table "unrelated") "missing proof"))
+    (group proof "other" "[\"Classical-em\"]")))

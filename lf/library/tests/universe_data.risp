@@ -1,0 +1,238 @@
+(import "../tactic/syntax.risp" items)
+(import "../universe/library.risp" check-universes)
+(import "../examples/universes.risp" (proof as universes-example))
+(import "../examples/universe-logic.risp" (proof as logic-example))
+(import "../examples/universe-records.risp" (proof as records-example))
+(import "../examples/universe-inductive.risp" (proof as inductive-example))
+(import "fixtures.risp" stage-universes-input)
+(import "universes.risp" reject-universe-cases)
+
+(def fixture-path () () String "lf/library/tests/universe_data.risp")
+
+(def check-source () ((source Json)) (Result Unit)
+  (check-universes (list (Pair String Json) (pair "data.risp" source))))
+
+(def check () ((name String)) (Result Unit)
+  (begin
+    (let-ok source (stage-universes-input (fixture-path) name))
+    (check-source source)))
+
+(def reject () ((name String)) (Result Unit)
+  (reject-universe-cases (fixture-path) name (fn-val check-source)))
+
+(def check-with () ((data String) (name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) data))
+    (let-ok client (stage-universes-input (fixture-path) name))
+    (check-universes (list (Pair String Json)
+      (pair "data.risp" base) (pair "client.risp" client)))))
+
+(def reject-with () ((data String) (name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) data))
+    (let declarations (items base))
+    (reject-universe-cases (fixture-path) name
+      (lambda ((client Json)) (Result Unit)
+        (check-universes (list (Pair String Json)
+          (pair "data.risp" (json-array declarations)) (pair "client.risp" client)))))))
+
+(def test-polymorphic-datatype-examples () () (Result Unit)
+  (begin
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (let-ok records (records-example))
+    (let-ok inductive (inductive-example))
+    (check-universes (list (Pair String Json) universes logic records inductive))))
+
+(def entry () () Datum
+  (quote (
+    (structure Entry (levels u v) (params (A (Type u)) (B (Pi (a A) (Type v))))
+      (Type (max u v)) (key A) (value (app B key))))))
+
+;; The type of value must use the key projected from this particular entry.
+(def dependent-projections () () Datum
+  (quote (
+    (theorem read (levels u v)
+      (Pi (X (Type v)) (Pi (F (Pi (a X) (Type u)))
+        (Pi (r (apps (inst Entry v u) X F)) (app F (apps (inst Entry-key v u) X F r)))))
+      (lam X (lam F (lam r (apps (inst Entry-value v u) X F r)))))
+    (theorem compute (levels u v)
+      (Pi (A (Type u)) (Pi (B (Pi (a A) (Type v))) (Pi (x A) (Pi (y (app B x))
+        (Pi (P (Pi (z (app B x)) Prop)) (Pi (h (app P y))
+          (app P (apps (inst read v u) A B (apps (inst Entry-mk u v) A B x y)))))))))
+      (by (intro A B x y P h) (exact h))))))
+
+(def test-dependent-parameters-and-projections () () (Result Unit)
+  (check-with "entry" "dependent-projections"))
+
+(def mismatched-fiber () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels u v)
+        (Pi (A (Type u)) (Pi (B (Pi (a A) (Type v))) (Pi (x A) (Pi (y A)
+          (Pi (h (app B x)) (apps (inst Entry u v) A B))))))
+        (lam A (lam B (lam x (lam y (lam h (apps (inst Entry-mk u v) A B y h)))))))))))
+
+(def test-dependent-constructor-needs-matching-fiber () () (Result Unit)
+  (reject-with "entry" "mismatched-fiber"))
+
+;; Proof fields can quantify over arbitrarily large types. An arrow into
+;; Sort v has a conditional bound depending on whether v is zero.
+(def symbolic-fields () () Datum
+  (quote (
+    (structure Witness (levels u) (params (A (Type u)) (P (Pi (a A) Prop)))
+      (Type 0) (proof (Pi (x A) (app P x))))
+    (inductive Arrow (levels u v) (params (A (Sort u)) (B (Sort v)))
+      (Sort (max 1 (imax u v))) (wrap (f (Pi (x A) B)))))))
+
+(def test-symbolic-field-bounds () () (Result Unit)
+  (check "symbolic-fields"))
+
+(def invalid-field-bounds () () Datum
+  (quote (
+    (universes (structure Bad (levels u) (params) (Type u) (carrier (Type u))))
+    (universes (inductive Bad (levels u v) (params (A (Type u))) (Type (max 20 v)) (mk (x A))))
+    ;; At u = 2 and v = 1, the field has sort 2 and the declaration claims 1.
+    (universes
+      (structure Bad (levels u v) (params (A (Sort u)) (B (Sort v)))
+        (Sort (max 1 v)) (f (Pi (x A) B)))))))
+
+(def test-bound-must-hold-at-every-level () () (Result Unit)
+  (reject "invalid-field-bounds"))
+
+(def invalid-result-sorts () () Datum
+  (quote (
+    (universes (inductive Bad (levels) (params) Prop (unit)))
+    (universes (structure Bad (levels) (params (p Prop)) (Sort 0) (h p)))
+    (universes (inductive Bad (levels u) (params) (Sort u) (unit))))))
+
+(def test-result-sort-must-be-positive () () (Result Unit)
+  (reject "invalid-result-sorts"))
+
+(def bit () () Datum
+  (quote (
+    (inductive Bit (levels) (params) (Type 0) (zero) (one))
+    (theorem choose (levels v) (Pi (R (Type v)) (Pi (x R) (Pi (y R) (Pi (b Bit) R))))
+      (lam R (lam x (lam y (lam b (apps (inst Bit-rec (succ v)) (lam t R) x y b)))))))))
+
+(def select-bit () () Datum
+  (quote (
+    (theorem select (levels) (Pi (p Prop) (Pi (q Prop) (Pi (h q)
+      (apps (inst choose 0) Prop p q Bit-one)))) (lam p (lam q (lam h h)))))))
+
+(def test-recursor-computes-after-substitution () () (Result Unit)
+  (check-with "bit" "select-bit"))
+
+;; On a variable, the two recursors must retain their different branches.
+(def swapped-branches () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels) (Pi (p Prop) (Pi (q Prop) (Pi (b Bit)
+        (Pi (h (apps (inst choose 0) Prop p q b)) (apps (inst choose 0) Prop q p b)))))
+        (lam p (lam q (lam b (lam h h)))))))))
+
+(def test-neutral-recursor-retains-branches () () (Result Unit)
+  (reject-with "bit" "swapped-branches"))
+
+;; The recursor appends both hypotheses after the fields. The fold replaces
+;; each child in place. Distinct leaf types expose a permutation of children.
+(def tree-recursion () () Datum
+  (quote (
+    (inductive Tree (levels) (params) (Type 1)
+      (leaf (value (Type 0))) (fork (left Tree) (label Prop) (right Tree)))
+    (theorem seed (levels) Tree (apps Tree-fork (app Tree-leaf Prop)
+      (Pi (p Prop) (Pi (h p) p)) (app Tree-leaf (Pi (q Prop) Prop))))
+    (theorem first (levels) (Type 0) (apps (inst Tree-rec 2) (lam t (Type 0))
+      (lam T T) (lam l (lam p (lam r (lam il (lam ir il))))) seed))
+    (theorem last (levels) (Type 0) (apps (inst Tree-fold 2) (Type 0)
+      (lam T T) (lam il (lam p (lam ir ir))) seed))
+    (theorem left-test (levels) (Pi (p Prop) first) (lam p p))
+    (theorem right-test (levels) last (lam p p)))))
+
+(def test-recursion-with-two-children () () (Result Unit)
+  (check "tree-recursion"))
+
+(def invalid-branches () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels) (Type 0) (apps (inst Bit-rec 2) (lam b (Type 0)) Prop Bit-one Bit-zero)))
+    (universes
+      (theorem bad (levels) (Type 0) (apps (inst Bit-rec 1) (lam b (Type 0)) Prop Prop Bit-zero))))))
+
+(def test-branch-result-and-motive-level () () (Result Unit)
+  (reject-with "bit" "invalid-branches"))
+
+(def equivalent-family-levels () () Datum
+  (quote (
+    (inductive Tag (levels u) (params) (Type u) (unit))
+    (theorem tag (levels u v w) (inst Tag (imax u (max v w)))
+      (inst Tag-unit (max (imax u v) (imax u w)))))))
+
+(def test-equivalent-levels-on-family-applications () () (Result Unit)
+  (check "equivalent-family-levels"))
+
+(def distinct-families () () Datum
+  (quote (
+    (universes
+      (inductive X (levels) (params) (Type 0) (unit))
+      (inductive Y (levels) (params) (Type 0) (unit))
+      (theorem bad (levels) Y X-unit))
+    (universes
+      (inductive Tag (levels u) (params) (Type u) (unit))
+      (theorem bad (levels u v) (inst Tag v) (inst Tag-unit u)))
+    (universes
+      (inductive Box (levels u) (params (A (Type u))) (Type u) (empty))
+      (theorem bad (levels u) (Pi (A (Type u)) (Pi (B (Type u)) (app (inst Box u) B)))
+        (lam A (lam B (app (inst Box-empty u) A))))))))
+
+(def test-nominal-types-and-arguments () () (Result Unit)
+  (reject "distinct-families"))
+
+(def invalid-recursion () () Datum
+  (quote (
+    (universes (structure Bad (levels) (params) (Type 0) (loop Bad)))
+    (universes (inductive Bad (levels) (params) (Type 0) (mk (f (Pi (x Bad) Prop)))))
+    (universes (inductive Bad (levels) (params) (Type 0) (mk (f (Pi (p Prop) Bad)))))
+    (universes
+      (inductive Bad (levels u) (params (A (Type u)) (B (Type u)))
+        (Type u) (mk (xs (apps (inst Bad u) B A))))))))
+
+(def test-recursion-boundaries () () (Result Unit)
+  (reject "invalid-recursion"))
+
+(def invalid-field-scope () () Datum
+  (quote (
+    (universes (structure Bad (levels) (params (A (Type u))) (Type 0) (x A)))
+    (universes (structure Bad (levels) (params (x A) (A (Type 0))) (Type 0) (y A)))
+    (universes (structure Bad (levels) (params) (Type 1) (point carrier) (carrier (Type 0))))
+    (universes (inductive Bad (levels) (params) (Type 1) (first (A (Type 0))) (second (x A)))))))
+
+(def test-parameter-and-field-scope () () (Result Unit)
+  (reject "invalid-field-scope"))
+
+(def invalid-names () () Datum
+  (quote (
+    (universes (structure 0 (levels) (params) (Type 0) (x Prop)))
+    (universes (inductive Bad (levels) (params) (Type 0) (0)))
+    (universes (structure Bad (levels) (params) (Type 0) (x Prop) (x Prop)))
+    (universes (inductive Bad (levels u u) (params) (Type 0) (unit)))
+    (universes (inductive Bad (levels) (params) (Type 0) (unit) (unit))))))
+
+(def test-malformed-and-duplicate-names () () (Result Unit)
+  (reject "invalid-names"))
+
+(def name-collisions () () Datum
+  (quote (
+    (universes (structure Bad (levels) (params) (Type 0) (mk Prop)))
+    (universes (inductive Bad (levels) (params) (Type 0) (rec)))
+    (universes
+      (theorem Bad-x (levels) (Type 0) Prop)
+      (structure Bad (levels) (params) (Type 0) (x Prop))))))
+
+(def fold-collision () () Datum
+  (quote ((universes (theorem Bit-fold (levels) (Type 0) Prop)))))
+
+(def test-generated-name-collisions () () (Result Unit)
+  (begin
+    (let-ok other (reject "name-collisions"))
+    (reject-with "bit" "fold-collision")))

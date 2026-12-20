@@ -1,0 +1,139 @@
+;; A member is [name, applied sort, constructors, fresh]. Each constructor
+;; is [applied constructor, suffix, field sorts]. All members share params.
+(import "../tactic/syntax.risp" atom items apply-term)
+(import "terms.risp" apps el holds equal-at pis sort-binders push-binders join-args)
+(export group-data)
+
+(def numbered () ((prefix String) (i U32)) String
+  (string-concat prefix (format-u32 i)))
+
+(def binder-ref () ((binding (Pair String Json))) Json
+  (json-string (field binding 0)))
+
+(def copy-binder () ((binding (Pair String Json))) (Pair String Json) binding)
+
+(def rules-with () ((prefix (List (Pair String Json)))) (Fn (String Json) Json)
+  (lambda ((name String) (ty Json)) Json
+    (json-array (list Json (json-string "rule") (json-string name) (pis prefix ty)))))
+
+(def domain () ((sort Json)) (List (Pair String Json))
+  (list (Pair String Json) (pair "_dv" (el sort))))
+
+(def motive-at () ((owner U32) (value Json)) Json
+  (holds (apply-term (json-string (numbered "_dP" owner)) value)))
+
+(def result-sort () ((owner U32)) Json (json-string (numbered "_dR" owner)))
+
+(def group-data () ((params (List String)) (members (List Json))) (List Json)
+  (begin
+    ;; Declare all sort heads before any constructor. An instantiated
+    ;; container keeps its original sort and constructors.
+    (let binders (sort-binders params))
+    (let rule (rules-with (list-map binders (fn-val copy-binder))))
+    (let-mut indices (map-empty U32))
+    (let-mut output (list Json))
+    (let-mut motives (list (Pair String Json)))
+    (let-mut results (list (Pair String Json)))
+    (let-mut branch-refs (list Json))
+    (for-each member (items (json-array members))
+      (begin
+        (let m (items member))
+        (let i (list-len motives))
+        (let sort (list-get-or m 1 (json-null)))
+        (let fresh (json-as-bool (list-get-or m 3 (json-null))))
+        (assign-root indices (map-put indices (json-stringify sort) i))
+        (assign-root output (if (field fresh 1)
+          (list-push output (invoke rule (atom (list-get-or m 0 (json-null))) (json-string "Sort"))) output))
+        (assign-root motives (list-push motives
+          (pair (numbered "_dP" i) (pis (domain sort) (json-string "Prop")))))
+        (assign-root results (list-push results (pair (numbered "_dR" i) (json-string "Sort"))))
+        (for-each ctor (items (list-get-or m 2 (json-null)))
+          (begin
+            (let index (list-len branch-refs))
+            (assign-root branch-refs (list-push branch-refs (json-string (numbered "_dc" index))))
+            (unit)))
+        (unit)))
+
+    ;; All folds take the same parameters, result sorts and branches.
+    ;; Pre-apply them so an equation can call any sibling's fold.
+    (let fold-args (join-args (list-map binders (fn-val binder-ref))
+      (join-args (list-map results (fn-val binder-ref)) branch-refs)))
+    (let folds (list-map members (lambda ((member Json)) Json
+      (begin
+        (let name (atom (list-get-or (items member) 0 (json-null))))
+        (apps (json-string (string-concat name "-fold")) fold-args)))))
+    (let-mut cases (list (Pair String Json)))
+    (let-mut branches (list (Pair String Json)))
+    (let-mut equations (list (Pair String Json)))
+    (for-each member (items (json-array members))
+      (begin
+        (let m (items member))
+        (let name (atom (list-get-or m 0 (json-null))))
+        (let owner (map-get-or indices (json-stringify (list-get-or m 1 (json-null))) 0))
+        (let fresh (json-as-bool (list-get-or m 3 (json-null))))
+        (for-each ctor (items (list-get-or m 2 (json-null)))
+          (begin
+            (let c (items ctor))
+            (let suffix (atom (list-get-or c 1 (json-null))))
+            (let branch (numbered "_dc" (list-len cases)))
+            (let-mut fields (list (Pair String Json)))
+            (let-mut ihs (list (Pair String Json)))
+            (let-mut inputs (list (Pair String Json)))
+            (let-mut args (list Json))
+            (for-each ty (items (list-get-or c 2 (json-null)))
+              (begin
+                (let i (list-len fields))
+                (let x (numbered "_dx" i))
+                (let key (json-stringify ty))
+                (let recursive (map-has indices key))
+                (let target (map-get-or indices key 0))
+                ;; Keep every original field for induction, then add its IH.
+                ;; Fold branches instead take the corresponding result.
+                (assign-root fields (list-push fields (pair (string-concat x "") (el ty))))
+                (assign-root ihs (if recursive
+                  (list-push ihs (pair (numbered "_dih" i) (motive-at target (json-string x)))) ihs))
+                (let original (list-get-or fields i (pair "" (json-null))))
+                (assign-root inputs (list-push inputs
+                  (if recursive (pair (string-concat x "") (el (result-sort target))) original)))
+                (assign-root args (list-push args (if recursive
+                  (apply-term (list-get-or folds target (json-null)) (json-string x)) (json-string x))))
+                (unit)))
+            (let field-refs (list-map fields (fn-val binder-ref)))
+            (let value (lambda () Json (apps (list-get-or c 0 (json-null)) field-refs)))
+            (assign-root output (if (field fresh 1)
+              (begin
+                (let id (string-join (list String (string-concat name "") (string-concat suffix "")) "-"))
+                (let ty (pis (list-map fields (fn-val copy-binder)) (el (list-get-or m 1 (json-null)))))
+                (list-push output (invoke rule id ty)))
+              output))
+            (let case-type (pis (list-map fields (fn-val copy-binder))
+              (pis ihs (motive-at owner (invoke value)))))
+            (assign-root cases (list-push cases (pair (string-concat branch "") case-type)))
+            (assign-root branches (list-push branches
+              (pair (string-concat branch "") (pis inputs (el (result-sort owner))))))
+            (let lhs (apply-term (list-get-or folds owner (json-null)) (invoke value)))
+            (let rhs (apps (json-string branch) args))
+            (let law (pis fields (equal-at (result-sort owner) lhs rhs)))
+            (assign-root equations (list-push equations
+              (pair (string-join (list String (string-concat name "") "-fold-" suffix) "") law)))
+            (unit)))
+        (unit)))
+
+    (let induction (rules-with (push-binders (list-map binders (fn-val copy-binder)) (push-binders motives cases))))
+    (let fold (rules-with (push-binders binders (push-binders results branches))))
+    (for-each member members
+      (begin
+        (let m (items member))
+        (let name (atom (list-get-or m 0 (json-null))))
+        (let sort (list-get-or m 1 (json-null)))
+        (let i (map-get-or indices (json-stringify sort) 0))
+        (assign-root output (list-push output (invoke induction (string-concat name "-ind")
+          (pis (domain (list-get-or m 1 (json-null))) (motive-at i (json-string "_dv"))))))
+        (assign-root output (list-push output (invoke fold (string-concat name "-fold")
+          (pis (domain sort) (el (result-sort i))))))
+        (unit)))
+    (for-each eq equations
+      (begin
+        (assign-root output (list-push output (invoke fold (field eq 0) (field eq 1))))
+        (unit)))
+    output))

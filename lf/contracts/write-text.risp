@@ -1,0 +1,19 @@
+;; A single write uses the first argument as path and the second as text.
+(import "../library/stage.risp" stage-definitions)
+(import "../library/contract.risp" run-contract)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol save-writes-its-arguments)
+      (quote ())
+      (quote (WritesText (file-writer save)))
+      (quote (by-write-file save)))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/contracts/write-text.risp"))
+
+(def main () ((args (List String))) (Result U32)
+  (run-contract args "lf/write-text.risp" (fn-val proof)))

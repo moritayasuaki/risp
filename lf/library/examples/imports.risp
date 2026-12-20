@@ -1,0 +1,18 @@
+;; A client can import this module's proofs, or run it to check them.
+(import "../axioms.risp" classical)
+(import "staged-logic.risp" instances)
+(import "../proof.risp" proof-audit)
+(export lemmas main)
+
+(def lemmas () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok logic (classical))
+    (let-ok generated (instances))
+    (ok (list (Pair String Json) logic generated))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok inputs (lemmas))
+    (let-ok report (proof-audit inputs #f #f))
+    (let-ok deps (from-checked (json-get report "dne-And") "missing dne-And"))
+    (ok (print (string-concat "dne-And uses " (json-stringify deps))))))

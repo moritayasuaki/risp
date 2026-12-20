@@ -1,0 +1,104 @@
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "../tactic/syntax.risp" items)
+(import "../proof.risp" check-proofs check-standard)
+(import "../standard.risp" standard-module)
+(import "../tactic/proof.risp" prove-by)
+(import "std/test" expect)
+
+(def source () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/rcases.risp" name))
+
+;; All three possible sources of collisions occur here. The global,
+;; the local and the later have binder must keep their original names.
+;; The second implication also checks the restored outer script cursor.
+(def nested-branches () () Datum
+  (quote (
+    (theorem _rcases1 (Holds True) true-intro)
+    (theorem branches (Pi (p Prop) (Pi (q Prop)
+      (Holds (apps Iff (apps And (apps And p True) (apps And True q)) (apps And q p)))))
+      (by (intro p q) (apply iff-intro)
+        (intro _rcases2) (rcases _rcases2 ((hp _) (_ hq)))
+        (have _rcases1_ p) (exact hp)
+        (apply and-intro) (exact hq) (exact _rcases1_)
+        (intro h) (rcases h (hq hp)) (apply and-intro)
+          (apply and-intro) (exact hp) (exact _rcases1)
+          (apply and-intro) (exact true-intro) (exact hq))))))
+
+(def test-rcases-nested-branches () () (Result Unit)
+  (begin
+    (let-ok src (source "nested-branches"))
+    (check-proofs (list (Pair String Json) (pair "branches.risp" src)))))
+
+;; The inner conjunction becomes visible only after instantiating its
+;; predicate at the introduced witness. Both membership proofs must follow
+;; that witness into the conclusion.
+(def dependent-patterns () () Datum
+  (quote (
+    (theorem extract (Pi (A Sort) (Pi (xs (El (app List A)))
+      (Pi (P (Pi (x (El A)) Prop)) (Pi (Q (Pi (x (El A)) Prop))
+      (Pi (h (Holds (apps List-some A (lam x (apps And (app P x) (apps And (app Q x) True))) xs)))
+      (Holds (apps Exists A (lam y (apps And (apps List-mem A y xs) (app Q y))))))))))
+      (by (intro A xs P Q h) (rcases h (r member (_ (qr _))))
+        (exists r) (apply and-intro) (exact member) (exact qr)))
+    (theorem rebuild (Pi (A Sort) (Pi (xs (El (app List A))) (Pi (P (Pi (x (El A)) Prop))
+      (Pi (h (Holds (apps Exists A (lam y (apps And (apps List-mem A y xs) (app P y))))))
+      (Holds (apps List-some A P xs))))))
+      (by (intro A xs P h) (rcases h (z (member evidence)))
+        (exists z) (exact member) (exact evidence))))))
+
+(def test-rcases-dependent-patterns () () (Result Unit)
+  (begin
+    (let-ok src (source "dependent-patterns"))
+    (let-ok search (standard-module "search"))
+    (check-standard (list (Pair String Json) search (pair "rcases.risp" src)))))
+
+(def wrong-conjunct () () Datum
+  (quote (
+    (theorem wrong (Pi (p Prop) (Pi (q Prop) (Pi (h (Holds (apps And p q))) (Holds p))))
+      (by (intro p q h) (rcases h (hp hq)) (exact hq))))))
+
+(def test-rcases-checks-projected-evidence () () (Result Unit)
+  (begin
+    (let-ok src (source "wrong-conjunct"))
+    (match-result (check-proofs (list (Pair String Json) (pair "wrong.risp" src)))
+      (ok _ (err Unit "accepted the wrong conjunct"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))
+
+(def missing-pattern () () Datum
+  (quote ((Pi (h (Holds True)) (Holds True)) ((intro h) (rcases h)))))
+
+(def unknown-local () () Datum
+  (quote ((Pi (h (Holds True)) (Holds True)) ((intro h) (rcases x (a b))))))
+
+(def sort-hypothesis () () Datum
+  (quote ((Pi (h Sort) (Holds True)) ((intro h) (rcases h (a b))))))
+
+(def disjunction () () Datum
+  (quote ((Pi (h (Holds (app (app Or True) True))) (Holds True))
+          ((intro h) (rcases h (a b))))))
+
+(def too-many-conjuncts () () Datum
+  (quote ((Pi (h (Holds (app (app And True) True))) (Holds True))
+          ((intro h) (rcases h (a b c))))))
+
+(def missing-witness-field () () Datum
+  (quote ((Pi (h (Holds (app (app (app List-some A) P) xs))) (Holds True))
+          ((intro h) (rcases h (a b))))))
+
+(def reject () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok trial (stage-terms "lf/library/tests/rcases.risp" name))
+    (let goal (list-get-or trial 0 (json-null)))
+    (let script (items (list-get-or trial 1 (json-null))))
+    (match-result (prove-by (map-empty Json) goal script)
+      (ok _ (err Unit "accepted an invalid rcases pattern"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-rcases-diagnostics () () (Result Unit)
+  (begin
+    (let-ok missing (reject "missing-pattern" "hypothesis and a pattern"))
+    (let-ok local (reject "unknown-local" "unknown local hypothesis"))
+    (let-ok value (reject "sort-hypothesis" "Holds hypothesis"))
+    (let-ok disj (reject "disjunction" "And, Exists or List-some"))
+    (let-ok conjunction (reject "too-many-conjuncts" "2 fields for And"))
+    (reject "missing-witness-field" "3 fields for List-some")))

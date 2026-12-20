@@ -1,0 +1,32 @@
+;; For a returned callback, number captured arguments before call arguments.
+;; Both destinations contain a literal slash. Only save-note adds a prefix.
+(import "../library/stage.risp" stage-definitions)
+(import "../library/contract.risp" bind-literals run-contract)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol save-note-law)
+      (quote ())
+      (quote (WritesFile (write-target save-note)
+        (cat (arg 1) (cat (str separator) (arg 2)))
+        (cat (str prefix) (arg 0))))
+      (quote (by-write save-note)))
+
+    (invoke define (symbol note-writer-law)
+      (quote ())
+      (quote (WritesFile (write-target note-writer)
+        (cat (arg 0) (cat (str separator) (arg 2)))
+        (cat (arg 1) (arg 3))))
+      (quote (by-write note-writer)))))
+
+(def proof () () (Result (Pair String Json))
+  (begin
+    (let-ok file (stage-definitions "lf/contracts/file-write.risp"))
+    (let names (map-put (map-empty String) "separator" "/"))
+    (bind-literals file (map-put names "prefix" "note: "))))
+
+(def main () ((args (List String))) (Result U32)
+  (run-contract args "lf/file-write.risp" (fn-val proof)))

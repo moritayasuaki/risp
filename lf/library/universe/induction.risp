@@ -1,0 +1,102 @@
+;; Build an application of the checked induction theorem for a universe
+;; family. The tactic uses its surface signature only to plan subgoals.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items head tail reference-key copy-map unapply telescope)
+(import "../tactic/match.risp" substitute)
+(import "../data/terms.risp" apps lams refs join-args)
+(import "std/test" expect)
+(export universe-induction expand-apps)
+
+;; Surfaces may mix apps notation and the binary applications used by
+;; generated signatures. Give the syntactic tactic matcher a common form.
+(def expand-apps () ((term Json)) Json
+  (if (string-equal (json-kind term) "array")
+    (begin
+      (let parts (list-map (items term) (fn-val expand-apps)))
+      (if (if (string-equal (atom (list-get-or parts 0 (json-null))) "apps")
+            (i64-gt (u32-to-i64 (list-len parts)) +2) #f)
+        (apps (list-get-or parts 1 (json-null)) (tail (json-array (tail (json-array parts)))))
+        (json-array parts)))
+    term))
+
+(def fresh () ((name String) (avoid String)) String
+  (if (string-contains avoid (json-stringify (json-string name)))
+    (fresh (string-concat name "_") avoid) name))
+
+;; The kernel disallows shadowing. Abstract all indices and the scrutinee
+;; simultaneously, using distinct fresh binders in the motive.
+(def abstract-goal () ((goal Json) (variables (List String)) (avoid String)) Json
+  (begin
+    (let-mut binders (list String))
+    (let-mut replacements (map-empty Json))
+    (for-each name variables
+      (begin
+        (let binder (fresh (string-concat "_ind" (format-u32 (list-len binders))) (string-concat avoid "")))
+        (assign-root binders (list-push binders (string-concat binder "")))
+        (assign-root replacements (map-put replacements name (json-string binder)))
+        (unit)))
+    (lams binders (substitute goal replacements))))
+
+(def universe-induction () ((ctx (Map Json)) (locals (Map Json)) (goal Json) (args (List Json)))
+    (Result (Pair (Map Json) (Pair Json (List Json))))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let-ok local (expect (if (lex-equal (list-len args) 1) (map-has locals name) #f)
+      "induction expects one local datatype variable"))
+    (let domain (unapply (expand-apps (map-get-or locals name (json-null)))))
+    (let family (list-get-or domain 0 (json-null)))
+    (let qualified (string-equal (head (list-get-or domain 0 (json-null))) "inst"))
+    (let id (atom (if qualified (list-get-or (items family) 1 (json-null)) family)))
+    (let rule (string-concat id "-ind"))
+    (let actual (if qualified (tail (json-array (tail (list-get-or domain 0 (json-null))))) (list Json)))
+    (let globals (copy-map (map-get-or ctx "universe globals" (json-null))))
+    (let-ok found (expect (map-has globals rule) (string-concat "missing induction principle " rule)))
+    (let info (items (map-get-or globals rule (json-null))))
+    (let params (items (list-get-or info 0 (json-null))))
+    (let-ok arity (expect (lex-equal (list-len params) (list-len actual))
+      (string-concat "wrong number of universe arguments for " rule)))
+    (let provided (items (json-array actual)))
+    (let levels (list-fold params (map-empty Json)
+      (lambda ((env (Map Json)) (param Json)) (Map Json)
+        (begin
+          (let level (list-get-or provided (map-len env) (json-null)))
+          (map-put env (atom param) level)))))
+    (let reference (if (is-zero (list-len actual)) (json-string rule)
+      (json-array (join-args (list Json (json-string "inst") (json-string rule)) actual))))
+    (let signature (list Json (substitute (list-get-or info 3 (json-null)) levels)))
+    (let split (telescope (list-get-or signature 0 (json-null)) (list Json)))
+    (let conclusion (unapply (field split 1)))
+    ;; The conclusion M indices... value determines how many trailing
+    ;; arguments of the family application to generalize.
+    (let-ok shape (expect (i64-ge (u32-to-i64 (list-len conclusion)) +2)
+      "expected an applied motive in the induction principle"))
+    (let indices (lex-sub (list-len conclusion) 2))
+    (let values (tail (json-array domain)))
+    (let-ok enough (expect (i64-ge (u32-to-i64 (list-len values)) (u32-to-i64 indices))
+      "missing indices in induction target"))
+    (let-mut fixed (lex-sub (list-len values) indices))
+    (let-ok motive (expect (string-equal (head (list-get-or (field split 0) fixed (json-null)))
+      (atom (list-get-or conclusion 0 (json-null)))) "induction target has the wrong parameters"))
+    (let-mut explicit (list Json reference))
+    (let key (reference-key (list-get-or explicit 0 (json-null))))
+    (let-mut variables (list String))
+    (let-mut seen (map-put (map-empty Bool) (string-concat name "") #t))
+    (for-each value values
+      (if (is-zero fixed)
+        (begin
+          (let id (atom value))
+          (assign-root seen (if (map-has locals id) (map-put seen (string-concat id "") #t) seen))
+          (assign-root variables (list-push variables id))
+          (unit))
+        (begin
+          (assign-root fixed (lex-sub fixed 1))
+          (assign-root explicit (list-push explicit value))
+          (unit))))
+    (let-ok independent (expect (lex-equal (map-len seen) (add indices 1))
+      "induction requires distinct variable indices introduced by intro"))
+    (let avoid (string-concat (json-stringify goal) (json-stringify (json-array (list Json (json-object locals)
+      (json-array (refs (map-keys globals))) (map-get-or ctx "universe levels" (json-null)))))))
+    (let binders (list-push variables name))
+    (let target (apps (abstract-goal goal (list-map binders (lambda ((s String)) String s)) avoid)
+      (refs binders)))
+    (ok (pair (map-put ctx key (list-get-or signature 0 (json-null))) (pair target explicit)))))

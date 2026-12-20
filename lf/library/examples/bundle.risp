@@ -1,0 +1,11 @@
+;; Freeze the selected sources as an ordinary module exporting proofs.
+;; A consumer can add its own declarations before checking the collection.
+(import "imports.risp" lemmas)
+(import "../stage.risp" stage-library)
+(export main)
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok files (lemmas))
+    (let-ok module (stage-library files))
+    (ok (print module))))

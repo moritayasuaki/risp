@@ -1,0 +1,148 @@
+(import "../proof.risp" check-proofs)
+(import "../tactic/rewrite.risp" rewrite)
+(import "../tree.risp" same-node)
+(import "fixtures.risp" stage-native-input stage-terms)
+(import "std/test" expect)
+
+(def check-source () ((name String)) (Result Unit)
+  (begin
+    (let-ok proof (stage-native-input "lf/library/tests/rewrite.risp" name))
+    (check-proofs (list (Pair String Json) (pair "rewrite.risp" proof)))))
+
+(def chain () () Datum
+  (quote (
+    (theorem chain (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A)) (Pi (z (El A))
+      (Pi (h (Holds (app (app (app Eq A) x) y)))
+      (Pi (k (Holds (app (app (app Eq A) z) y)))
+      (Holds (app (app (app Eq A) x) z))))))))
+      (by (intro A x y z h k) (rw h) (rw (rev k)) (apply eq-refl))))))
+
+(def test-rewrite-both-directions () () (Result Unit)
+  (check-source "chain"))
+
+(def box-projection () () Datum
+  (quote (
+    (structure Box (params A) (val A))
+    (theorem project (Pi (A Sort) (Pi (x (El A))
+      (Holds (app (app (app Eq A) (app (app Box-val A) (app (app Box-mk A) x))) x))))
+      (by (intro A x) (rw Box-val-mk) (apply eq-refl))))))
+
+(def test-rewrite-projection () () (Result Unit)
+  (check-source "box-projection"))
+
+;; The inferred f is a lambda. In the transport term, (app f x) must
+;; reduce to x before LF can infer the function's type.
+(def evaluate () () Datum
+  (quote (
+    (theorem evaluate (Pi (A Sort) (Pi (x (El A))
+      (Pi (eval (Pi (f (Pi (t (El A)) (El A))) (El A)))
+      (Pi (h (Pi (f (Pi (t (El A)) (El A))) (Holds (apps Eq A (app eval f) (app f x)))))
+      (Holds (apps Eq A (app eval (lam t t)) x))))))
+      (by (intro A x eval h) (rw h) (rfl))))))
+
+(def test-rewrite-applies-a-lambda-argument () () (Result Unit)
+  (check-source "evaluate"))
+
+(def specialize () () Datum
+  (quote (
+    (theorem specialize (Pi (A Sort) (Pi (f (Pi (t (El A)) (El A)))
+      (Pi (h (Pi (u (El A)) (Pi (v (El A)) (Holds (app (app (app Eq A) (app f u)) v)))))
+      (Pi (x (El A)) (Pi (y (El A)) (Holds (app (app (app Eq A) (app f x)) y)))))))
+      (by (intro A f h x y) (rw (h _ y)) (apply eq-refl))))))
+
+(def test-rewrite-explicit-and-inferred-arguments () () (Result Unit)
+  (check-source "specialize"))
+
+;; The goal's lambda shadows the name on the right of the equation.
+(def avoid-capture () () Datum
+  (quote (
+    (theorem capture (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A))
+      (Pi (P (Pi (f (Pi (w (El A)) (El A))) Prop))
+      (Pi (h (Holds (app (app (app Eq A) x) y)))
+      (Pi (hp (Holds (app P (lam t y)))) (Holds (app P (lam y x)))))))))
+      (by (intro A x y P h hp) (rw h) (exact hp))))))
+
+(def test-rewrite-capture-avoidance () () (Result Unit)
+  (check-source "avoid-capture"))
+
+;; A rewrite trial contains the claim, the type of h, the rewrite
+;; specification and, for a successful step, the expected new claim.
+(def trial () ((name String)) (Result (List Json))
+  (stage-terms "lf/library/tests/rewrite.risp" name))
+
+(def plan () ((nodes (List Json))) (Result (Pair Json Json))
+  (begin
+    (let ctx (map-put (map-empty Json) "h" (list-get-or nodes 1 (json-null))))
+    (rewrite (list-get-or nodes 0 (json-null)) (list-get-or nodes 2 (json-null)) ctx)))
+
+(def check-plan () ((name String)) (Result Unit)
+  (begin
+    (let-ok nodes (trial name))
+    (let expected (list-get-or nodes 3 (json-null)))
+    (let-ok step (plan nodes))
+    (expect (same-node (field step 0) expected) "rewrite produced the wrong goal")))
+
+;; Rewriting f x twice must leave f y and the locally bound f x alone.
+(def one-instance () () Datum
+  (quote ((Holds (app (app (app (app P (app f x)) (app f y)) (app f x)) (lam x (app f x))))
+          (Pi (z (El A)) (Holds (app (app (app Eq A) (app f z)) z)))
+          h
+          (Holds (app (app (app (app P x) (app f y)) x) (lam x (app f x)))))))
+
+(def test-rewrite-one-instance () () (Result Unit)
+  (check-plan "one-instance"))
+
+(def skip-unchanged () () Datum
+  (quote ((Holds (app (app P (app f x)) (app f y)))
+          (Pi (z (El A)) (Holds (app (app (app Eq A) (app f z)) (app f x))))
+          h
+          (Holds (app (app P (app f x)) (app f x))))))
+
+(def test-rewrite-skips-unchanged-instance () () (Result Unit)
+  (check-plan "skip-unchanged"))
+
+(def bound-variable () () Datum
+  (quote ((Holds (app P (app g (lam x x))))
+          (Pi (z (El A)) (Holds (app (app (app Eq A) (app g (lam x z))) z)))
+          h)))
+
+(def test-rewrite-cannot-export-bound-variable () () (Result Unit)
+  (begin
+    (let-ok nodes (trial "bound-variable"))
+    (match-result (plan nodes)
+      (ok _ (err Unit "inferred a free argument from a bound variable"))
+      (err why (expect (string-contains why "no matching occurrence") why)))))
+
+(def lemma-trial () ((lemma Datum)) Datum
+  (cons (quote (Holds (app P (app f x)))) lemma))
+
+(def unknown-lemma () () Datum (lemma-trial (quote ((Holds True) other))))
+(def non-equality () () Datum (lemma-trial (quote ((Holds True) h))))
+
+(def no-occurrence () () Datum
+  (lemma-trial (quote ((Holds (app (app (app Eq A) z) x)) h))))
+
+(def reflexive () () Datum
+  (lemma-trial (quote ((Holds (app (app (app Eq A) x) x)) h))))
+
+(def extra-argument () () Datum
+  (lemma-trial (quote ((Holds (app (app (app Eq A) x) y)) (h x)))))
+
+(def uninferred-argument () () Datum
+  (lemma-trial (quote ((Pi (y (El A)) (Holds (app (app (app Eq A) x) y))) h))))
+
+(def rejected () ((name String) (reason String)) (Result Unit)
+  (begin
+    (let-ok nodes (trial name))
+    (match-result (plan nodes)
+      (ok _ (err Unit "unexpected rewrite"))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-rewrite-rejects-invalid-lemmas () () (Result Unit)
+  (begin
+    (let-ok a (rejected "unknown-lemma" "unknown rewrite lemma"))
+    (let-ok b (rejected "non-equality" "expects an equality"))
+    (let-ok c (rejected "no-occurrence" "no matching occurrence"))
+    (let-ok d (rejected "reflexive" "no matching occurrence"))
+    (let-ok e (rejected "extra-argument" "too many arguments"))
+    (rejected "uninferred-argument" "explicit argument for y")))

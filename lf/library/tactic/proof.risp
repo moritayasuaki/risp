@@ -1,0 +1,268 @@
+;; Each goal consumes as many steps as its proof needs. The result pairs
+;; an LF term with the index of the next step for the enclosing application.
+;; Keep global signatures and locally introduced variables separate so
+;; induction can generalize a local index without abstracting a constructor.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items render reference-key head tail copy-map apply-term telescope unapply)
+(import "match.risp" infer-args substitute slots)
+(import "induction.risp" induction-plan reduce-motive)
+(import "../universe/induction.risp" universe-induction expand-apps)
+(import "rewrite.risp" rewrite rewrite-hypothesis bind-hypothesis)
+(import "../staged/generate.risp" staged-rewrite)
+(import "specialize.risp" infer-proof specialize-fact apply-iff)
+(import "witness.risp" witness-plan constructor-plan)
+(import "rcases.risp" solve-rcases)
+(import "simp.risp" reflexivity simplify transport)
+(import "tauto.risp" tauto)
+(import "std/test" expect)
+(export prove-by)
+
+(def context () ((globals Json) (locals Json)) (Map Json)
+  (begin
+    (let env (copy-map locals))
+    (list-fold (map-keys env) (copy-map globals)
+      (lambda ((ctx (Map Json)) (k String)) (Map Json)
+        (begin (let ty (map-get-or env k (json-null))) (map-put ctx k ty))))))
+
+(def rewrite-steps () ((env (Map Json)) (goal Json) (args (List Json)))
+    (Result (Pair Json (List Json)))
+  (begin
+    (let-ok present (expect (if (is-zero (list-len args)) #f #t) "rw expects an equality"))
+    (list-fold args (ok (pair goal (list Json)))
+      (lambda ((prior (Result (Pair Json (List Json)))) (arg Json)) (Result (Pair Json (List Json)))
+        (begin
+          (let-ok state prior)
+          (let-ok next (rewrite (field state 0) arg env))
+          (ok (pair (field next 0) (list-push (field state 1) (field next 1)))))))))
+
+(def rewrite-goal () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (args (List Json)) (staging Bool)) (Result (Pair Json U32))
+  (begin
+    (let env (context (json-object (field ctx 0)) (json-object (field ctx 1))))
+    (let-ok state (if staging (staged-rewrite env goal args) (rewrite-steps env goal args)))
+    (let-ok proof (solve steps cursor ctx (field state 0)))
+    (ok (pair (transport (field state 1) (field proof 0)) (field proof 1)))))
+
+(def simplify-goal () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (args (List Json))) (Result (Pair Json U32))
+  (begin
+    (let env (context (json-object (field ctx 0)) (json-object (field ctx 1))))
+    (let original (json-stringify goal))
+    (let-ok state (simplify goal args env))
+    (let next (field state 0))
+    (let wrappers (field (field state 1) 0))
+    ;; A simplified goal can be exactly a hypothesis in this branch.
+    (let locals (copy-map (json-object (field ctx 1))))
+    (let target (json-stringify next))
+    (let evidence (list-fold (map-keys locals) (field (field state 1) 1)
+      (lambda ((proof Json) (id String)) Json
+        (if (if (string-equal (json-kind proof) "null")
+              (string-equal target (json-stringify (map-get-or locals id (json-null)))) #f)
+          (json-string id) proof))))
+    (let-ok answer (if (string-equal (json-kind evidence) "null")
+      (if (string-equal original (json-stringify next))
+        (err (Pair Json U32) (string-concat "simp made no progress on " (render next)))
+        (solve steps cursor ctx next))
+      (ok (pair evidence cursor))))
+    (ok (pair (transport wrappers (field answer 0)) (field answer 1)))))
+
+;; Solve missing arguments left to right. Only preceding parameters
+;; are in scope in a binder's domain, including earlier subproofs.
+(def premises () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (term Json) (params (List Json)) (index U32) (known (Map Json)) (prior (Map Json)))
+    (Result (Pair Json U32))
+  (if (lex-equal index (list-len params)) (ok (pair term cursor))
+    (begin
+      (let binding (items (list-get-or params index (json-null))))
+      (let name (atom (list-get-or binding 0 (json-null))))
+      (let arg (map-get-or known name (json-null)))
+      (let-ok proof (if (string-equal (json-kind arg) "null")
+        (solve (items (json-array steps)) cursor
+          (pair (copy-map (json-object (field ctx 0))) (copy-map (json-object (field ctx 1))))
+          (substitute (list-get-or binding 1 (json-null)) (copy-map (json-object prior))))
+        (ok (pair arg cursor))))
+      (let values (map-put prior (string-concat name "") (field proof 0)))
+      (premises steps (field proof 1) ctx (apply-term term (map-get-or values name (json-null)))
+        params (add index 1) known values))))
+
+(def apply-lemma () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (args (List Json))) (Result (Pair Json U32))
+  (begin
+    ;; A caller may supply a signature for a fully qualified reference,
+    ;; e.g. (inst id u). Preserve the reference in the generated term.
+    (let name (if (is-zero (list-len args)) "" (reference-key (list-get-or args 0 (json-null)))))
+    (let source (map-get-or (field ctx 1) name (map-get-or (field ctx 0) name (json-null))))
+    (let universes (map-has (field ctx 0) "universe globals"))
+    (let signature (if universes (expand-apps source) source))
+    (if (string-equal name "") (err (Pair Json U32) "apply expects a lemma or hypothesis name")
+    (if (string-equal (json-kind signature) "null")
+      (err (Pair Json U32) (string-concat "unknown lemma or hypothesis " (render (list-get-or args 0 (json-null)))))
+      (begin
+        (let reference (list Json (list-get-or args 0 (json-null))))
+        (let split (telescope signature (list Json)))
+        (let params (field split 0))
+        (let supplied (tail (json-array args)))
+        (let-ok explicit (slots (items (json-array params))
+          (if universes (list-map supplied (fn-val expand-apps)) supplied)))
+        (let-ok known (match-result (infer-args (field split 1) (if universes (expand-apps goal) goal) explicit)
+          (ok values (ok values))
+          (err why (err (Map Json) (string-join (list String
+            "step " (format-u32 cursor) " cannot apply " (render (list-get-or reference 0 (json-null)))
+            " here. " why) "")))))
+        (premises steps cursor ctx (list-get-or reference 0 (json-null)) params 0 known (map-empty Json)))))))
+
+(def introduce () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (names (List Json)) (index U32)) (Result (Pair Json U32))
+  (if (lex-equal index (list-len names)) (solve steps cursor ctx goal)
+    (begin
+      (let name (atom (list-get-or names index (json-null))))
+      (let fields (items goal))
+      (let binding (items (list-get-or fields 1 (json-null))))
+      (let old (atom (list-get-or binding 0 (json-null))))
+      (if (string-equal (atom (list-get-or fields 0 (json-null))) "Pi")
+        (if (lex-identifier (string-concat name ""))
+          (if (if (map-has (field ctx 0) name) #t (map-has (field ctx 1) name))
+            (err (Pair Json U32) (string-concat "name already in scope " name))
+            (begin
+              (let universes (map-has (field ctx 0) "universe globals"))
+              (let domain (reduce-motive (list-get-or binding 1 (json-null)) universes))
+              (let next (pair (field ctx 0) (map-put (field ctx 1) (string-concat name "") domain)))
+              (let body (list-get-or fields 2 (json-null)))
+              (let target (if (string-equal old name) body
+                (substitute body (map-put (map-empty Json) old (json-string name)))))
+              ;; The last constructor premise may expose a Pi-valued motive
+              ;; while this intro still has names left to introduce.
+              (let remaining (if universes (reduce-motive target #t) target))
+              (let-ok proof (introduce steps cursor next remaining names (add index 1)))
+              (ok (pair (json-array (list Json (json-string "lam") (json-string name) (field proof 0)))
+                (field proof 1)))))
+          (err (Pair Json U32) "intro expects a binder name"))
+        (err (Pair Json U32) "intro expects a Pi goal")))))
+
+;; The continuation sees the new fact. Its proof is checked in the original
+;; context, before the binder comes into scope.
+(def with-fact () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (name String) (plan (Pair Json Json))) (Result (Pair Json U32))
+  (begin
+    (let ty (json-as-array (field plan 0)))
+    (let raw (json-as-array goal))
+    (let next (pair (field ctx 0) (map-put (field ctx 1) (string-concat name "") (json-array (field ty 1)))))
+    (let-ok body (solve steps cursor next (json-array (field raw 1))))
+    (ok (pair (bind-hypothesis name goal plan (field body 0)) (field body 1)))))
+
+(def fact-tactic () ((op String)) Bool
+  (if (string-equal op "have") #t
+    (if (string-equal op "rw-at") #t
+    (if (string-equal op "specialize") #t
+    (if (string-equal op "mp") #t (string-equal op "mpr"))))))
+
+(def local-fact () ((steps (List Json)) (cursor U32) (ctx (Pair (Map Json) (Map Json)))
+    (goal Json) (args (List Json)) (op String)) (Result (Pair Json U32))
+  (begin
+    (let name (atom (list-get-or args 0 (json-null))))
+    (let raw (json-as-array goal))
+    (let-ok prop (expect (string-equal (head (json-array (field raw 1))) "Holds")
+      (string-concat op " expects a Holds goal")))
+    (let locals (copy-map (json-object (field ctx 1))))
+    (if (string-equal op "have")
+      (begin
+        (let infer (if (lex-equal (list-len args) 3)
+          (string-equal (atom (list-get-or args 1 (json-null))) "from") #f))
+        (let-ok shape (expect (if (lex-identifier (string-concat name ""))
+          (if infer #t (lex-equal (list-len args) 2)) #f)
+          "have expects a name and a proposition"))
+        (let-ok fresh (expect (if (map-has (field ctx 0) name) #f (if (map-has locals name) #f #t))
+          (string-concat "name already in scope " name)))
+        (if infer
+          (begin
+            (let env (context (json-object (field ctx 0)) (json-object locals)))
+            (let-ok plan (infer-proof env (unapply (list-get-or args 2 (json-null)))))
+            (with-fact steps cursor ctx goal name plan))
+          (begin
+            (let ty (list Json (json-string "Holds") (list-get-or args 1 (json-null))))
+            (let-ok evidence (solve (items (json-array steps)) cursor
+              (pair (copy-map (json-object (field ctx 0))) locals) (json-array ty)))
+            (with-fact steps (field evidence 1) ctx goal name (pair (json-array ty) (field evidence 0))))))
+      (begin
+        (let env (context (json-object (field ctx 0)) (json-object (field ctx 1))))
+        (let-ok plan (if (string-equal op "rw-at")
+          (rewrite-hypothesis env locals (json-array (field raw 1)) args)
+          (specialize-fact env locals op args)))
+        (with-fact steps cursor ctx goal name plan)))))
+
+(def solve () ((steps (List Json)) (index U32) (ctx (Pair (Map Json) (Map Json))) (target Json))
+    (Result (Pair Json U32))
+  (begin
+    (let goal (reduce-motive target (map-has (field ctx 0) "universe globals")))
+    (let cursor (add index 1))
+    (let op (head (list-get-or steps index (json-null))))
+    (let args (tail (list-get-or steps index (json-null))))
+    (if (lex-equal index (list-len steps))
+      (err (Pair Json U32) (string-concat "unsolved goal " (render goal)))
+    (if (string-equal op "rfl")
+      (begin
+        (let-ok valid (expect (is-zero (list-len args)) "rfl takes no arguments"))
+        (let-ok proof (reflexivity goal))
+        (ok (pair proof cursor)))
+    (if (if (string-equal op "rw") #t (string-equal op "stage-rw"))
+      (rewrite-goal steps cursor ctx goal args (string-equal op "stage-rw"))
+    (if (fact-tactic (string-concat op ""))
+      (local-fact steps cursor ctx goal args op)
+    (if (string-equal op "simp")
+      (simplify-goal steps cursor ctx goal args)
+    (if (string-equal op "tauto")
+      (begin
+        (let-ok valid (expect (is-zero (list-len args)) "tauto takes no arguments"))
+        (let-ok proof (tauto goal (field ctx 0) (field ctx 1)))
+        (ok (pair proof cursor)))
+    (if (string-equal op "exact")
+      (if (lex-equal (list-len args) 1)
+        (ok (pair (list-get-or args 0 (json-null)) cursor))
+        (err (Pair Json U32) "exact expects one LF term"))
+    (if (string-equal op "intro")
+      (if (is-zero (list-len args)) (err (Pair Json U32) "intro expects one or more names")
+        (introduce steps cursor ctx goal args 0))
+    (if (string-equal op "apply")
+      (if (if (string-equal (json-kind (list-get-or args 0 (json-null))) "array")
+            (if (map-has (field ctx 0) (reference-key (list-get-or args 0 (json-null)))) #f #t) #f)
+        (begin
+          (let env (context (json-object (field ctx 0)) (json-object (field ctx 1))))
+          (let raw (json-as-array goal))
+          (let-ok plan (apply-iff env args (json-array (field raw 1))))
+          (apply-lemma steps cursor ctx goal plan))
+        (apply-lemma steps cursor ctx goal args))
+    (if (string-equal op "constructor")
+      (begin
+        (let raw (json-as-array goal))
+        (let-ok plan (constructor-plan args (json-array (field raw 1))))
+        (apply-lemma steps cursor ctx goal plan))
+    (if (string-equal op "rcases")
+      (solve-rcases steps index ctx goal (fn-val solve))
+    (if (if (string-equal op "exists") #t (string-equal op "obtain"))
+      (begin
+        (let raw (json-as-array goal))
+        (let-ok plan (witness-plan (copy-map (json-object (field ctx 1))) op args (json-array (field raw 1))))
+        (apply-lemma steps cursor ctx goal plan))
+    (if (string-equal op "by-cases")
+      (begin
+        (let-ok one (expect (lex-equal (list-len args) 1) "by-cases expects a Boolean test"))
+        (apply-lemma steps cursor ctx goal (list Json (json-string "Bool-split") (list-get-or args 0 (json-null)))))
+    (if (if (string-equal op "induction") #t (string-equal op "cases"))
+      (if (map-has (field ctx 0) "universe globals")
+        (begin
+          (let-ok supported (expect (string-equal op "induction") "use induction for universe datatypes"))
+          (let-ok plan (universe-induction (field ctx 0) (copy-map (json-object (field ctx 1))) goal args))
+          (apply-lemma steps cursor (pair (field plan 0) (field ctx 1))
+            (field (field plan 1) 0) (field (field plan 1) 1)))
+        (begin
+          (let-ok plan (induction-plan (copy-map (json-object (field ctx 0)))
+            (copy-map (json-object (field ctx 1))) goal args (string-equal op "cases")))
+          (apply-lemma steps cursor ctx (field plan 0) (field plan 1))))
+      (err (Pair Json U32) (string-concat "unknown tactic " (render (list-get-or steps index (json-null)))))))))))))))))))))
+
+(def prove-by () ((ctx (Map Json)) (goal Json) (steps (List Json))) (Result Json)
+  (begin
+    (let count (list-len steps))
+    (let-ok proof (solve steps 0 (pair ctx (map-empty Json)) goal))
+    (if (lex-equal (field proof 1) count) (ok (field proof 0))
+      (err Json (string-concat "no goals remaining at step " (format-u32 (add (field proof 1) 1)))))))

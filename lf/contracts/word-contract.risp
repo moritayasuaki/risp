@@ -1,0 +1,20 @@
+;; Check the affine law against the public function's body. This proof
+;; does not refer to the local lemmas in word-property.risp.
+(import "../library/stage.risp" stage-definitions)
+(import "../library/contract.risp" run-contract)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol output-is-twice-input-plus-one)
+      (quote ())
+      (quote (WordAffine (core twice-plus-one) 2 1))
+      (quote (by-affine twice-plus-one)))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/contracts/word-contract.risp"))
+
+(def main () ((args (List String))) (Result U32)
+  (run-contract args "lf/word-property.risp" (fn-val proof)))

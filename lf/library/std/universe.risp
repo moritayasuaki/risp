@@ -1,0 +1,105 @@
+;; Sort levels as natural numbers. Load after nat.risp and order.risp.
+;; Truncated subtraction gives exactly the increment from u to max u v.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Level-max)
+      (quote ((u (El Nat)) (v (El Nat))))
+      (quote (El Nat))
+      (quote (apps Nat-add u (apps Nat-sub v u))))
+
+    (invoke theorem (symbol Level-max-zero-left)
+      (quote ((v (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-max Nat-zero v) v)))
+      (quote ((intro v) (simp Level-max Nat-sub-zero Nat-zero-add))))
+
+    (invoke theorem (symbol Level-max-zero-right)
+      (quote ((u (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-max u Nat-zero) u)))
+      (quote ((intro u) (simp Level-max Nat-zero-sub Nat-add-zero))))
+
+    (invoke theorem (symbol Level-max-succ)
+      (quote ((u (El Nat)) (v (El Nat))))
+      (quote
+        (Holds (apps Eq Nat (apps Level-max (app Nat-succ u) (app Nat-succ v))
+          (app Nat-succ (apps Level-max u v)))))
+      (quote ((intro u v) (simp Level-max Nat-succ-sub-succ Nat-succ-add))))
+
+    (invoke theorem (symbol Level-max-self)
+      (quote ((u (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-max u u) u)))
+      (quote ((intro u) (simp Level-max Nat-sub-self Nat-add-zero))))
+
+    ;; The codomain alone decides whether the product is in Prop.
+    (invoke define (symbol Level-imax)
+      (quote ((u (El Nat))))
+      (quote (Pi (v (El Nat)) (El Nat)))
+      (quote
+        (apps List-rec Nat-unit Nat Nat-zero
+          (lam h (lam t (lam ih (apps Level-max u (app Nat-succ t))))))))
+
+    (invoke define (symbol Level-imax-zero)
+      (quote ((u (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-imax u Nat-zero) Nat-zero)))
+      (quote
+        (apps List-rec-nil Nat-unit Nat Nat-zero
+          (lam h (lam t (lam ih (apps Level-max u (app Nat-succ t))))))))
+
+    (invoke define (symbol Level-imax-succ)
+      (quote ((u (El Nat))))
+      (quote
+        (Pi (v (El Nat))
+          (Holds (apps Eq Nat (apps Level-imax u (app Nat-succ v))
+            (apps Level-max u (app Nat-succ v))))))
+      (quote
+        (apps List-rec-cons Nat-unit Nat Nat-zero
+          (lam h (lam t (lam ih (apps Level-max u (app Nat-succ t))))) Nat-unit-star)))
+
+    (invoke theorem (symbol Level-imax-zero-left)
+      (quote ((v (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-imax Nat-zero v) v)))
+      (quote
+        ((intro v) (cases v)
+           (apply Level-imax-zero)
+           (intro k) (rw Level-imax-succ) (apply Level-max-zero-left))))
+
+    (invoke theorem (symbol Level-imax-self)
+      (quote ((u (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-imax u u) u)))
+      (quote
+        ((intro u) (cases u)
+           (apply Level-imax-zero)
+           (intro k) (rw Level-imax-succ) (apply Level-max-self))))
+
+    (invoke define (symbol Level-Type)
+      (quote ())
+      (quote (Pi (u (El Nat)) (El Nat)))
+      (quote Nat-succ))
+
+    (invoke define (symbol Level-Prop)
+      (quote ())
+      (quote (El Nat))
+      (quote Nat-zero))
+
+    (invoke define (symbol Level-Pi)
+      (quote ())
+      (quote (Pi (u (El Nat)) (Pi (v (El Nat)) (El Nat))))
+      (quote Level-imax))
+
+    (invoke theorem (symbol Level-Type-eq)
+      (quote ((u (El Nat))))
+      (quote (Holds (apps Eq Nat (app Level-Type u) (app Nat-succ u))))
+      (quote ((intro u) (rfl))))
+
+    (invoke theorem (symbol Level-Prop-eq)
+      (quote ())
+      (quote (Holds (apps Eq Nat Level-Prop Nat-zero)))
+      (quote ((rfl))))
+
+    (invoke theorem (symbol Level-Pi-eq)
+      (quote ((u (El Nat)) (v (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Level-Pi u v) (apps Level-imax u v))))
+      (quote ((intro u v) (rfl))))))

@@ -2,7 +2,9 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -155,6 +157,18 @@ def check_case(runner,text,expected,writer=False):
     return "\n".join(code)
 
 
+def staged_contract(runner, name):
+    """Use the selected interpreter for the contract and its staged constructors."""
+    executable = shutil.which(runner)
+    if executable is None:
+        raise FileNotFoundError(runner)
+    risp = str(Path(executable).resolve())
+    return subprocess.check_output(
+        [risp, f"lf/contracts/{name}.risp", "--emit"],
+        text=True, cwd=ROOT, env={**os.environ, "RISP": risp},
+    )
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runner",default=str(ROOT/"target/debug/risp"))
@@ -178,7 +192,8 @@ def main():
 (lf (theorem at-three (Returns (core up) 3 3) (by-run up 3 128)))
 """
     tests=[
-        ("word-affine", (ROOT/"lf/word-property.risp").read_text(), True),
+        ("word-affine", (ROOT/"lf/word-property.risp").read_text() +
+         "\n" + staged_contract(args.runner, "word-contract"), True),
         ("wrong-coefficient", "(def twice () ((x U32)) U32 (add x x)) " +
          "(lf (theorem law (WordAffine (core twice) 1 0) (by-affine twice)))", False),
         ("affine-rule-forged", "(def idword () ((x U32)) U32 x) " +
@@ -202,7 +217,7 @@ def main():
     for i,(label,src,expected) in enumerate(tests):
         code.append(f"namespace Case{i}\n"+check_case(args.runner,src,expected)+f"\nend Case{i}")
     writer = (ROOT/"lf/write-text.risp").read_text()
-    contract = (ROOT/"lf/write-text.lf").read_text()
+    contract = staged_contract(args.runner, "write-text")
     writer_cases = [
         (writer + contract, True),
         (writer.replace("(write-file path text)", "(write-file text path)") + contract, False),
@@ -212,7 +227,7 @@ def main():
     for i,(src,expected) in enumerate(writer_cases):
         code.append(f"namespace Writer{i}\n"+check_case(args.runner,src,expected,writer=True)+f"\nend Writer{i}")
     factory_module = (ROOT/"examples/factory-io.risp").read_text()
-    law = (ROOT/"lf/writer-factory.lf").read_text()
+    law = staged_contract(args.runner, "writer-factory")
     factory = source(next(t for t in forms(factory_module) if t[:2] == ["def", "writer"]))
     different = factory.replace("writer", "another")
     renamed = factory.replace("path", "folder").replace("text", "payload")

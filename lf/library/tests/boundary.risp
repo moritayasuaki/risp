@@ -1,0 +1,55 @@
+;; Test text interoperation at the two public edges of the tree pipeline.
+(import "../stage.risp" stage-foundation stage-library)
+(import "../sources.risp" source read-sources joined-sources)
+(import "../native.risp" emit-lf emit-contract)
+(import "../proof.risp" replay-proofs)
+(import "../tree.risp" same-node lf-block)
+(import "../tactic/syntax.risp" items)
+(import "std/os" with-temp-file)
+(import "std/test" expect)
+
+;; External LF can contain comments and multiple blocks. Recover the exact
+;; ordered certificate, then replay it without staging its declarations.
+(def test-export-import-and-replay () () (Result Unit)
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let blocks (joined-sources (field fixed 0)))
+    (let-ok encoded (emit-lf (items (json-array blocks))))
+    ((inst with-temp-file Unit) (lambda ((path String)) (Result Unit)
+      (begin
+        (let annotated (string-join (list String "; rule in a comment" encoded "; no final newline") "\n"))
+        (let-ok saved (try-write-file (string-concat path "") annotated))
+        (let-ok single (match-result (source (string-concat path ""))
+          (ok _ (err Unit "silently discarded later blocks"))
+          (err why (expect (string-contains why "single proof block") why))))
+        (let-ok files (read-sources (list String path)))
+        (let actual (joined-sources files))
+        (let-ok same (expect (same-node (json-array blocks) (json-array actual))
+          "native export changed a declaration or its order"))
+        (replay-proofs actual #f))))))
+
+(def reject-atom () ((node Json)) (Result Unit)
+  (begin
+    (let block (list Json (lf-block (json-array
+      (list Json (json-string "family") (json-string "T") node)))))
+    (let-ok rejected (match-result (emit-lf (items (json-array block)))
+      (ok _ (err Unit "exported an invalid token"))
+      (err why (expect (string-contains why "invalid syntax atom") why))))
+    (match-result (emit-contract (list-get-or block 0 (json-null)))
+      (ok _ (err Unit "exported an invalid contract token"))
+      (err why (expect (string-contains why "invalid contract atom") why)))))
+
+(def test-native-export-rejects-non-tokens () () (Result Unit)
+  (begin
+    (let-ok syntax (reject-atom (json-string "type) (rule hidden T")))
+    (let-ok comment (reject-atom (json-string "type;comment")))
+    (let-ok whitespace (reject-atom (json-string "type\nrule")))
+    (let-ok escape (reject-atom (json-string "type\"")))
+    (let-ok absent (reject-atom (json-null)))
+    (reject-atom (json-object (map-empty Json)))))
+
+(def test-bundles-reject-non-syntax-values () () (Result Unit)
+  (match-result (stage-library (list (Pair String Json)
+      (pair "bad.risp" (lf-block (json-null)))))
+    (ok _ (err Unit "bundling silently changed the shape of the input"))
+    (err why (expect (string-contains why "expected a syntax token or array") why))))

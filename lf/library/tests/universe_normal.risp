@@ -1,0 +1,58 @@
+(import "../tree.risp" same-node)
+(import "fixtures.risp" stage-table)
+(import "../tactic/syntax.risp" apply-term)
+(import "../universe/normal.risp" unary variable lift open-body specialize)
+(import "../universe/levels.risp" level-var level-succ parse-level)
+(import "std/test" expect)
+
+;; Indices 0 and 1 in the lambda body are bound by lam and Pi. The Pi
+;; domain is outside both binders, so its index 0 is free.
+(def binder-terms () () Datum
+  (quote
+    ((body (Pi (var 0) (lam (app (app (var 2) (var 1)) (app (var 3) (var 0))))))
+     (lifted (Pi (var 2) (lam (app (app (var 4) (var 1)) (app (var 5) (var 0))))))
+     (opened (Pi (var 1) (lam (app (app (var 3) (var 1)) (app (var 2) (var 0))))))
+     (identity (lam (var 0))))))
+
+(def binders () () (Result (Map Json))
+  (stage-table "lf/library/tests/universe_normal.risp" "binder-terms"))
+
+(def test-lift-under-binders () () (Result Unit)
+  (begin
+    (let-ok terms (binders))
+    (let term (map-get-or terms "body" (json-null)))
+    (expect (same-node (lift term 2) (map-get-or terms "lifted" (json-null)))
+      "lifting changed a bound variable or missed a free one")))
+
+(def test-open-under-binders () () (Result Unit)
+  (begin
+    (let-ok terms (binders))
+    (let term (map-get-or terms "body" (json-null)))
+    ;; The replacement moves under two binders. The old index 3 loses
+    ;; one binder independently of the index of the replacement.
+    (expect (same-node (open-body term (variable 1)) (map-get-or terms "opened" (json-null)))
+      "opening captured a variable or failed to remove the binder")))
+
+(def test-open-exposes-beta-redex () () (Result Unit)
+  (begin
+    (let-ok terms (binders))
+    ;; Substitute the identity for f in fun x => f x.
+    (let term (unary "lam" (apply-term (variable 1) (variable 0))))
+    (let reduced (open-body term (unary "lam" (variable 0))))
+    (expect (same-node reduced (map-get-or terms "identity" (json-null)))
+      "substitution left a new application of a lambda unreduced")))
+
+(def family () ((domain Json) (argument Json)) Json
+  (unary "lam" (json-array (list Json (json-string "Pi") (unary "Sort" domain)
+    (apply-term (variable 1) (unary "Sort" argument))))))
+
+(def test-specialize-normal-form () () (Result Unit)
+  (begin
+    (let-ok domain (level-succ (level-var "u")))
+    (let-ok two (parse-level (json-string "2") (map-empty Json)))
+    (let-ok three (parse-level (json-string "3") (map-empty Json)))
+    (let env (map-put (map-put (map-empty Json) "u" two) "v" (level-var "w")))
+    (let-ok result (specialize (family domain (level-var "v")) env))
+    (let expected (family three (level-var "w")))
+    (expect (same-node result expected)
+      "specializing under binders changed term indices or missed a universe")))

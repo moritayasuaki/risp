@@ -1,0 +1,135 @@
+;; Constructive propositional proof search. Each fact carries its LF proof.
+;; Unknown atoms are compared syntactically, never assumed false.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" atom items render copy-map unapply)
+(import "../data/terms.risp" apps lams)
+(import "std/test" expect)
+(export tauto)
+
+(def call () ((name String) (args (List Json))) Json
+  (apps (json-string name) args))
+
+(def proof-of () ((fact Json)) Json
+  (list-get-or (items fact) 1 (json-null)))
+
+;; Iff unfolds to a conjunction of implications and Not to implication
+;; into False. The checker validates these conversions in the final term.
+(def assume () ((facts (Map Json)) (prop Json) (proof Json)) (Map Json)
+  (if (map-has facts (json-stringify prop)) facts
+    (begin
+      (let entry (list Json prop proof))
+      (let parts (unapply (list-get-or entry 0 (json-null))))
+      (let op (atom (list-get-or parts 0 (json-null))))
+      (let next (map-put facts (json-stringify (list-get-or entry 0 (json-null))) (json-array entry)))
+      (if (string-equal op "Not")
+        (assume next (call "Imp" (list Json (list-get-or parts 1 (json-null)) (json-string "False")))
+          (list-get-or entry 1 (json-null)))
+      (if (if (string-equal op "And") #t (string-equal op "Iff"))
+        (begin
+          (let p (list-get-or parts 1 (json-null)))
+          (let q (list-get-or parts 2 (json-null)))
+          (if (string-equal op "Iff")
+            (assume next (call "And" (list Json (call "Imp" (list Json p q))
+              (call "Imp" (list Json (list-get-or parts 2 (json-null)) (list-get-or parts 1 (json-null))))))
+              (list-get-or entry 1 (json-null)))
+            (begin
+              (let args (list Json p q (list-get-or entry 1 (json-null))))
+              (let left (assume next (list-get-or args 0 (json-null))
+                (call "and-left" (items (json-array args)))))
+              (assume left (list-get-or args 1 (json-null)) (call "and-right" args)))))
+        next)))))
+
+;; Forward chaining uses only premises already available or built from
+;; facts by And/Or introduction. Each pass must add a new subformula.
+(def close () ((facts (Map Json))) (Map Json)
+  (begin
+    (let size (map-len facts))
+    (let more (list-fold (map-keys facts) facts
+      (lambda ((known (Map Json)) (key String)) (Map Json)
+        (begin
+          (let row (items (map-get-or known key (json-null))))
+          (let parts (unapply (list-get-or row 0 (json-null))))
+          (let p (list-get-or parts 1 (json-null)))
+          (let q (list-get-or parts 2 (json-null)))
+          (let imp (string-equal (atom (list-get-or parts 0 (json-null))) "Imp"))
+          (if (if imp (if (map-has known (json-stringify q)) #f #t) #f)
+            (begin
+              (let h (derive (copy-map (json-object known)) p ""))
+              (if (string-equal (json-kind h) "null") known
+                (assume known q (call "imp-elim" (list Json (list-get-or parts 1 (json-null))
+                  (list-get-or parts 2 (json-null)) (list-get-or row 1 (json-null)) h)))))
+            known)))))
+    (if (lex-equal size (map-len more)) more (close more))))
+
+(def direction () ((facts (Map Json)) (p Json) (q Json) (name String)) Json
+  (begin
+    (let next (close (assume facts p (json-string name))))
+    (let body (derive next q (string-concat name "_")))
+    (if (string-equal (json-kind body) "null") (json-null) (lams (list String name) body))))
+
+;; A nonempty name enables implication introduction. Its assumption is
+;; local to this branch. Null means no proof was found.
+(def derive () ((facts (Map Json)) (prop Json) (name String)) Json
+  (begin
+    (let h (map-get-or facts (json-stringify prop) (json-null)))
+    (let contradiction (map-get-or facts (json-stringify (json-string "False")) (json-null)))
+    (let input (list Json prop))
+    (let parts (unapply (list-get-or input 0 (json-null))))
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let p (list-get-or parts 1 (json-null)))
+    (let q (list-get-or parts 2 (json-null)))
+    (if (string-equal (json-kind h) "null")
+      (if (string-equal (json-kind contradiction) "null")
+        (if (string-equal op "True") (json-string "true-intro")
+        (if (if (string-equal op "And") #t (string-equal op "Or"))
+          (begin
+            (let a (derive (copy-map (json-object facts)) (list-get-or parts 1 (json-null)) (string-concat name "")))
+            (if (string-equal op "And")
+              (if (string-equal (json-kind a) "null") (json-null)
+                (begin
+                  (let b (derive facts (list-get-or parts 2 (json-null)) name))
+                  (if (string-equal (json-kind b) "null") (json-null) (call "and-intro" (list Json p q a b)))))
+              (if (string-equal (json-kind a) "null")
+                (begin
+                  (let b (derive facts (list-get-or parts 2 (json-null)) name))
+                  (if (string-equal (json-kind b) "null") (json-null) (call "or-right" (list Json p q b))))
+                (call "or-left" (list Json p q a)))))
+        (if (string-equal name "") (json-null)
+        (if (if (string-equal op "Imp") #t (string-equal op "Not"))
+          (begin
+            (let target (if (string-equal op "Not") (json-string "False") q))
+            (let f (direction facts (list-get-or parts 1 (json-null))
+              (if (string-equal op "Not") (json-string "False") (list-get-or parts 2 (json-null))) name))
+            (if (string-equal (json-kind f) "null") (json-null) (call "imp-intro" (list Json p target f))))
+        (if (string-equal op "Iff")
+          (begin
+            (let f (direction (copy-map (json-object facts))
+              (list-get-or parts 1 (json-null)) (list-get-or parts 2 (json-null)) (string-concat name "")))
+            (if (string-equal (json-kind f) "null") (json-null)
+              (begin
+                (let g (direction facts (list-get-or parts 2 (json-null)) (list-get-or parts 1 (json-null)) name))
+                (if (string-equal (json-kind g) "null") (json-null) (call "iff-intro" (list Json p q f g))))))
+          (json-null))))))
+        (call "false-elim" (list Json (list-get-or input 0 (json-null)) (proof-of contradiction))))
+      (proof-of h))))
+
+;; Keep this prefix and all of its underscore extensions fresh.
+(def fresh () ((prefix String) (avoid String)) String
+  (if (string-contains avoid prefix) (fresh (string-concat prefix "_") avoid) prefix))
+
+(def tauto () ((goal Json) (globals (Map Json)) (locals (Map Json))) (Result Json)
+  (begin
+    (let raw (json-as-array goal))
+    (let-ok valid (expect (string-equal (atom (list-get-or (field raw 1) 0 (json-null))) "Holds")
+      "tauto expects a Holds goal"))
+    (let names (string-concat (string-join (map-keys globals) " ") (string-join (map-keys locals) " ")))
+    (let facts (list-fold (map-keys locals) (map-empty Json)
+      (lambda ((known (Map Json)) (id String)) (Map Json)
+        (begin
+          (let ty (items (map-get-or locals id (json-null))))
+          (if (string-equal (atom (list-get-or ty 0 (json-null))) "Holds")
+            (assume known (list-get-or ty 1 (json-null)) (json-string id))
+            known)))))
+    (let proof (derive (close facts) (list-get-or (field raw 1) 1 (json-null)) (fresh "_tauto" names)))
+    (if (string-equal (json-kind proof) "null")
+      (err Json (string-concat "tauto could not prove " (render goal))) (ok proof))))

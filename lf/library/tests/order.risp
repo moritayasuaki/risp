@@ -1,0 +1,49 @@
+(import "fixtures.risp" stage-native-input)
+(import "../proof.risp" check-standard)
+(import "../standard.risp" standard-modules)
+(import "std/test" expect)
+
+(def check-order () ((source Json)) (Result Unit)
+  (begin
+    (let-ok files (standard-modules (list String "nat" "order")))
+    (check-standard (list-push files (pair "bounds.risp" source)))))
+
+;; The inclusive test succeeds at 4096 and the strict test fails there.
+;; Prove the boundary symbolically, without expanding a 4096-element list.
+(def inclusive-bound () () Datum
+  (quote
+    ((theorem boundary
+       (Holds
+         (apps And
+           (app IsTrue (apps Nat-leb Nat-4096 Nat-4096))
+           (app Not (app IsTrue (apps Nat-ltb Nat-4096 Nat-4096)))))
+       (by
+         (apply and-intro)
+         (apply iff-backward _ (apps Nat-le Nat-4096 Nat-4096))
+         (apply Nat-leb-iff)
+         (apply Nat-le-refl)
+         (apply contrapose _ (apps Nat-lt Nat-4096 Nat-4096))
+         (intro h)
+         (apply iff-forward (app IsTrue (apps Nat-ltb Nat-4096 Nat-4096)))
+         (apply Nat-ltb-iff)
+         (exact h)
+         (apply Nat-lt-irrefl))))))
+
+(def test-comparison-at-bound () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/order.risp" "inclusive-bound"))
+    (check-order input)))
+
+(def incorrect-bound () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (m (El Nat))
+         (Pi (n (El Nat)) (Holds (apps Iff (app IsTrue (apps Nat-ltb m n)) (apps Nat-le m n)))))
+       Nat-leb-iff))))
+
+(def test-strict-comparison-cannot-use-inclusive-proof () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/order.risp" "incorrect-bound"))
+    (match-result (check-order input)
+      (ok _ (err Unit "proved a strict comparison equivalent to an inclusive bound"))
+      (err why (expect (string-contains why "StaticError LF type mismatch") why)))))

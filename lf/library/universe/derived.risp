@@ -1,0 +1,212 @@
+;; Surface terms for a validated inductive. Only the recursor
+;; needs a primitive computation rule. The checker verifies both the
+;; Prop specialization and the constant-motive fold as ordinary theorems.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "../tactic/syntax.risp" atom head items tail apply-term)
+(import "../data/terms.risp" apps pis lams refs join-args push-binders)
+(export bindings names indices constructors ctor-fields ctor-result self-args recursive-field
+  applied recursor-type derived-declarations)
+
+(def bindings () ((node Json)) (List (Pair String Json))
+  (list-map (tail node) (lambda ((item Json)) (Pair String Json)
+    (begin
+      (let xs (items item))
+      (pair (atom (list-get-or xs 0 (json-null))) (list-get-or xs 1 (json-null)))))))
+
+(def names () ((fields (List (Pair String Json)))) (List String)
+  (list-map fields (lambda ((f (Pair String Json))) String (field f 0))))
+
+;; A raw structure may have a field called indices.
+(def indexed () ((decl Json)) Bool
+  (begin
+    (let xs (items decl))
+    (if (string-equal (atom (list-get-or xs 0 (json-null))) "inductive")
+      (string-equal (head (list-get-or xs 5 (json-null))) "indices") #f)))
+
+(def indices () ((decl Json)) (List (Pair String Json))
+  (begin
+    (let xs (items decl))
+    (if (indexed (json-array xs)) (bindings (list-get-or xs 5 (json-null)))
+      (list (Pair String Json)))))
+
+(def constructors () ((decl Json)) (List Json)
+  (begin
+    (let xs (items decl))
+    (let start (if (indexed (json-array xs)) +6 +5))
+    (let-mut i 0)
+    (let-mut result (list Json))
+    (for-each node xs
+      (begin
+        (drop (if (i64-ge (u32-to-i64 i) start)
+          (begin (assign-root result (list-push result node)) (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    result))
+
+;; The result clause supplies arguments to the family, never fields to
+;; the constructor or arguments to its case handler.
+(def ctor-fields () ((ctor Json)) (List (Pair String Json))
+  (begin
+    (let fields (bindings ctor))
+    (let n (list-len fields))
+    (let-mut args (list (Pair String Json)))
+    (for-each f fields
+      (if (if (lex-equal (add (list-len args) 1) n) (string-equal (field f 0) "result") #f)
+        (unit) (begin (assign-root args (list-push args f)) (unit))))
+    args))
+
+(def ctor-result () ((ctor Json)) (List Json)
+  (begin
+    (let last (list-fold (tail ctor) (json-null) (lambda ((prev Json) (node Json)) Json node)))
+    (let raw (json-as-array last))
+    (if (string-equal (head (json-array (field raw 1))) "result") (tail last) (list Json))))
+
+(def self-args () ((family String) (ty Json)) (List Json)
+  (begin
+    (let args (items ty))
+    (if (string-equal (atom (list-get-or args 0 (json-null))) family)
+      (tail (json-array args)) (list Json))))
+
+(def recursive-field () ((family String) (ty Json)) Bool
+  (if (string-equal (json-kind ty) "string")
+    (string-equal (atom ty) family) (string-equal (head ty) family)))
+
+(def instantiate () ((name String) (levels (List Json))) Json
+  (if (is-zero (list-len levels)) (json-string name)
+    (json-array (join-args (list Json (json-string "inst") (json-string name)) levels))))
+
+;; Instantiate the family or a constructor at the declared levels, then
+;; apply all parameters, preserving dependent parameter types verbatim.
+(def applied () ((decl Json) (suffix String)) Json
+  (begin
+    (let xs (items decl))
+    (let id (string-concat (atom (list-get-or xs 1 (json-null))) suffix))
+    (let levels (tail (list-get-or xs 2 (json-null))))
+    (let params (bindings (list-get-or xs 3 (json-null))))
+    (apps (instantiate id levels) (refs (names params)))))
+
+(def recursor () ((decl Json) (out Json)) Json
+  (begin
+    (let xs (items decl))
+    (let id (string-concat (atom (list-get-or xs 1 (json-null))) "-rec"))
+    (instantiate id (list-push (tail (list-get-or xs 2 (json-null))) out))))
+
+(def motive () ((args (List Json)) (value Json)) Json
+  (apply-term (apps (json-string "_dM") args) value))
+
+;; The motive and the final product both bind the same index telescope
+;; followed by a value of the family at those indices.
+(def target-binders () ((decl Json)) (List (Pair String Json))
+  (begin
+    (let xs (items decl))
+    (let binders (indices (json-array xs)))
+    (let args (list-map binders (lambda ((f (Pair String Json))) Json (json-string (field f 0)))))
+    (let ty (apps (applied (json-array xs) "") args))
+    (list-push binders (pair "_dt" ty))))
+
+(def case-name () ((ctor Json)) String (string-concat "_dcase-" (head ctor)))
+(def ih-name () ((field-name String)) String (string-concat "_dih-" field-name))
+
+;; A recursor branch receives every original field, then an induction
+;; hypothesis for each direct recursive field. A fold handler receives
+;; those recursive results in place of the recursive fields.
+(def branch-binders () ((decl Json) (ctor Json) (fold Bool)) (List (Pair String Json))
+  (begin
+    (let xs (items decl))
+    (let id (atom (list-get-or xs 1 (json-null))))
+    (let-mut args (list (Pair String Json)))
+    (let-mut ihs (list (Pair String Json)))
+    (for-each f (ctor-fields ctor)
+      (begin
+        (let name (field f 0))
+        (let ty (list Json (field f 1)))
+        (if (recursive-field (string-concat id "") (list-get-or ty 0 (json-null)))
+          (begin
+            (let at (self-args (string-concat id "") (list-get-or ty 0 (json-null))))
+            (drop (if fold (unit)
+              (begin
+                (let ih (pair (ih-name (string-concat name ""))
+                  (motive (items (json-array at)) (json-string name))))
+                (assign-root ihs (list-push ihs ih))
+                (unit))))
+            (let domain (if fold (json-string "_dX") (apps (applied (json-array xs) "") at)))
+            (assign-root args (list-push args (pair name domain)))
+            (unit))
+          (begin (assign-root args (list-push args (pair name (list-get-or ty 0 (json-null))))) (unit)))))
+    (push-binders args ihs)))
+
+(def branch-type () ((decl Json) (ctor Json) (fold Bool)) Json
+  (begin
+    (let xs (items decl))
+    (let fields (items ctor))
+    (let args (branch-binders (json-array xs) (json-array fields) fold))
+    (let result (if fold (json-string "_dX")
+      (begin
+        (let suffix (string-concat "-" (atom (list-get-or fields 0 (json-null)))))
+        (let instance (applied (json-array xs) suffix))
+        (let value (apps instance (refs (names (ctor-fields (json-array fields))))))
+        (motive (ctor-result (json-array fields)) value))))
+    (pis args result)))
+
+;; Parameters, motive or result type, and one case per constructor. Leave
+;; the scrutinee as the last argument of the partially applied recursor.
+(def prefix-binders () ((decl Json) (out Json) (fold Bool)) (List (Pair String Json))
+  (begin
+    (let xs (items decl))
+    (let params (bindings (list-get-or xs 3 (json-null))))
+    (let sort (json-array (list Json (json-string "Sort") out)))
+    (let target (if fold (pair "_dX" sort)
+      (pair "_dM" (pis (target-binders (json-array xs)) sort))))
+    (let cases (list-map (constructors (json-array xs))
+      (lambda ((ctor Json)) (Pair String Json)
+        (begin
+          (let raw (json-as-array ctor))
+          (pair (case-name (json-array (field raw 1))) (branch-type (json-array xs) ctor fold))))))
+    (push-binders (list-push params target) cases)))
+
+(def signature () ((decl Json) (out Json) (fold Bool)) Json
+  (begin
+    (let xs (items decl))
+    (let args (prefix-binders (json-array xs) out fold))
+    (let target (target-binders (json-array xs)))
+    (let result (if fold (json-string "_dX")
+      (motive (refs (names (indices (json-array xs)))) (json-string "_dt"))))
+    (pis (push-binders args target) result)))
+
+(def recursor-type () ((decl Json) (out Json)) Json
+  (signature decl out #f))
+
+(def fold-case () ((decl Json) (ctor Json)) Json
+  (begin
+    (let xs (items decl))
+    (let id (atom (list-get-or xs 1 (json-null))))
+    (let fields (items ctor))
+    (let binders (branch-binders (json-array xs) (json-array fields) #f))
+    (let args (list-map (ctor-fields (json-array fields))
+      (lambda ((f (Pair String Json))) Json
+        (json-string (if (recursive-field id (field f 1)) (ih-name (field f 0)) (field f 0))))))
+    (lams (names binders) (apps (json-string (case-name (json-array fields))) args))))
+
+(def fold-term () ((decl Json)) Json
+  (begin
+    (let xs (items decl))
+    (let binders (prefix-binders (json-array xs) (json-string "_dR") #t))
+    (let params (refs (names (bindings (list-get-or xs 3 (json-null))))))
+    (let constant (lams (names (target-binders (json-array xs))) (json-string "_dX")))
+    (let rec (recursor (json-array xs) (json-string "_dR")))
+    (let cases (list-map (constructors (json-array xs))
+      (lambda ((ctor Json)) Json (fold-case (json-array xs) ctor))))
+    (lams (names binders) (apps rec (join-args (list-push params constant) cases)))))
+
+(def derived-declarations () ((decl Json)) (List Json)
+  (begin
+    (let xs (items decl))
+    (let id (atom (list-get-or xs 1 (json-null))))
+    (let ind (json-array (list Json (json-string "theorem") (json-string (string-concat id "-ind"))
+      (list-get-or xs 2 (json-null)) (recursor-type (json-array xs) (json-string "0"))
+      (recursor (json-array xs) (json-string "0")))))
+    (let levels (list-push (items (list-get-or xs 2 (json-null))) (json-string "_dR")))
+    (let fold (json-array (list Json (json-string "theorem") (json-string (string-concat id "-fold"))
+      (json-array levels) (signature (json-array xs) (json-string "_dR") #t)
+      (fold-term (json-array xs)))))
+    (list Json ind fold)))

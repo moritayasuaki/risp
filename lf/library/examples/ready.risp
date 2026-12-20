@@ -1,0 +1,86 @@
+;; PathWard RuntimeProofs.ready_contract. The arguments are draining,
+;; serving, TLS enabled and certificate valid. The model returns a result
+;; so that the left side asserts successful readiness explicitly.
+(import "../stage.risp" stage-inductives)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (ok (quote (inductive Flag (off) (on))))
+
+    (ok (quote (inductive Decision (ok Flag) (fail) (div))))
+
+    (invoke define (symbol choose)
+      (quote ((b (El Flag)) (yes (El Flag)) (no (El Flag))))
+      (quote (El Flag))
+      (quote (app (app (app (app Flag-fold Flag) no) yes) b)))
+
+    (invoke define (symbol ready-value)
+      (quote ((d (El Flag)) (s (El Flag)) (t (El Flag)) (c (El Flag))))
+      (quote (El Flag))
+      (quote
+        (app (app (app choose d) Flag-off)
+          (app (app (app choose s)
+            (app (app (app choose t) c) Flag-on))
+            Flag-off))))
+
+    (invoke define (symbol ready)
+      (quote ((d (El Flag)) (s (El Flag)) (t (El Flag)) (c (El Flag))))
+      (quote (El Decision))
+      (quote (app Decision-ok (app (app (app (app ready-value d) s) t) c))))
+
+    ;; Equality of successful results is equivalent to equality of their contents.
+    (invoke theorem (symbol ok-iff)
+      (quote ((x (El Flag)) (y (El Flag))))
+      (quote
+        (Holds (app (app Iff
+          (app (app (app Eq Decision) (app Decision-ok x)) (app Decision-ok y)))
+          (app (app (app Eq Flag) x) y))))
+      (quote
+        ((intro x y) (apply iff-intro)
+           (intro same) (apply Decision-ok-inj-0) (exact same)
+           (intro same) (rw same) (rfl))))
+
+    ;; ready d s t c = ok true iff !d and s and (!t or c)
+    (invoke theorem (symbol ready_contract)
+      (quote ((d (El Flag)) (s (El Flag)) (t (El Flag)) (c (El Flag))))
+      (quote
+        (Holds (app (app Iff
+          (app (app (app Eq Decision) (app (app (app (app ready d) s) t) c))
+            (app Decision-ok Flag-on)))
+          (app (app And (app (app (app Eq Flag) d) Flag-off))
+            (app (app And (app (app (app Eq Flag) s) Flag-on))
+              (app (app Or (app (app (app Eq Flag) t) Flag-off))
+                (app (app (app Eq Flag) c) Flag-on)))))))
+      (quote
+        ((intro d s t c)
+         (apply iff-trans _
+           (app (app (app Eq Flag) (app (app (app (app ready-value d) s) t) c)) Flag-on))
+           (exact (app (app ok-iff (app (app (app (app ready-value d) s) t) c)) Flag-on))
+           ;; Split in evaluation order. Simplify before the next split so
+           ;; each branch carries only the tests that still matter.
+           (cases d)
+             (simp ready-value choose)  ;; Running.
+             (cases s)
+               (simp)                   ;; Not serving.
+               (simp)                   ;; Serving.
+               (cases t)
+                 (simp)                 ;; Plain connection.
+                 (simp)                 ;; TLS needs a valid certificate.
+                 (cases c)
+                   (simp)
+                   (simp)
+             ;; Draining.
+             (simp ready-value choose))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-inductives "lf/library/examples/ready.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list (Pair String Json) client) #f #f))
+    (ok (print "Checked ready_contract"))))

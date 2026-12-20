@@ -1,0 +1,103 @@
+;; Stop at the first matching row. Its selection may itself be none.
+;; Load after search.risp, option.risp and result.risp with the standard signature.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol List-lookup-step)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (matches (Pi (x (El A)) (El Bool)))
+         (select (Pi (x (El A)) (El (app Option B))))
+         (x (El A))
+         (xs (El (app List A)))))
+      (quote (Pi (rest (El (app Option B))) (El (app Option B))))
+      (quote (apps Bool-ite (app Option B) (app matches x) (app select x))))
+
+    (invoke define (symbol List-lookup)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (matches (Pi (x (El A)) (El Bool)))
+         (select (Pi (x (El A)) (El (app Option B))))))
+      (quote (Pi (xs (El (app List A))) (El (app Option B))))
+      (quote
+        (apps List-rec A (app Option B) (app Option-none B)
+          (apps List-lookup-step A B matches select))))
+
+    (invoke define (symbol List-lookup-nil)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (matches (Pi (x (El A)) (El Bool)))
+         (select (Pi (x (El A)) (El (app Option B))))))
+      (quote
+        (Holds (apps Eq (app Option B) (apps List-lookup A B matches select (app List-nil A))
+          (app Option-none B))))
+      (quote
+        (apps List-rec-nil A (app Option B) (app Option-none B)
+          (apps List-lookup-step A B matches select))))
+
+    (invoke define (symbol List-lookup-cons)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (matches (Pi (x (El A)) (El Bool)))
+         (select (Pi (x (El A)) (El (app Option B))))))
+      (quote
+        (Pi (x (El A)) (Pi (xs (El (app List A)))
+          (Holds (apps Eq (app Option B)
+            (apps List-lookup A B matches select (apps List-cons A x xs))
+            (apps Bool-ite (app Option B) (app matches x) (app select x)
+              (apps List-lookup A B matches select xs)))))))
+      (quote
+        (apps List-rec-cons A (app Option B) (app Option-none B)
+          (apps List-lookup-step A B matches select))))
+
+    ;; Any returned value comes from a matching member of the input.
+    ;; The induction motive includes the success condition, so the tail
+    ;; hypothesis can be used only after establishing success on the tail.
+    (invoke theorem (symbol List-lookup-sound)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (matches (Pi (x (El A)) (El Bool)))
+         (select (Pi (x (El A)) (El (app Option B))))
+         (y (El B))
+         (xs (El (app List A)))))
+      (quote
+        (Holds (apps Imp
+          (apps Eq (app Option B) (apps List-lookup A B matches select xs) (apps Option-some B y))
+          (apps List-some A (lam r (apps And (app IsTrue (app matches r))
+            (apps Eq (app Option B) (app select r) (apps Option-some B y)))) xs))))
+      (quote
+        ((intro A B matches select y xs)
+         (induction xs)
+           (apply imp-intro) (intro hit)
+           (rw-at hit List-lookup-nil)
+           (apply false-elim) (apply Option-none-not-some B y) (exact hit)
+
+           (intro x tail ih)
+           (apply imp-intro) (intro hit)
+           (rw-at hit List-lookup-cons)
+           (by-cases (app matches x))
+             ;; A match commits to select x, including when it returns none.
+             (intro yes) (rw-at hit yes Bool-ite-true)
+             (exists x)
+               (apply List-mem-head)
+               (apply and-intro) (exact yes) (exact hit)
+
+             ;; On a miss, lift the tail witness into the original list.
+             (intro no) (rw-at hit no Bool-ite-false)
+             (have found (apps List-some A (lam r (apps And (app IsTrue (app matches r))
+               (apps Eq (app Option B) (app select r) (apps Option-some B y)))) tail))
+               (apply imp-elim (apps Eq (app Option B)
+                 (apps List-lookup A B matches select tail) (apps Option-some B y)))
+                 (exact ih) (exact hit)
+             (obtain found) (intro r member evidence)
+             (exists r)
+               (apply List-mem-tail) (exact member)
+               (exact evidence))))))

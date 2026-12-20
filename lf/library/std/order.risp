@@ -1,0 +1,264 @@
+;; Load after nat.risp. The predecessor of a unary number is its tail.
+;; Iterating predecessor computes subtraction truncated at zero.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Nat-pred)
+      (quote ())
+      (quote (Pi (n (El Nat)) (El Nat)))
+      (quote (apps List-rec Nat-unit Nat Nat-zero (lam head (lam xs (lam ih xs))))))
+
+    (invoke define (symbol Nat-pred-zero)
+      (quote ())
+      (quote (Holds (apps Eq Nat (app Nat-pred Nat-zero) Nat-zero)))
+      (quote (apps List-rec-nil Nat-unit Nat Nat-zero (lam head (lam xs (lam ih xs))))))
+
+    (invoke define (symbol Nat-pred-succ)
+      (quote ())
+      (quote (Pi (n (El Nat)) (Holds (apps Eq Nat (app Nat-pred (app Nat-succ n)) n))))
+      (quote
+        (apps List-rec-cons Nat-unit Nat Nat-zero (lam head (lam xs (lam ih xs))) Nat-unit-star)))
+
+    (invoke define (symbol Nat-sub)
+      (quote ((m (El Nat))))
+      (quote (Pi (n (El Nat)) (El Nat)))
+      (quote (apps Nat-fold Nat m Nat-pred)))
+
+    (invoke define (symbol Nat-sub-zero)
+      (quote ((m (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-sub m Nat-zero) m)))
+      (quote (apps Nat-fold-zero Nat m Nat-pred)))
+
+    (invoke define (symbol Nat-sub-succ)
+      (quote ((m (El Nat))))
+      (quote
+        (Pi (n (El Nat))
+          (Holds (apps Eq Nat (apps Nat-sub m (app Nat-succ n))
+            (app Nat-pred (apps Nat-sub m n))))))
+      (quote (apps Nat-fold-succ Nat m Nat-pred)))
+
+    (invoke theorem (symbol Nat-zero-sub)
+      (quote ((n (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-sub Nat-zero n) Nat-zero)))
+      (quote
+        ((intro n) (induction n)
+           (apply Nat-sub-zero)
+           (intro k ih) (rw Nat-sub-succ ih) (exact Nat-pred-zero))))
+
+    (invoke theorem (symbol Nat-succ-sub-succ)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote
+        (Holds (apps Eq Nat (apps Nat-sub (app Nat-succ m) (app Nat-succ n))
+          (apps Nat-sub m n))))
+      (quote
+        ((intro m n) (induction n)
+           (rw Nat-sub-succ Nat-sub-zero Nat-sub-zero) (apply Nat-pred-succ)
+           (intro k ih) (rw (Nat-sub-succ m k) Nat-sub-succ ih) (rfl))))
+
+    (invoke theorem (symbol Nat-sub-self)
+      (quote ((m (El Nat))))
+      (quote (Holds (apps Eq Nat (apps Nat-sub m m) Nat-zero)))
+      (quote
+        ((intro m) (induction m)
+           (apply Nat-sub-zero)
+           (intro k ih) (rw Nat-succ-sub-succ) (exact ih))))
+
+    ;; The Boolean test distinguishes the two constructors. This also
+    ;; derives their disjointness from the corresponding fact for Bool.
+    (invoke define (symbol Nat-is-zero)
+      (quote ())
+      (quote (Pi (n (El Nat)) (El Bool)))
+      (quote (apps Nat-fold Bool Bool-true (lam b Bool-false))))
+
+    (invoke define (symbol Nat-is-zero-zero)
+      (quote ())
+      (quote (Holds (apps Eq Bool (app Nat-is-zero Nat-zero) Bool-true)))
+      (quote (apps Nat-fold-zero Bool Bool-true (lam b Bool-false))))
+
+    (invoke define (symbol Nat-is-zero-succ)
+      (quote ())
+      (quote
+        (Pi (n (El Nat))
+          (Holds (apps Eq Bool (app Nat-is-zero (app Nat-succ n)) Bool-false))))
+      (quote (apps Nat-fold-succ Bool Bool-true (lam b Bool-false))))
+
+    (invoke theorem (symbol Nat-succ-ne-Nat-zero)
+      (quote ((n (El Nat))))
+      (quote (Holds (app Not (apps Eq Nat (app Nat-succ n) Nat-zero))))
+      (quote
+        ((intro n) (apply not-intro) (intro h)
+           (apply Bool-apart)
+           (rw (rev Nat-is-zero-succ n) h)
+           (exact Nat-is-zero-zero))))
+
+    (invoke theorem (symbol Nat-zero-ne-Nat-succ)
+      (quote ((n (El Nat))))
+      (quote (Holds (app Not (apps Eq Nat Nat-zero (app Nat-succ n)))))
+      (quote
+        ((intro n) (apply not-intro) (intro h)
+           (apply not-elim (apps Eq Nat (app Nat-succ n) Nat-zero))
+             (apply Nat-succ-ne-Nat-zero)
+             (apply eq-symm) (exact h))))
+
+    (invoke theorem (symbol Nat-succ-inj-0)
+      (quote
+        ((m (El Nat))
+         (n (El Nat))
+         (h (Holds (apps Eq Nat (app Nat-succ m) (app Nat-succ n))))))
+      (quote (Holds (apps Eq Nat m n)))
+      (quote
+        ((intro m n h)
+           (rw (rev Nat-pred-succ m) h)
+           (apply Nat-pred-succ))))
+
+    (invoke theorem (symbol Nat-is-zero-iff)
+      (quote ((n (El Nat))))
+      (quote
+        (Holds (apps Iff (app IsTrue (app Nat-is-zero n))
+          (apps Eq Nat n Nat-zero))))
+      (quote
+        ((intro n) (cases n)
+           (simp IsTrue Nat-is-zero-zero)
+           (intro k) (simp IsTrue Nat-is-zero-succ))))
+
+    ;; The propositions use natural number equality. Their Boolean
+    ;; counterparts apply the zero test to the subtraction result.
+    (invoke define (symbol Nat-le)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote Prop)
+      (quote (apps Eq Nat (apps Nat-sub m n) Nat-zero)))
+
+    (invoke define (symbol Nat-lt)
+      (quote ((m (El Nat))))
+      (quote (Pi (n (El Nat)) Prop))
+      (quote (app Nat-le (app Nat-succ m))))
+
+    (invoke define (symbol Nat-leb)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote (El Bool))
+      (quote (app Nat-is-zero (apps Nat-sub m n))))
+
+    (invoke define (symbol Nat-ltb)
+      (quote ((m (El Nat))))
+      (quote (Pi (n (El Nat)) (El Bool)))
+      (quote (app Nat-leb (app Nat-succ m))))
+
+    (invoke define (symbol Nat-leb-iff)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote (Holds (apps Iff (app IsTrue (apps Nat-leb m n)) (apps Nat-le m n))))
+      (quote (app Nat-is-zero-iff (apps Nat-sub m n))))
+
+    (invoke define (symbol Nat-ltb-iff)
+      (quote ((m (El Nat))))
+      (quote
+        (Pi (n (El Nat))
+          (Holds (apps Iff (app IsTrue (apps Nat-ltb m n)) (apps Nat-lt m n)))))
+      (quote (app Nat-leb-iff (app Nat-succ m))))
+
+    (invoke define (symbol Nat-zero-le)
+      (quote ())
+      (quote (Pi (n (El Nat)) (Holds (apps Nat-le Nat-zero n))))
+      (quote Nat-zero-sub))
+
+    (invoke define (symbol Nat-le-refl)
+      (quote ())
+      (quote (Pi (n (El Nat)) (Holds (apps Nat-le n n))))
+      (quote Nat-sub-self))
+
+    (invoke theorem (symbol Nat-le-zero-iff)
+      (quote ((n (El Nat))))
+      (quote (Holds (apps Iff (apps Nat-le n Nat-zero) (apps Eq Nat n Nat-zero))))
+      (quote ((intro n) (simp Nat-le Nat-sub-zero))))
+
+    (invoke theorem (symbol Nat-succ-le-succ-iff)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote
+        (Holds (apps Iff
+          (apps Nat-le (app Nat-succ m) (app Nat-succ n)) (apps Nat-le m n))))
+      (quote ((intro m n) (simp Nat-le Nat-succ-sub-succ))))
+
+    (invoke define (symbol Nat-lt-succ-iff)
+      (quote ())
+      (quote
+        (Pi (m (El Nat)) (Pi (n (El Nat)) (Holds (apps Iff
+          (apps Nat-lt m (app Nat-succ n)) (apps Nat-le m n))))))
+      (quote Nat-succ-le-succ-iff))
+
+    (invoke define (symbol Nat-lt-succ-self)
+      (quote ((n (El Nat))))
+      (quote (Holds (apps Nat-lt n (app Nat-succ n))))
+      (quote (app Nat-le-refl (app Nat-succ n))))
+
+    (invoke theorem (symbol Nat-not-lt-zero)
+      (quote ((n (El Nat))))
+      (quote (Holds (app Not (apps Nat-lt n Nat-zero))))
+      (quote ((intro n) (simp Nat-lt Nat-le Nat-sub-zero))))
+
+    (invoke theorem (symbol Nat-lt-irrefl)
+      (quote ((n (El Nat))))
+      (quote (Holds (app Not (apps Nat-lt n n))))
+      (quote
+        ((intro n) (induction n)
+           (apply Nat-not-lt-zero)
+           (intro k ih)
+           (apply contrapose _ (apps Nat-lt k k))
+             (intro h)
+             (apply iff-forward (apps Nat-lt (app Nat-succ k) (app Nat-succ k)))
+               (exact (apps Nat-lt-succ-iff (app Nat-succ k) k))
+               (exact h)
+             (exact ih))))
+
+    ;; A reflected proposition admits a constructive case split. Neither
+    ;; the decision nor its negation needs excluded middle as an axiom.
+    (invoke theorem (symbol IsTrue-decidable)
+      (quote ((b (El Bool))))
+      (quote (Holds (apps Or (app IsTrue b) (app Not (app IsTrue b)))))
+      (quote
+        ((intro b) (cases b)
+           (apply or-right) (exact false-not-true)
+           (apply or-left) (exact true-is-true))))
+
+    (invoke theorem (symbol reflect-decidable)
+      (quote ((b (El Bool)) (p Prop) (h (Holds (apps Iff (app IsTrue b) p)))))
+      (quote (Holds (apps Or p (app Not p))))
+      (quote
+        ((intro b p h)
+           (apply or-map (app IsTrue b) (app Not (app IsTrue b)))
+             (exact (apps iff-forward (app IsTrue b) p h))
+             (exact (apps contrapose p (app IsTrue b) (apps iff-backward (app IsTrue b) p h)))
+             (apply IsTrue-decidable))))
+
+    (invoke theorem (symbol Nat-le-decidable)
+      (quote ((m (El Nat)) (n (El Nat))))
+      (quote (Holds (apps Or (apps Nat-le m n) (app Not (apps Nat-le m n)))))
+      (quote ((intro m n) (apply reflect-decidable (apps Nat-leb m n)) (apply Nat-leb-iff))))
+
+    (invoke define (symbol Nat-lt-decidable)
+      (quote ((m (El Nat))))
+      (quote
+        (Pi (n (El Nat))
+          (Holds (apps Or (apps Nat-lt m n) (app Not (apps Nat-lt m n))))))
+      (quote (app Nat-le-decidable (app Nat-succ m))))
+
+    ;; Doubling one twelve times keeps the literal compact. Positivity
+    ;; follows by induction on the exponent, without unfolding the result.
+    (invoke define (symbol Nat-12)
+      (quote ())
+      (quote (El Nat))
+      (quote
+        (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ
+        (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ
+        (app Nat-succ (app Nat-succ (app Nat-succ (app Nat-succ Nat-zero))))))))))))))
+
+    (invoke define (symbol Nat-pow2)
+      (quote ())
+      (quote (Pi (n (El Nat)) (El Nat)))
+      (quote (apps Nat-fold Nat (app Nat-succ Nat-zero) (lam n (apps Nat-add n n)))))
+
+    (invoke define (symbol Nat-4096)
+      (quote ())
+      (quote (El Nat))
+      (quote (app Nat-pow2 Nat-12)))))

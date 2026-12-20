@@ -1,0 +1,111 @@
+;; The datatype, its induction motive and its fold all quantify over the
+;; same indices before the value. Folds have a constant result sort.
+(import "../tactic/syntax.risp" atom items tail apply-term)
+(import "indexed_parse.risp" parse-indexed)
+(import "terms.risp" el holds equal-at apps pis sort-binders join-args push-binders)
+(export indexed-data)
+
+(def numbered () ((prefix String) (i U32)) String (string-concat prefix (format-u32 i)))
+(def keep () ((b (Pair String Json))) (Pair String Json) b)
+(def variable () ((b (Pair String Json))) Json (json-string (field b 0)))
+(def rule-decl () ((name String) (ty Json)) Json
+  (json-array (list Json (json-string "rule") (json-string name) ty)))
+
+(def motive () ((indices (List Json)) (value Json)) Json
+  (holds (apply-term (apps (json-string "_dP") indices) value)))
+
+(def indexed-data () ((decl Json) (sorts (Map U32))) (Result (List Json))
+  (begin
+    (let raw (json-as-array decl))
+    (let name (atom (list-get-or (field raw 1) 1 (json-null))))
+    (let-ok parsed (parse-indexed decl sorts))
+    (let params (sort-binders (field parsed 0)))
+    (let ctors (field (field parsed 1) 1))
+    (let indices (list-fold (field (field parsed 1) 0) (list (Pair String Json))
+      (lambda ((xs (List (Pair String Json))) (ty Json)) (List (Pair String Json))
+        (begin
+          (let id (numbered "_di" (list-len xs)))
+          (list-push xs (pair id (el ty)))))))
+    (let family (string-concat name ""))
+    (let args (list-map params (fn-val variable)))
+    (let element (lambda ((positions (List Json))) Json
+      (el (apps (json-string family) (join-args args positions)))))
+    (let sort-type (pis (list-map params (fn-val keep))
+      (pis (list-map indices (fn-val keep)) (json-string "Sort"))))
+    (let-mut out (list Json (rule-decl (string-concat name "") sort-type)))
+
+    ;; Each fold call uses the same parameters and constructor branches,
+    ;; then the particular indices of the value it consumes.
+    (let fold-id (string-concat name "-fold"))
+    (let branch-names (list-fold ctors (list Json)
+      (lambda ((names (List Json)) (c (Pair String (Pair (List Json) (List Json))))) (List Json)
+        (begin
+          (let id (numbered "_dc" (list-len names)))
+          (list-push names (json-string id))))))
+    (let base-args (join-args (list-push (list-map params (fn-val variable)) (json-string "_dR")) branch-names))
+    (let fold-at (lambda ((positions (List Json)) (value Json)) Json
+      (apply-term (apps (json-string fold-id) (join-args base-args positions)) value)))
+    (let-mut cases (list (Pair String Json)))
+    (let-mut branches (list (Pair String Json)))
+    (let-mut equations (list (Pair String Json)))
+    (for-each c ctors
+      (begin
+        (let suffix (field c 0))
+        (let result (field (field c 1) 1))
+        (let branch (numbered "_dc" (list-len cases)))
+        (let-mut fields (list (Pair String Json)))
+        (let-mut ihs (list (Pair String Json)))
+        (let-mut inputs (list (Pair String Json)))
+        (let-mut folded (list Json))
+        (for-each sort (field (field c 1) 0)
+          (begin
+            (let i (list-len fields))
+            (let x (numbered "_dx" i))
+            (let a (json-as-array sort))
+            (if (string-equal (atom (list-get-or (field a 1) 0 (json-null))) name)
+              (begin
+                (let at (tail sort))
+                (assign-root fields (list-push fields (pair (string-concat x "")
+                  (invoke element (items (json-array at))))))
+                (assign-root ihs (list-push ihs (pair (numbered "_dih" i)
+                  (motive (items (json-array at)) (json-string x)))))
+                (assign-root inputs (list-push inputs (pair (string-concat x "") (el (json-string "_dR")))))
+                (assign-root folded (list-push folded (invoke fold-at at (json-string x))))
+                (unit))
+              (begin
+                (assign-root fields (list-push fields (pair (string-concat x "") (el sort))))
+                (assign-root inputs (list-push inputs (list-get-or fields i (pair "" (json-null)))))
+                (assign-root folded (list-push folded (json-string x)))
+                (unit)))))
+        (let ctor (string-join (list String (string-concat name "") (string-concat suffix "")) "-"))
+        (let ty (pis (list-map params (fn-val keep))
+          (pis (list-map fields (fn-val keep)) (invoke element (items (json-array result))))))
+        (assign-root out (list-push out (rule-decl (string-concat ctor "") ty)))
+        (let xs (join-args (list-map params (fn-val variable)) (list-map fields (fn-val variable))))
+        (let value (lambda () Json (apps (json-string ctor) xs)))
+        (let conclusion (motive (items (json-array result)) (invoke value)))
+        (let case-ty (pis (list-map fields (fn-val keep)) (pis ihs conclusion)))
+        (assign-root cases (list-push cases (pair (string-concat branch "") case-ty)))
+        (assign-root branches (list-push branches (pair (string-concat branch "") (pis inputs (el (json-string "_dR"))))))
+        (let law (equal-at (json-string "_dR") (invoke fold-at result (invoke value))
+          (apps (json-string branch) folded)))
+        (assign-root equations (list-push equations
+          (pair (string-join (list String (string-concat name "") "fold" suffix) "-") (pis fields law))))
+        (unit)))
+
+    (let positions (list-map indices (fn-val variable)))
+    (let value-ty (invoke element (items (json-array positions))))
+    (let domain (list-push indices (pair "_dv" value-ty)))
+    (let predicate (pis (list-map domain (fn-val keep)) (json-string "Prop")))
+    (let principle (pis (list-push (list-map params (fn-val keep)) (pair "_dP" predicate))
+      (pis cases (pis (list-map domain (fn-val keep)) (motive positions (json-string "_dv"))))))
+    (assign-root out (list-push out (rule-decl (string-concat name "-ind") principle)))
+    (let prefix (push-binders (list-push params (pair "_dR" (json-string "Sort"))) branches))
+    (let fold-ty (pis (list-map prefix (fn-val keep)) (pis domain (el (json-string "_dR")))))
+    (assign-root out (list-push out (rule-decl (string-concat name "-fold") fold-ty)))
+    (for-each law equations
+      (begin
+        (let ty (pis (list-map prefix (fn-val keep)) (field law 1)))
+        (assign-root out (list-push out (rule-decl (field law 0) ty)))
+        (unit)))
+    (ok out)))

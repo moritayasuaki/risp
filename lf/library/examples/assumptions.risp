@@ -1,0 +1,84 @@
+;; Specialize a conditional lemma by supplying the separately imported EM.
+(import "../stage.risp" stage-definitions)
+(import "../axioms.risp" classical assume-classical assume-quotients native-source)
+(import "../native.risp" emit-lf)
+(export declarations proof example-source main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol double-negation-elim)
+      (quote ())
+      (quote (Pi (p Prop) (Pi (hnn (Holds (app Not (app Not p)))) (Holds p))))
+      (quote (app Classical-dne Classical-em)))
+
+    ;; Equal classes transport any property. This needs quotient soundness alone.
+    (invoke theorem (symbol related-classes)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (P (Pi (q (El (apps Quotient A R))) Prop))
+         (x (El A))
+         (y (El A))
+         (h (Holds (apps R x y)))
+         (px (Holds (app P (apps Quotient-mk A R x))))))
+      (quote (Holds (app P (apps Quotient-mk A R y))))
+      (quote
+        ((intro A R P x y h px)
+         (exact (apps eq-subst (apps Quotient A R)
+           (apps Quotient-mk A R x) (apps Quotient-mk A R y) P
+           (apps Quotient-sound A R x y h) px)))))
+
+    ;; Every lift of a constant function is pointwise constant.
+    (invoke theorem (symbol quotient-constant)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (B Sort)
+         (b (El B))
+         (q (El (apps Quotient A R)))))
+      (quote
+        (Holds (apps Eq B (apps Quotient-lift A R B (lam a b)
+          (lam x (lam y (lam h (apps eq-refl B b)))) q) b)))
+      (quote
+        ((intro A R B b q)
+         (exact (apps Quotient-ind A R
+           (lam z (apps Eq B (apps Quotient-lift A R B (lam a b)
+             (lam x (lam y (lam h (apps eq-refl B b)))) z) b))
+           (apps Quotient-lift-mk A R B (lam a b)
+             (lam x (lam y (lam h (apps eq-refl B b)))))
+           q)))))
+
+    ;; Both packages are used through earlier lemmas.
+    (invoke theorem (symbol related-classes-dne)
+      (quote
+        ((A Sort)
+         (R (Pi (x (El A)) (Pi (y (El A)) Prop)))
+         (P (Pi (q (El (apps Quotient A R))) Prop))
+         (x (El A))
+         (y (El A))
+         (h (Holds (apps R x y)))
+         (nn (Holds (app Not (app Not (app P (apps Quotient-mk A R x))))))))
+      (quote (Holds (app P (apps Quotient-mk A R y))))
+      (quote
+        ((intro A R P x y h nn)
+         (exact (apps related-classes A R P x y h
+           (apps double-negation-elim (app P (apps Quotient-mk A R x)) nn))))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/assumptions.risp"))
+
+(def example-source () () (Result (List Json))
+  (begin
+    (let-ok lemmas (classical))
+    (let-ok em (assume-classical))
+    (let-ok quot (assume-quotients))
+    (let-ok client (proof))
+    (native-source (list (Pair String Json) lemmas em quot client))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok source (example-source))
+    (let-ok text (emit-lf source))
+    (ok (print text))))

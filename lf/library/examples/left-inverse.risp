@@ -1,0 +1,49 @@
+;; A proof module is an ordinary Risp function. The stage supplies the
+;; theorem constructor. All binders, goals and tactic steps are Risp data.
+(import "../stage.risp" stage-theorems)
+(import "../proof.risp" proof-source)
+(export theorems injectivity main)
+
+(def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    ;; If g(f(t)) = t for every t, then f is injective.
+    (invoke theorem (symbol left-inverse-injective)
+      (quote ((A Sort) (B Sort)
+              (f (Pi (a (El A)) (El B)))
+              (g (Pi (b (El B)) (El A)))
+              (inverse (Pi (t (El A)) (Holds (apps Eq A (app g (app f t)) t))))
+              (x (El A)) (y (El A))
+              (same (Holds (apps Eq B (app f x) (app f y))))))
+      (quote (Holds (apps Eq A x y)))
+      (quote ((intro A B f g inverse x y same)
+              ;; x = g(f(x)) by symmetry of the left inverse.
+              (apply eq-trans _ _ (app g (app f x)))
+                (apply eq-symm)
+                (exact (app inverse x))
+              ;; g(f(x)) = g(f(y)) by congruence, then g(f(y)) = y.
+              (apply eq-trans _ _ (app g (app f y)))
+                (apply eq-congr B)
+                (exact same)
+              (exact (app inverse y)))))
+
+    ;; An involution is its own left inverse.
+    (invoke theorem (symbol involution-injective)
+      (quote ((A Sort)
+              (f (Pi (a (El A)) (El A)))
+              (twice (Pi (t (El A)) (Holds (apps Eq A (app f (app f t)) t))))
+              (x (El A)) (y (El A))
+              (same (Holds (apps Eq A (app f x) (app f y))))))
+      (quote (Holds (apps Eq A x y)))
+      (quote ((intro A f twice x y same)
+              (apply left-inverse-injective A A f f)
+              (exact twice)
+              (exact same))))))
+
+(def injectivity () () (Result (Pair String Json))
+  (stage-theorems "lf/library/examples/left-inverse.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok file (injectivity))
+    (let-ok verified (proof-source (list (Pair String Json) file) #f #f))
+    (ok (print "Checked left-inverse-injective and involution-injective"))))

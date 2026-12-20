@@ -1,0 +1,65 @@
+;; Equality laws derived from eq-refl and eq-subst.
+(export equality)
+
+(def equality () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    ;; x = y implies y = x. Rewrite the left side of x = x.
+    (invoke define (symbol eq-symm)
+      (quote ((A Sort) (x (El A)) (y (El A))
+              (e (Holds (app (app (app Eq A) x) y)))))
+      (quote (Holds (app (app (app Eq A) y) x)))
+      (quote
+        (app (app (app (app (app (app eq-subst A) x) y)
+          (lam z (app (app (app Eq A) z) x))) e)
+          (app (app eq-refl A) x))))
+
+    ;; x = y and y = z imply x = z.
+    (invoke define (symbol eq-trans)
+      (quote ((A Sort) (x (El A)) (y (El A)) (z (El A))
+              (exy (Holds (app (app (app Eq A) x) y)))
+              (eyz (Holds (app (app (app Eq A) y) z)))))
+      (quote (Holds (app (app (app Eq A) x) z)))
+      (quote
+        (app (app (app (app (app (app eq-subst A) y) z)
+          (lam t (app (app (app Eq A) x) t))) eyz) exy)))
+
+    ;; Rewrite a proof of P y backwards along x = y.
+    (invoke define (symbol eq-subst-rev)
+      (quote ((A Sort) (x (El A)) (y (El A))
+              (P (Pi (z (El A)) Prop))
+              (e (Holds (app (app (app Eq A) x) y)))
+              (hy (Holds (app P y)))))
+      (quote (Holds (app P x)))
+      (quote
+        (app (app (app (app (app (app eq-subst A) y) x) P)
+          (app (app (app (app eq-symm A) x) y) e)) hy)))
+
+    ;; A function from A to B maps equal inputs to equal outputs.
+    (invoke define (symbol eq-congr)
+      (quote ((A Sort) (B Sort)
+              (f (Pi (a (El A)) (El B)))
+              (x (El A)) (y (El A))
+              (e (Holds (app (app (app Eq A) x) y)))))
+      (quote (Holds (app (app (app Eq B) (app f x)) (app f y))))
+      (quote
+        (app (app (app (app (app (app eq-subst A) x) y)
+          (lam z (app (app (app Eq B) (app f x)) (app f z)))) e)
+          (app (app eq-refl B) (app f x)))))
+
+    ;; Change the first argument, then the second, through f x2 y.
+    (invoke define (symbol eq-congr2)
+      (quote ((A Sort) (B Sort) (C Sort)
+              (f (Pi (a (El A)) (Pi (b (El B)) (El C))))
+              (x (El A)) (x2 (El A)) (y (El B)) (y2 (El B))
+              (ex (Holds (app (app (app Eq A) x) x2)))
+              (ey (Holds (app (app (app Eq B) y) y2)))))
+      (quote (Holds (app (app (app Eq C) (app (app f x) y)) (app (app f x2) y2))))
+      (quote
+        (app (app (app (app (app (app eq-trans C)
+          (app (app f x) y))
+          (app (app f x2) y))
+          (app (app f x2) y2))
+          (app (app (app (app (app (app eq-congr A) C)
+            (lam a (app (app f a) y))) x) x2) ex))
+          (app (app (app (app (app (app eq-congr B) C)
+            (app f x2)) y) y2) ey))))))

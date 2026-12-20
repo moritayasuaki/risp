@@ -1,0 +1,209 @@
+;; Construct a proof of p or a proof of Not p. A null proof internally
+;; means unknown, so an undecided subgoal can never certify a negation.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items head tail unapply telescope render)
+(import "match.risp" substitute)
+(import "../data/terms.risp" apps join-args lams)
+(export decide-prop)
+
+(def unknown () () (Pair Bool Json) (pair #f (json-null)))
+
+(def call () ((name String) (args (List Json))) Json
+  (apps (json-string name) args))
+
+;; Skip the constructor head and the uniform parameters. Both constructor
+;; applications repeat the parameters, but the lemmas bind them only once.
+(def fields () ((spine (List Json)) (params U32)) (List Json)
+  (begin
+    (let-mut skip (add params 1))
+    (let-mut out (list Json))
+    (for-each x spine
+      (if (is-zero skip)
+        (begin (assign-root out (list-push out x)) (unit))
+        (begin (assign-root skip (lex-sub skip 1)) (unit))))
+    out))
+
+;; Specialize the field sort in the conclusion of a constructor's
+;; injectivity lemma. Recurse only on actual subterms of the two values.
+(def field-sort () ((ty Json) (args (List Json))) Json
+  (begin
+    (let split (telescope ty (list Json)))
+    (let binders (field split 0))
+    (let eq (unapply (list-get-or (items (field split 1)) 1 (json-null))))
+    (let bs (list-fold args (map-empty Json)
+      (lambda ((env (Map Json)) (x Json)) (Map Json)
+        (begin
+          (let id (head (list-get-or binders (map-len env) (json-null))))
+          (map-put env id x)))))
+    (substitute (list-get-or eq 1 (json-null)) bs)))
+
+(def unequal () ((eq (List Json)) (lookup (Fn (String) Json))) Json
+  (begin
+    (let params (tail (json-array (unapply (list-get-or eq 1 (json-null))))))
+    (let left (unapply (list-get-or eq 2 (json-null))))
+    (let right (unapply (list-get-or eq 3 (json-null))))
+    (let f (atom (list-get-or left 0 (json-null))))
+    (let g (atom (list-get-or right 0 (json-null))))
+    (let xs (fields left (list-len params)))
+    (let ys (fields right (list-len params)))
+    (let args (join-args params (join-args (items (json-array xs)) (items (json-array ys)))))
+    (if (string-equal f g)
+      (begin
+        (let-mut result (json-null))
+        (let-mut i 0)
+        (for-each x xs
+          (begin
+            (let y (list-get-or ys i (json-null)))
+            (let same (string-equal (json-stringify x) (json-stringify y)))
+            (drop (if (if same #f (string-equal (json-kind result) "null"))
+              (begin
+                (let id (string-join (list String (string-concat f "") "inj" (format-u32 i)) "-"))
+                (let ty (invoke lookup (string-concat id "")))
+                (if (string-equal (json-kind ty) "null") (unit)
+                  (begin
+                    (let sort (field-sort ty (items (json-array args))))
+                    (let child (list Json (json-string "Eq") sort x y))
+                    (let denied (unequal (items (json-array child)) lookup))
+                    (assign-root result (if (string-equal (json-kind denied) "null") result
+                      (call "contrapose" (list Json
+                        (call "Eq" (tail (json-array eq)))
+                        (call "Eq" (tail (json-array child)))
+                        (call id (items (json-array args))) denied))))
+                    (unit))))
+              (unit)))
+            (assign-root i (add i 1))
+            (unit)))
+        result)
+      (begin
+        (let id (string-join (list String f "ne" g) "-"))
+        (if (string-equal (json-kind (invoke lookup (string-concat id ""))) "null") (json-null)
+          (call id args))))))
+
+(def fresh () ((name String) (lookup (Fn (String) Json))) String
+  (if (string-equal (json-kind (invoke lookup (string-concat name ""))) "null") name
+    (fresh (string-concat name "_") lookup)))
+
+;; Return the LF function p -> q when q is proved or p is refuted.
+;; In the second case the last argument is the proof of Not p.
+(def implies () ((p Json) (q Json) (positive Bool) (proof Json) (binder String)) Json
+  (if positive
+    (lams (list String binder) proof)
+    (lams (list String (string-concat binder ""))
+      (call "absurd" (list Json p q (json-string binder) proof)))))
+
+;; A single witness suffices for disjunction and a single counterexample
+;; for conjunction. An implication also closes if its premise is refuted
+;; or its conclusion proved, even if the other side is unknown.
+(def decisive () ((op String) (left Bool) (yes Bool)) Bool
+  (if (string-equal op "Imp") (if left (if yes #f #t) yes)
+    (if yes (string-equal op "Or") (string-equal op "And"))))
+
+(def shortcut () ((parts (List Json)) (left Bool) (d (Pair Bool Json)) (binder String))
+    (Pair Bool Json)
+  (begin
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let p (list-get-or parts 1 (json-null)))
+    (let q (list-get-or parts 2 (json-null)))
+    (let h (field d 1))
+    (if (string-equal op "And")
+      (pair #f (call "contrapose" (list Json (call "And" (tail (json-array parts)))
+        (list-get-or parts (if left 1 2) (json-null))
+        (call (if left "and-left" "and-right") (list Json p q)) h)))
+    (if (string-equal op "Or")
+      (pair #t (call (if left "or-left" "or-right") (list Json p q h)))
+      (pair #t (call "imp-intro" (list Json p q
+        (implies (list-get-or parts 1 (json-null)) (list-get-or parts 2 (json-null))
+          (field d 0) h binder))))))))
+
+;; Both sides are decided and no shortcut applies. For Iff with two
+;; false sides each direction follows by eliminating a contradiction.
+(def combine () ((parts (List Json)) (a (Pair Bool Json)) (b (Pair Bool Json)) (binder String))
+    (Pair Bool Json)
+  (begin
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let p (list-get-or parts 1 (json-null)))
+    (let q (list-get-or parts 2 (json-null)))
+    (let h (field a 1))
+    (let k (field b 1))
+    (let positive (field a 0))
+    (let same (if positive (field b 0) (if (field b 0) #f #t)))
+    (if (if (string-equal (json-kind h) "null") #t (string-equal (json-kind k) "null")) (unknown)
+    (if (string-equal op "And")
+      (pair #t (call "and-intro" (list Json p q h k)))
+    (if (string-equal op "Or")
+      (pair #f (call "not-intro" (list Json (call "Or" (tail (json-array parts)))
+        (lams (list String (string-concat binder ""))
+          (call "or-elim" (list Json p q (json-string "False") (json-string binder)
+            (call "not-elim" (list Json (list-get-or parts 1 (json-null)) h))
+            (call "not-elim" (list Json (list-get-or parts 2 (json-null)) k))))))))
+    (if (if (string-equal op "Iff") same #f)
+      (begin
+        (let directions (if positive (pair k h) (pair h k)))
+        (pair #t (call "iff-intro" (list Json p q
+          (implies (list-get-or parts 1 (json-null)) (list-get-or parts 2 (json-null))
+            positive (field directions 0) (string-concat binder ""))
+          (implies (list-get-or parts 2 (json-null)) (list-get-or parts 1 (json-null))
+            positive (field directions 1) binder)))))
+      (begin
+        ;; Imp or Iff would map a proved side to a refuted one.
+        (let proofs (if positive (pair h k) (pair k h)))
+        (let elim (if (string-equal op "Imp") "imp-elim" (if positive "iff-forward" "iff-backward")))
+        (let step (lams (list String (string-concat binder ""))
+          (call elim (list Json p q (json-string binder) (field proofs 0)))))
+        (pair #f (call "contrapose" (list Json (call op (tail (json-array parts)))
+          (list-get-or parts (if positive 2 1) (json-null)) step (field proofs 1)))))))))))
+
+(def judge () ((prop Json) (lookup (Fn (String) Json)) (binder String)) (Pair Bool Json)
+  (begin
+    (let parts (unapply prop))
+    (let op (atom (list-get-or parts 0 (json-null))))
+    (let count (list-len parts))
+    (let binary (if (string-equal op "And") #t (if (string-equal op "Or") #t
+      (if (string-equal op "Imp") #t (string-equal op "Iff")))))
+    (if (lex-equal count 1)
+      (if (string-equal op "True") (pair #t (json-string "true-intro"))
+      (if (string-equal op "False") (pair #f (json-string "true-intro")) (unknown)))
+    (if (if (lex-equal count 4) (string-equal op "Eq") #f)
+      (begin
+        (let x (list-get-or parts 2 (json-null)))
+        (let y (list-get-or parts 3 (json-null)))
+        (if (string-equal (json-stringify x) (json-stringify y))
+          (pair #t (call "eq-refl" (list Json (list-get-or parts 1 (json-null)) x)))
+          (pair #f (unequal parts lookup))))
+    (if (if (lex-equal count 2) (string-equal op "Not") #f)
+      (begin
+        (let d (judge (list-get-or parts 1 (json-null)) lookup binder))
+        (if (field d 0)
+          (pair #f (call "double-neg-intro" (list Json (list-get-or parts 1 (json-null)) (field d 1))))
+          (pair #t (field d 1))))
+    (if (if binary (lex-equal count 3) #f)
+      (begin
+        (let p (list-get-or parts 1 (json-null)))
+        (let q (list-get-or parts 2 (json-null)))
+        (let arrow (if (string-equal op "Iff") #t (string-equal op "Imp")))
+        (if (if arrow (string-equal (json-stringify p) (json-stringify q)) #f)
+          (begin
+            (let id (lambda () Json (lams (list String (string-concat binder "")) (json-string binder))))
+            (pair #t (if (string-equal op "Iff")
+              (call "iff-intro" (list Json p q (invoke id) (invoke id)))
+              (call "imp-intro" (list Json p q (invoke id))))))
+          (begin
+            (let a (judge p lookup (string-concat binder "")))
+            (if (if (string-equal (json-kind (field a 1)) "null") #f
+                  (decisive (string-concat op "") #t (field a 0)))
+              (shortcut parts #t a binder)
+              (begin
+                (let b (judge q lookup (string-concat binder "")))
+                (if (if (string-equal (json-kind (field b 1)) "null") #f (decisive op #f (field b 0)))
+                  (shortcut parts #f b binder)
+                  (combine parts a b binder)))))))
+      (unknown)))))))
+
+(def decide-prop () ((prop Json) (ctx (Map Json))) (Result (Pair Bool Json))
+  (begin
+    (let lookup (lambda ((id String)) Json (map-get-or ctx id (json-null))))
+    (let input (list Json prop))
+    (let d (judge (list-get-or input 0 (json-null)) lookup (fresh "_simpH" lookup)))
+    (if (string-equal (json-kind (field d 1)) "null")
+      (err (Pair Bool Json) (string-concat "cannot decide " (render (list-get-or input 0 (json-null)))))
+      (ok d))))

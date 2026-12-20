@@ -1,0 +1,100 @@
+;; Nonempty and existence eliminate into Prop. Extracting data from
+;; such proofs requires the explicit argument c of type Choice.
+(export declarations)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Nonempty)
+      (quote (u))
+      (quote (Pi (A (Sort u)) Prop))
+      (quote (lam A (Pi (r Prop) (Pi (k (Pi (x A) r)) r)))))
+
+    (invoke universe (symbol Choice)
+      (quote (u))
+      (quote (Sort (imax (succ u) u)))
+      (quote (Pi (A (Sort u)) (Pi (h (app (inst Nonempty u) A)) A))))
+
+    ;; At level zero the target is itself a proposition. Only this
+    ;; specialization follows directly from the eliminator for Nonempty.
+    (invoke universe (symbol Choice-prop)
+      (quote ())
+      (quote (inst Choice 0))
+      (quote (lam p (lam h (apps h p (lam hp hp))))))
+
+    (invoke universe (symbol Choice-Exists)
+      (quote (u))
+      (quote (Pi (A (Type u)) (Pi (P (Pi (x A) Prop)) Prop)))
+      (quote
+        (lam A (lam P
+          (Pi (r Prop) (Pi (k (Pi (x A) (Pi (px (app P x)) r))) r))))))
+
+    (ok (quote
+      (structure Choice-Subtype (levels u)
+        (params (A (Type u)) (P (Pi (x A) Prop)))
+        (Type u)
+        (val A)
+        (property (app P val)))))
+
+    ;; Pack each possible witness with its evidence. The existential
+    ;; proof supplies nonemptiness of that subtype, so c can select a pair.
+    (invoke universe (symbol Choice-pick)
+      (quote (u))
+      (quote
+        (Pi (c (inst Choice (succ u))) (Pi (A (Type u)) (Pi (P (Pi (x A) Prop))
+        (Pi (ex (apps (inst Choice-Exists u) A P))
+          (apps (inst Choice-Subtype u) A P))))))
+      (quote
+        (by
+          (intro c A P ex)
+          (exact (apps c (apps (inst Choice-Subtype u) A P)
+            (lam r (lam k (apps ex r (lam x (lam px
+              (app k (apps (inst Choice-Subtype-mk u) A P x px))))))))))))
+
+    (invoke universe (symbol choose)
+      (quote (u))
+      (quote
+        (Pi (c (inst Choice (succ u))) (Pi (A (Type u)) (Pi (P (Pi (x A) Prop))
+        (Pi (ex (apps (inst Choice-Exists u) A P)) A)))))
+      (quote
+        (by
+          (intro c A P ex)
+          (exact (apps (inst Choice-Subtype-val u) A P (apps (inst Choice-pick u) c A P ex))))))
+
+    (invoke universe (symbol choose-spec)
+      (quote (u))
+      (quote
+        (Pi (c (inst Choice (succ u))) (Pi (A (Type u)) (Pi (P (Pi (x A) Prop))
+        (Pi (ex (apps (inst Choice-Exists u) A P))
+          (app P (apps (inst choose u) c A P ex)))))))
+      (quote
+        (by
+          (intro c A P ex)
+          (exact (apps (inst Choice-Subtype-property u) A P (apps (inst Choice-pick u) c A P ex))))))
+
+    ;; The index type may live at a different universe level. Only the
+    ;; types from which elements are selected require choice.
+    (invoke universe (symbol choose-family)
+      (quote (u v))
+      (quote
+        (Pi (c (inst Choice (succ v))) (Pi (I (Type u)) (Pi (A (Pi (i I) (Type v)))
+        (Pi (P (Pi (i I) (Pi (x (app A i)) Prop)))
+        (Pi (ex (Pi (i I) (apps (inst Choice-Exists v) (app A i) (app P i))))
+        (Pi (i I) (app A i))))))))
+      (quote
+        (by
+          (intro c I A P ex i)
+          (exact (apps (inst choose v) c (app A i) (app P i) (app ex i))))))
+
+    (invoke universe (symbol choose-family-spec)
+      (quote (u v))
+      (quote
+        (Pi (c (inst Choice (succ v))) (Pi (I (Type u)) (Pi (A (Pi (i I) (Type v)))
+        (Pi (P (Pi (i I) (Pi (x (app A i)) Prop)))
+        (Pi (ex (Pi (i I) (apps (inst Choice-Exists v) (app A i) (app P i))))
+        (Pi (i I)
+          (apps P i (apps (inst choose-family u v) c I A P ex i)))))))))
+      (quote
+        (by
+          (intro c I A P ex i)
+          (exact (apps (inst choose-spec v) c (app A i) (app P i) (app ex i))))))))

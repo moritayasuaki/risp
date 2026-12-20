@@ -1,0 +1,121 @@
+(import "../tree.risp" contains-term same-node)
+(import "universes.risp" check-guide)
+(import "fixtures.risp" stage-universes-input replace-term stage-input stage-terms)
+(import "../examples/universes.risp" (proof as universes-example))
+(import "../examples/universe-logic.risp" (proof as logic-example))
+(import "../examples/universe-records.risp" (proof as records-example))
+(import "../examples/universe-inductive.risp" (proof as inductive-example))
+(import "../examples/universe-vector.risp" (proof as vector-example))
+(import "../universe/library.risp" check-universes universe-source replay-universes universe-audit)
+(import "../tactic/syntax.risp" items)
+(import "std/test" expect)
+
+(def examples () () (Result (List (Pair String Json)))
+  (begin
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (let-ok records (records-example))
+    (let-ok inductive (inductive-example))
+    (let-ok vector (vector-example))
+    (ok (list (Pair String Json) universes logic records inductive vector))))
+
+(def reject () ((source Json) (message String)) (Result Unit)
+  (match-result (replay-universes source)
+    (ok _ (err Unit "replay accepted an invalid declaration"))
+    (err why (expect (string-contains why message) why))))
+
+(def lower-pair-level () () Datum
+  (quote (
+    (structure Pair (levels u v) (params (A (Type u)) (B (Type v)))
+      (Type (max u v)) (fst A) (snd B))
+    (structure Pair (levels u v) (params (A (Type u)) (B (Type v)))
+      (Type u) (fst A) (snd B)))))
+
+(def vector-induction () () Datum
+  (quote (inst Vec-ind u)))
+
+(def test-replay-reconstructs-datatypes () () (Result Unit)
+  (begin
+    (let-ok files (examples))
+    (let-ok expanded (universe-source files))
+    (let terms (items expanded))
+    (let-ok expected (stage-input "lf/library/tests/phase8.risp" "vector-induction"))
+    (let-ok term (expect (contains-term (json-array terms) expected) "missing induction term"))
+    (let-ok full (replay-universes (json-array terms)))
+    (let-ok altered (replace-term "lf/library/tests/phase8.risp" "lower-pair-level" (json-array terms)))
+    (reject altered "field snd")))
+
+(def test-audit-computation-rules () () (Result Unit)
+  (begin
+    (let-ok files (examples))
+    (let-ok report (universe-audit files))
+    (let-ok rules (from-checked (json-get report "rules") "missing rule list"))
+    (let-ok closed (expect (same-node rules (json-array (list Json))) "unexpected assumed rule"))
+    (let-ok data (from-checked (json-get report "datatypes") "missing datatype declarations"))
+    (let entries (items data))
+    (let-ok count (expect (i64-equal (u32-to-i64 (list-len entries)) +5) "wrong number of datatypes"))
+    (let rec (list-get-or entries 0 (json-null)))
+    (let-ok expected (stage-terms "lf/library/tests/phase8.risp" "lower-pair-level"))
+    (let decl (items (list-get-or expected 0 (json-null))))
+    (let-ok source (from-checked (json-get rec "source") "missing datatype declaration"))
+    (let-ok structured (expect (same-node source (json-array decl)) "audit changed the declaration"))
+    (let-ok sort (from-checked (json-get rec "universe") "missing datatype sort"))
+    (let-ok level (expect (same-node sort (list-get-or decl 4 (json-null))) "audit changed the sort"))
+    (let-ok ops (from-checked (json-get rec "primitives") "missing structure primitives"))
+    (let-ok fst (expect (contains-term ops (json-string "Pair-fst")) "missing projection"))
+    (let vec (list-get-or entries 4 (json-null)))
+    (let-ok base (from-checked (json-get vec "primitives") "missing inductive primitives"))
+    (let-ok primitive (expect (contains-term base (json-string "Vec-rec")) "missing recursor"))
+    (let-ok derived (from-checked (json-get vec "derived") "missing derived theorems"))
+    (expect (same-node derived (json-array (list Json (json-string "Vec-ind") (json-string "Vec-fold"))))
+      "wrong derived theorems")))
+
+(def fixture () ((name String)) (Result Json)
+  (stage-universes-input "lf/library/tests/phase8.risp" name))
+
+(def fake-primitive () () Datum
+  (quote ((theorem fake (levels) (Pi (p Prop) p) (prim fake)))))
+
+(def fake-rule () () Datum
+  (quote ((rule fake (Pi (p Prop) p)))))
+
+(def reserved-field () () Datum
+  (quote ((inductive Fake (levels) (params) (Type 0) (mk (_dM Prop))))))
+
+(def empty-inductive () () Datum
+  (quote ((inductive Empty (levels) (params) (Type 0) (indices (p Prop))))))
+
+(def reject-fixture () ((name String) (message String)) (Result Unit)
+  (begin
+    (let-ok source (fixture name))
+    (reject source message)))
+
+(def test-no-user-primitives () () (Result Unit)
+  (begin
+    (let-ok a (reject-fixture "fake-primitive" "unknown universe term"))
+    (let-ok b (reject-fixture "fake-rule" "expected a structure"))
+    (let-ok c (reject-fixture "reserved-field" "reserved"))
+    (reject-fixture "empty-inductive" "empty datatype")))
+
+(def box () () Datum
+  (quote ((structure Box (levels u) (params (A (Type u))) (Type u) (value A)))))
+
+(def box-client () () Datum
+  (quote (
+    (theorem build (levels v)
+      (Pi (T (Type v)) (Pi (t T) (app (inst Box v) T)))
+      (by (intro T t) (apply (inst Box-mk v)) (exact t)))
+    (theorem read-back (levels u)
+      (Pi (T (Type u)) (Pi (x T) (Pi (P (Pi (y T) Prop)) (Pi (h (app P x))
+        (app P (apps (inst Box-value u) T (apps (inst build u) T x)))))))
+      (by (intro T x P h) (exact h))))))
+
+(def test-structure-and-constructor-tactics () () (Result Unit)
+  (begin
+    (let-ok structure (fixture "box"))
+    (let-ok client (fixture "box-client"))
+    (check-universes (list (Pair String Json)
+      (pair "box.risp" structure) (pair "client.risp" client)))))
+
+(def test-datatype-guide () () (Result Unit)
+  (check-guide "## Universe-polymorphic datatypes"))

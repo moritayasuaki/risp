@@ -1,0 +1,58 @@
+;; Use the standard signature after std/nat.risp, std/order.risp and std/universe.risp.
+(import "../stage.risp" stage-definitions)
+(import "../standard.risp" standard-modules)
+(import "../proof.risp" proof-source)
+(export declarations proof main)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    ;; Normalize a function universe while both input levels remain symbolic.
+    (invoke theorem (symbol staged-pi-type)
+      (quote ((u (El Nat)) (v (El Nat))))
+      (quote
+        (Holds (apps Eq Nat
+          (apps Level-Pi (app Level-Type u)
+            (app Level-Type (apps Level-max Level-Prop v)))
+          (app Nat-succ (apps Level-max u v)))))
+      (quote
+        ((intro u v)
+         (stage-rw levels data)
+         (rfl))))
+
+    ;; A product into Prop stays in Prop. Transport a property of the
+    ;; carrier in an arbitrary family of universes indexed by level.
+    (invoke theorem (symbol staged-pi-prop)
+      (quote
+        ((u (El Nat))
+         (U (Pi (n (El Nat)) Sort))
+         (P (Pi (A Sort) Prop))
+         (h (Holds (app P (app U Nat-zero))))))
+      (quote (Holds (app P (app U (apps Level-Pi (app Level-Type u) Level-Prop)))))
+      (quote
+        ((intro u U P h)
+         (stage-rw levels)
+         (exact h))))
+
+    ;; Exposing the successor enables one step of the natural number fold.
+    (invoke theorem (symbol staged-fold-type)
+      (quote ((B Sort) (base (El B)) (step (Pi (x (El B)) (El B))) (u (El Nat))))
+      (quote
+        (Holds (apps Eq B
+          (apps Nat-fold B base step (app Level-Type u))
+          (app step (apps Nat-fold B base step u)))))
+      (quote
+        ((intro B base step u)
+         (stage-rw levels data)
+         (rfl))))))
+
+(def proof () () (Result (Pair String Json))
+  (stage-definitions "lf/library/examples/staged-rewrite.risp"))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok modules (standard-modules (list String "nat" "order" "universe")))
+    (let-ok client (proof))
+    (let-ok checked (proof-source (list-push modules client) #t #f))
+    (ok (print "Checked staged-fold-type"))))

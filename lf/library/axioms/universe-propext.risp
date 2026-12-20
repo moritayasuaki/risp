@@ -1,0 +1,62 @@
+;; Equality at Prop is Leibniz equality. Logical equivalence packages
+;; the two implications by Church encoding.
+(export declarations)
+
+(def declarations () ((universe (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke universe (symbol Propext-Eq)
+      (quote ())
+      (quote (Pi (p Prop) (Pi (q Prop) Prop)))
+      (quote
+        (lam p (lam q
+          (Pi (P (Pi (r Prop) Prop)) (Pi (hp (app P p)) (app P q)))))))
+
+    (invoke universe (symbol Propext-Iff)
+      (quote ())
+      (quote (Pi (p Prop) (Pi (q Prop) Prop)))
+      (quote
+        (lam p (lam q
+          (Pi (R Prop) (Pi (k
+            (Pi (pq (Pi (hp p) q)) (Pi (qp (Pi (hq q) p)) R))) R))))))
+
+    (invoke universe (symbol Propext-iff-intro)
+      (quote ())
+      (quote
+        (Pi (p Prop) (Pi (q Prop)
+        (Pi (pq (Pi (hp p) q)) (Pi (qp (Pi (hq q) p))
+          (apps Propext-Iff p q))))))
+      (quote (lam p (lam q (lam pq (lam qp (lam R (lam k (apps k pq qp)))))))))
+
+    ;; This direction is constructive.
+    (invoke universe (symbol Propext-iff-of-eq)
+      (quote ())
+      (quote
+        (Pi (p Prop) (Pi (q Prop) (Pi (same (apps Propext-Eq p q))
+          (apps Propext-Iff p q)))))
+      (quote
+        (by
+          (intro p q same)
+          (exact (apps Propext-iff-intro p q
+            (app same (lam r r))
+            (apps same (lam r (Pi (h r) p)) (lam x x)))))))
+
+    ;; Name the converse as a proposition. Its proof must be supplied.
+    (invoke universe (symbol Propext)
+      (quote ())
+      (quote Prop)
+      (quote
+        (Pi (p Prop) (Pi (q Prop) (Pi (h (apps Propext-Iff p q))
+          (apps Propext-Eq p q))))))
+
+    (invoke universe (symbol Propext-congr)
+      (quote ())
+      (quote
+        (Pi (ext Propext) (Pi (p Prop) (Pi (q Prop)
+        (Pi (h (apps Propext-Iff p q)) (Pi (P (Pi (r Prop) Prop))
+          (apps Propext-Iff (app P p) (app P q))))))))
+      (quote
+        (by
+          (intro ext p q h P)
+          (exact (apps Propext-iff-of-eq (app P p) (app P q)
+            (lam D (apps ext p q h (lam r (app D (app P r))))))))))))

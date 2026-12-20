@@ -1,0 +1,120 @@
+(import "fixtures.risp" stage-native-input replace-term)
+(import "../proof.risp" check-proofs)
+(import "../audit.risp" declarations)
+(import "../tactic/syntax.risp" items atom)
+(import "../tree.risp" replace-one)
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../stage.risp" stage-foundation)
+(import "../examples/logic.risp" logic-examples)
+(import "../examples/left-inverse.risp" injectivity)
+(import "../contract.risp" prove-contract)
+(import "std/test" expect)
+
+(def rejected () ((files (List (Pair String Json))) (reason String)) (Result Unit)
+  (match-result (check-proofs files)
+    (ok _ (err Unit (string-concat "unexpected acceptance, expected " reason)))
+    (err message (expect (string-contains message reason)
+      (string-join (list String "expected " reason ", got " message) "")))))
+
+;; The separate contract checker rejects all assumed rules. The four
+;; foundational proofs require no facts about this (arbitrary) program.
+(def test-core-has-no-rules () () (Result Unit)
+  (begin
+    (let-ok fixed (stage-foundation))
+    (let core (list-get-or (field fixed 0) 0 (pair "" (json-null))))
+    (let-ok child (prove-contract "lf/word-property.risp" core #f))
+    (let-ok passed (expect (is-zero (field child 0)) (field (field child 1) 1)))
+    (expect (string-contains (field (field child 1) 0) "imp-id imp-const imp-trans forall-map")
+      "expected the four core proofs")))
+
+(def test-guide-example () () (Result Unit)
+  (begin
+    (let guide (read-file "lf/library/README.md"))
+    (let block (list-get-or (string-split guide "```lisp\n") 1 ""))
+    (let proof (list-get-or (string-split block "\n```") 0 ""))
+    (let-ok blocks (boot-read proof))
+    (let-ok rows (declarations (items (json-array blocks))))
+    (let row (items (list-get-or rows 0 (json-null))))
+    (let-ok found (expect (string-equal (atom (list-get-or row 1 (json-null))) "and-true")
+      "missing guide proof"))
+    (let-ok checked (check-proofs (list (Pair String Json) (pair "README.md" (list-get-or blocks 0 (json-null))))))
+    (let-ok broken (replace-one (list-get-or blocks 0 (json-null)) (json-string "and-left") (json-string "and-right")))
+    (rejected (list (Pair String Json) (pair "README.md" broken)) "StaticError LF type mismatch")))
+
+(def test-worked-examples () () (Result Unit)
+  (begin
+    (let-ok logic (logic-examples))
+    (let-ok lemmas (injectivity))
+    (check-proofs (list (Pair String Json) logic lemmas))))
+
+(def first-lemma () () Datum
+  (quote
+    ((theorem earlier
+       (Holds True)
+       true-intro))))
+
+(def later-lemma () () Datum
+  (quote
+    ((theorem later
+       (Holds True)
+       earlier))))
+
+(def test-lemma-order () () (Result Unit)
+  (begin
+    (let-ok first (stage-native-input "lf/library/tests/library.risp" "first-lemma"))
+    (let-ok later (stage-native-input "lf/library/tests/library.risp" "later-lemma"))
+    (let files (list (Pair String Json) (pair "first.risp" first) (pair "later.risp" later)))
+    (let-ok valid (check-proofs (list-map files (lambda ((file (Pair String Json))) (Pair String Json) file))))
+    (rejected (list (Pair String Json)
+      (list-get-or files 1 (pair "" (json-null))) (list-get-or files 0 (pair "" (json-null))))
+      "FrontError unresolved LF term")))
+
+(def mismatched () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (p Prop) (Pi (q Prop) (Pi (hp (Holds p)) (Holds q))))
+       (lam p (lam q (lam hp hp)))))))
+
+(def test-mismatched-propositions () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/library.risp" "mismatched"))
+    ;; The native boundary puts each named block on its own line.
+    (let-ok prior (stage-native-input "lf/library/tests/library.risp" "first-lemma"))
+    (rejected (list (Pair String Json)
+      (pair "before.risp" prior)
+      (pair "bad.risp" input))
+      "bad.risp:1:100 StaticError LF type mismatch")))
+
+(def wrong-equality () () Datum
+  (quote
+    ((theorem wrong
+       (Pi (A Sort) (Pi (x (El A)) (Pi (y (El A)) (Holds (app (app (app Eq A) x) y)))))
+       (lam A (lam x (lam y (app (app eq-refl A) x))))))))
+
+(def test-reflexivity-cannot-prove-arbitrary-equality () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/library.risp" "wrong-equality"))
+    (rejected (list (Pair String Json) (pair "bad-eq.risp" input))
+      "StaticError LF type mismatch")))
+
+(def wrong-endpoint () () Datum
+  (quote ((app inverse y) (app inverse x))))
+
+(def test-wrong-endpoint-in-equality-chain () () (Result Unit)
+  (begin
+    (let-ok lemmas (injectivity))
+    (let-ok broken (replace-term "lf/library/tests/library.risp" "wrong-endpoint" (field lemmas 1)))
+    (rejected (list (Pair String Json) (pair "wrong-endpoint.risp" broken))
+      "StaticError LF type mismatch")))
+
+;; A caller cannot bypass the library's rule check by choosing a trusted label.
+(def fake-rule () () Datum
+  (quote
+    ((rule fake (Holds False)))))
+
+(def test-extra-assumption () () (Result Unit)
+  (begin
+    (let-ok input (stage-native-input "lf/library/tests/library.risp" "fake-rule"))
+    (rejected (list (Pair String Json)
+      (pair "lf/library/rules.risp" input))
+      "introduces a rule")))

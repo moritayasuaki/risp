@@ -1,0 +1,109 @@
+;; Boolean operations and their propositional meaning.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Bool-cases)
+      (quote ())
+      (quote
+        (Pi (P (Pi (x (El Bool)) Prop))
+          (Pi (off (Holds (app P Bool-false)))
+          (Pi (on (Holds (app P Bool-true)))
+          (Pi (x (El Bool)) (Holds (app P x)))))))
+      (quote Bool-ind))
+
+    (invoke define (symbol Bool-false-ne-Bool-true)
+      (quote ())
+      (quote (Holds (app Not (app (app (app Eq Bool) Bool-false) Bool-true))))
+      (quote (app (app not-intro (app (app (app Eq Bool) Bool-false) Bool-true)) Bool-apart)))
+
+    (invoke theorem (symbol Bool-true-ne-Bool-false)
+      (quote ())
+      (quote (Holds (app Not (app (app (app Eq Bool) Bool-true) Bool-false))))
+      (quote ((apply not-intro) (intro e) (apply Bool-apart) (apply eq-symm) (exact e))))
+
+    (invoke define (symbol IsTrue)
+      (quote ((x (El Bool))))
+      (quote Prop)
+      (quote (app (app (app Eq Bool) x) Bool-true)))
+
+    (invoke define (symbol true-is-true)
+      (quote ())
+      (quote (Holds (app IsTrue Bool-true)))
+      (quote (app (app eq-refl Bool) Bool-true)))
+
+    (invoke define (symbol false-not-true)
+      (quote ())
+      (quote (Holds (app Not (app IsTrue Bool-false))))
+      (quote Bool-false-ne-Bool-true))
+
+    (invoke define (symbol bAnd)
+      (quote ((x (El Bool)) (y (El Bool))))
+      (quote (El Bool))
+      (quote (app (app (app (app Bool-fold Bool) Bool-false) y) x)))
+
+    (invoke define (symbol bOr)
+      (quote ((x (El Bool)) (y (El Bool))))
+      (quote (El Bool))
+      (quote (app (app (app (app Bool-fold Bool) y) Bool-true) x)))
+
+    (invoke define (symbol bNot)
+      (quote ())
+      (quote (Pi (x (El Bool)) (El Bool)))
+      (quote (app (app (app Bool-fold Bool) Bool-true) Bool-false)))
+
+    (invoke theorem (symbol and-true-iff)
+      (quote ((x (El Bool)) (y (El Bool))))
+      (quote
+        (Holds (app (app Iff (app IsTrue (app (app bAnd x) y)))
+          (app (app And (app IsTrue x)) (app IsTrue y)))))
+      (quote
+        ((intro x y) (cases x)
+           (simp bAnd IsTrue)
+           (simp bAnd IsTrue)
+             (apply iff-intro)
+               (intro h) (apply and-intro) (rfl) (exact h)
+               (exact (app (app and-right (app IsTrue Bool-true)) (app IsTrue y))))))
+
+    (invoke theorem (symbol or-true-iff)
+      (quote ((x (El Bool)) (y (El Bool))))
+      (quote
+        (Holds (app (app Iff (app IsTrue (app (app bOr x) y)))
+          (app (app Or (app IsTrue x)) (app IsTrue y)))))
+      (quote
+        ((intro x y) (cases x)
+           (simp bOr IsTrue)
+             (apply iff-intro)
+               (intro h) (apply or-right) (exact h)
+               (intro h) (apply or-resolve-left (app IsTrue Bool-false))
+                 (exact h) (exact false-not-true)
+           (simp bOr IsTrue))))
+
+    (invoke theorem (symbol not-true-iff)
+      (quote ((x (El Bool))))
+      (quote (Holds (app (app Iff (app IsTrue (app bNot x))) (app Not (app IsTrue x)))))
+      (quote
+        ((intro x) (cases x)
+           (simp bNot IsTrue)
+           (simp bNot IsTrue))))
+
+    (invoke theorem (symbol Bool-alternatives)
+      (quote ((b (El Bool))))
+      (quote (Holds (apps Or (apps Eq Bool b Bool-true) (apps Eq Bool b Bool-false))))
+      (quote
+        ((intro b) (cases b)
+           (apply or-right) (rfl)
+           (apply or-left) (rfl))))
+
+    ;; Retain the equality in each branch, even for a compound Boolean test.
+    (invoke define (symbol Bool-split)
+      (quote ((b (El Bool)) (q Prop)))
+      (quote
+        (Pi (on-truth (Pi (h (Holds (apps Eq Bool b Bool-true))) (Holds q)))
+        (Pi (on-false (Pi (h (Holds (apps Eq Bool b Bool-false))) (Holds q)))
+          (Holds q))))
+      (quote
+        (apps or-elim (apps Eq Bool b Bool-true) (apps Eq Bool b Bool-false) q
+          (app Bool-alternatives b))))))

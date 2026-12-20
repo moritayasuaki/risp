@@ -1,0 +1,266 @@
+(import "../tree.risp" validate-tree)
+(import "../universe/library.risp" check-universes universe-source replay-universes)
+(import "../examples/universes.risp" (proof as universes-example))
+(import "../examples/universe-logic.risp" (proof as logic-example))
+(import "fixtures.risp" stage-universes-input stage-terms)
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "../tactic/syntax.risp" atom items)
+(import "std/test" expect)
+
+;; Only the guide starts as text. Require its example to be one complete block.
+(def check-guide () ((heading String)) (Result Unit)
+  (begin
+    (let guide (read-file "lf/library/README.md"))
+    (let section (list-get-or (string-split guide heading) 1 ""))
+    (let block (list-get-or (string-split section "```lisp\n") 1 ""))
+    (let source (list-get-or (string-split block "\n```") 0 ""))
+    (let-ok forms (boot-read source))
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one universe example"))
+    (check-universes (list (Pair String Json) (pair "README.md" (list-get-or forms 0 (json-null)))))))
+
+;; Stage the entire group once. Each block must be well formed and rejected
+;; independently, so an earlier failure cannot hide a later acceptance.
+(def reject-universe-cases () ((path String) (name String) (verify (Fn (Json) (Result Unit))))
+    (Result Unit)
+  (begin
+    (let-ok cases (stage-terms path name))
+    (let-ok any (expect (if (is-zero (list-len cases)) #f #t) "empty rejection group"))
+    (list-fold cases (ok (unit))
+      (lambda ((prior (Result Unit)) (block Json)) (Result Unit)
+        (begin
+          (let-ok passed prior)
+          (let row (items block))
+          (let-ok valid (expect (if (string-equal (atom (list-get-or row 0 (json-null))) "universes")
+            (i64-gt (u32-to-i64 (list-len row)) +1) #f) "invalid universe fixture"))
+          (let-ok syntax (validate-tree (json-array row)))
+          (match-result (invoke verify (json-array row))
+            (ok _ (err Unit (string-concat "accepted invalid declarations " (json-stringify (json-array row)))))
+            (err why (ok (unit)))))))))
+
+(def identity-source () () Datum
+  (quote (
+    (theorem id (levels u) (Pi (A (Type u)) (Pi (x A) A))
+      (by (intro A x) (exact x))))))
+
+(def fixture-path () () String "lf/library/tests/universes.risp")
+
+;; Check each client against the same polymorphic declaration in a prior file.
+(def check-source () ((base Json) (source Json)) (Result Unit)
+  (check-universes (list (Pair String Json)
+    (pair "identity.risp" base) (pair "client.risp" source))))
+
+(def check () ((name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) "identity-source"))
+    (let-ok source (stage-universes-input (fixture-path) name))
+    (check-source base source)))
+
+(def reject () ((name String)) (Result Unit)
+  (begin
+    (let-ok base (stage-universes-input (fixture-path) "identity-source"))
+    (let declarations (items base))
+    (reject-universe-cases (fixture-path) name
+      (lambda ((source Json)) (Result Unit) (check-source (json-array declarations) source)))))
+
+(def test-universe-examples () () (Result Unit)
+  (begin
+    (let-ok universes (universes-example))
+    (let-ok logic (logic-example))
+    (check-universes (list (Pair String Json) universes logic))))
+
+(def invalid-term () () Datum
+  (quote ((theorem bad (levels u) (Pi (A (Type u)) A) (lam A A)))))
+
+(def test-replay () () (Result Unit)
+  (begin
+    (let-ok identity (stage-universes-input (fixture-path) "identity-source"))
+    (let-ok invalid (stage-universes-input (fixture-path) "invalid-term"))
+    (let fields (items identity))
+    (let-ok output (universe-source (list (Pair String Json) (pair "id.risp" (json-array fields)))))
+    (let-ok valid (replay-universes output))
+    (let-ok closed (match-result (replay-universes (json-array fields))
+      (ok _ (err Unit "replay accepted a tactic script"))
+      (err why (ok (unit)))))
+    (match-result (replay-universes invalid)
+      (ok _ (err Unit "replay skipped checking a proof term"))
+      (err why (ok (unit))))))
+
+(def hierarchy () () Datum
+  (quote (
+    (theorem props (levels) (Type 0) Prop)
+    (theorem small (levels) (Type 1) (Type 0))
+    (theorem large (levels) (Type 42) (Type 41))
+    (theorem next (levels u) (Type (succ u)) (Type u))
+    (theorem next-id (levels v) (Pi (A (inst next v)) (Type v)) (lam A A)))))
+
+(def test-sort-hierarchy () () (Result Unit)
+  (check "hierarchy"))
+
+(def pi-levels () () Datum
+  (quote (
+    (theorem dependent (levels u v)
+      (Pi (A (Type u)) (Pi (B (Pi (z A) (Type v))) (Type (max v u))))
+      (lam A (lam B (Pi (x A) (app B x)))))
+    (theorem function-space (levels u v) (Type (succ (max u v)))
+      (Pi (X (Type u)) (Type v))))))
+
+(def test-dependent-pi-levels () () (Result Unit)
+  (check "pi-levels"))
+
+(def impredicativity () () Datum
+  (quote (
+    (theorem statement (levels u) Prop (Pi (A (Type u)) (Pi (p Prop) (Pi (h p) p))))
+    (theorem proof (levels v) (inst statement v) (lam A (lam p (lam h h)))))))
+
+(def test-impredicative-prop () () (Result Unit)
+  (check "impredicativity"))
+
+(def reuse-identity () () Datum
+  (quote (
+    (theorem low (levels) (Type 0) (apps (inst id 1) (Type 0) Prop))
+    (theorem high (levels) (Type 2) (apps (inst id 3) (Type 2) (Type 1)))
+    (theorem again (levels) (Type 0) (apps (inst id 1) (Type 0) low))
+    (theorem general (levels v) (Pi (A (Type v)) (Type v))
+      (lam A (apps (inst id (succ v)) (Type v) A))))))
+
+(def test-polymorphic-reuse () () (Result Unit)
+  (check "reuse-identity"))
+
+(def apply-under-binders () () Datum
+  (quote (
+    (theorem fixed (levels) (Type 0) Prop)
+    (theorem reuse (levels) (Type 0) (by (apply fixed)))
+    (theorem eval (levels u v)
+      (Pi (A (Type u)) (Pi (B (Type v)) (Pi (f (Pi (a A) B)) (Pi (x A) B))))
+      (by (intro A B f x) (apply f) (exact x))))))
+
+(def test-apply-under-level-binders () () (Result Unit)
+  (check "apply-under-binders"))
+
+(def apply-instantiated () () Datum
+  (quote (
+    (theorem use-id (levels v) (Pi (B (Type v)) (Pi (y B) B))
+      (by (intro B y) (apply (inst id v)) (exact y)))
+    (theorem use-twice (levels u) (Pi (A (Type u)) (Type u))
+      (by (intro A) (apply (inst use-id (succ u))) (apply (inst id (succ u))) (exact A))))))
+
+(def test-apply-instantiated-lemma () () (Result Unit)
+  (check "apply-instantiated"))
+
+(def invalid-applications () () Datum
+  (quote (
+    (universes (theorem bad (levels) (Type 0) (by (apply (inst id 0)) (exact Prop))))
+    (universes (theorem bad (levels) (Type 0) (by (apply (inst id 1 0)) (exact Prop))))
+    (universes (theorem bad (levels) (Type 0) (by (apply (inst id u)) (exact Prop))))
+    (universes (theorem bad (levels) (Type 0) (by (apply (inst unknown 1)) (exact Prop)))))))
+
+(def test-apply-instantiation-is-checked () () (Result Unit)
+  (reject "invalid-applications"))
+
+;; Swapping u and v requires simultaneous substitution under binders.
+(def swapped-levels () () Datum
+  (quote (
+    (theorem first (levels u v)
+      (Pi (A (Type u)) (Pi (B (Type v)) (Pi (x A) (Pi (y B) A))))
+      (lam A (lam B (lam x (lam y x)))))
+    (theorem swapped (levels u v)
+      (Pi (X (Type v)) (Pi (Y (Type u)) (Pi (a X) (Pi (b Y) X))))
+      (inst first v u)))))
+
+(def test-level-substitution () () (Result Unit)
+  (check "swapped-levels"))
+
+(def transport () () Datum
+  (quote (
+    (theorem transport (levels u v)
+      (Pi (A (Type u)) (Pi (B (Pi (z A) (Type v))) (Pi (x A)
+        (Pi (h (app B (app (the (Pi (a A) A) (lam a a)) x)))
+          (app B (apps (inst id u) A x))))))
+      (lam A (lam B (lam x (lam h h))))))))
+
+(def test-dependent-conversion () () (Result Unit)
+  (check "transport"))
+
+;; Substituting y under the binder for b must still give y after applying x.
+(def captured-variable () () Datum
+  (quote (
+    (universes
+      (theorem bad (levels u)
+        (Pi (A (Type u)) (Pi (x A) (Pi (y A) (Pi (P (Pi (z A) Prop))
+          (Pi (h (app P x)) (app P (apps (the (Pi (a A) (Pi (b A) A))
+            (lam a (lam b a))) y x)))))))
+        (by (intro A x y P h) (exact h)))))))
+
+(def test-conversion-preserves-distinct-variables () () (Result Unit)
+  (reject "captured-variable"))
+
+(def invalid-lifts () () Datum
+  (quote (
+    (universes (theorem bad (levels) Prop Prop))
+    (universes (theorem bad (levels) (Type 0) (Type 0)))
+    (universes (theorem bad (levels u) (Type u) (Type u)))
+    (universes (theorem bad (levels) (Type 0) (Type 4294967295)))
+    (universes (theorem bad (levels) (Type 2) (Type 0))))))
+
+(def test-no-type-in-type-or-implicit-lifts () () (Result Unit)
+  (reject "invalid-lifts"))
+
+(def unrelated-levels () () Datum
+  (quote (
+    (universes (theorem bad (levels u v) (Type (succ v)) (Type u)))
+    (universes (theorem bad (levels u v) (Type (succ u)) (Pi (A (Type u)) (Type v))))
+    (universes (theorem bad (levels u v) (Type (succ v)) (Pi (A (Type u)) (Type v)))))))
+
+(def test-symbolic-levels-are-independent () () (Result Unit)
+  (reject "unrelated-levels"))
+
+(def invalid-instances () () Datum
+  (quote (
+    (universes (theorem bad (levels) (Pi (A (Type 0)) (Pi (x A) A)) id))
+    (universes (theorem bad (levels) (Pi (A (Type 0)) (Pi (x A) A)) (inst id 0 1)))
+    (universes (theorem bad (levels) (Pi (A (Type 0)) (Pi (x A) A)) (inst id u)))
+    (universes (theorem bad (levels u) (Pi (A (Type u)) (Type u)) (app (inst id u) (Type u)))))))
+
+(def test-explicit-instantiation () () (Result Unit)
+  (reject "invalid-instances"))
+
+(def invalid-levels () () Datum
+  (quote (
+    (universes (theorem bad (levels u u) (Type 1) (Type 0)))
+    (universes (theorem bad (levels) (Type (succ u)) (Type u)))
+    (universes (theorem bad (levels) (Type (succ 0 1)) (Type 0)))
+    (universes (theorem bad (levels) (Type (max 0)) Prop))
+    (universes (theorem bad (levels) (Type 1) (Type 0 1))))))
+
+(def test-level-scope-and-shape () () (Result Unit)
+  (reject "invalid-levels"))
+
+(def invalid-declarations () () Datum
+  (quote (
+    (universes (theorem self (levels) Prop self))
+    (universes (theorem use (levels) (Type 0) later) (theorem later (levels) (Type 0) Prop))
+    (universes (theorem id (levels) (Type 0) Prop))
+    (universes (rule assumed Prop))
+    (universes (theorem bad (Type 0) Prop))
+    (universes (axiom assumed (levels) Prop)))))
+
+(def test-declaration-boundaries () () (Result Unit)
+  (reject "invalid-declarations"))
+
+(def invalid-tactics () () Datum
+  (quote (
+    (universes (theorem bad (levels) (Pi (p Prop) Prop) (by (intro p))))
+    (universes (theorem bad (levels) (Type 0) (by (exact Prop) (exact Prop)))))))
+
+(def test-incomplete-and-extra-tactics () () (Result Unit)
+  (reject "invalid-tactics"))
+
+(def invalid-proofs () () Datum
+  (quote (
+    (universes (theorem bad (levels) (Pi (p Prop) p) (by (intro p) (exact p))))
+    (universes (theorem bad (levels) (Type 1) (the (Type 1) Prop)))
+    (universes (theorem bad (levels) (Type 0) (app Prop Prop)))
+    (universes (theorem bad (levels) (Pi (p Prop) (Pi (h p) h)) (lam p (lam h h)))))))
+
+(def test-ill-typed-proofs () () (Result Unit)
+  (reject "invalid-proofs"))

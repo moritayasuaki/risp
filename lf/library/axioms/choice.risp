@@ -1,0 +1,73 @@
+;; Native LF. Existence is the ability to eliminate a witness and its
+;; evidence into any proposition. Selection into El A is a separate input.
+(export declarations)
+
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol Choice-intro)
+      (quote
+        ((A Sort)
+         (P (Pi (x (El A)) Prop))
+         (x (El A))
+         (hx (Holds (app P x)))
+         (p Prop)
+         (k (Pi (y (El A)) (Pi (hy (Holds (app P y))) (Holds p))))))
+      (quote (Holds p))
+      (quote (apps k x hx)))
+
+    ;; Select from an inhabited sort using the always-true predicate.
+    (invoke theorem (symbol Choice-from-nonempty)
+      (quote
+        ((A Sort)
+         (pick (Pi (P (Pi (x (El A)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+             (El A))))
+         (inhabited (Pi (p Prop) (Pi (k (Pi (x (El A)) (Holds p))) (Holds p))))))
+      (quote (El A))
+      (quote
+        ((intro A pick inhabited)
+         (exact (apps pick (lam x True)
+           (lam p (lam k (apps inhabited p (lam x (apps k x true-intro))))))))))
+
+    ;; If each input x has a related output, select a function on all inputs.
+    (invoke theorem (symbol Choice-select)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (R (Pi (x (El A)) (Pi (y (El B)) Prop)))
+         (pick (Pi (P (Pi (y (El B)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (y (El B)) (Pi (h (Holds (app P y))) (Holds p)))) (Holds p))))
+             (El B))))
+         (total (Pi (x (El A)) (Pi (p Prop)
+           (Pi (k (Pi (y (El B)) (Pi (h (Holds (apps R x y))) (Holds p)))) (Holds p)))))
+         (x (El A))))
+      (quote (El B))
+      (quote
+        ((intro A B R pick total x)
+         (exact (apps pick (app R x) (app total x))))))
+
+    ;; Correctness requires a law for the very same selector.
+    (invoke theorem (symbol Choice-select-spec)
+      (quote
+        ((A Sort)
+         (B Sort)
+         (R (Pi (x (El A)) (Pi (y (El B)) Prop)))
+         (pick (Pi (P (Pi (y (El B)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (y (El B)) (Pi (h (Holds (app P y))) (Holds p)))) (Holds p))))
+             (El B))))
+         (spec (Pi (P (Pi (y (El B)) Prop))
+           (Pi (ex (Pi (p Prop)
+             (Pi (k (Pi (y (El B)) (Pi (h (Holds (app P y))) (Holds p)))) (Holds p))))
+             (Holds (app P (apps pick P ex))))))
+         (total (Pi (x (El A)) (Pi (p Prop)
+           (Pi (k (Pi (y (El B)) (Pi (h (Holds (apps R x y))) (Holds p)))) (Holds p)))))
+         (x (El A))))
+      (quote (Holds (apps R x (apps Choice-select A B R pick total x))))
+      (quote
+        ((intro A B R pick spec total x)
+         (exact (apps spec (app R x) (app total x))))))))

@@ -1,0 +1,57 @@
+;; A syntax tree is a token or an ordered array of syntax trees.
+;; A module pairs its diagnostic name with one complete block.
+(import "../../bootstrap/reader.risp" lex-valid-atom lex-equal)
+(import "tactic/syntax.risp" atom items)
+(import "std/test" expect)
+(export same-node contains-term replace-one validate-tree lf-block)
+
+(def lf-block () ((decl Json)) Json
+  (json-array (list Json (json-string "lf") decl)))
+
+;; Canonical JSON is injective on these arrays and string atoms.
+(def same-node () ((a Json) (b Json)) Bool
+  (string-equal (json-stringify a) (json-stringify b)))
+
+;; Hand-built trees must obey the same atom boundary as quoted Datum.
+;; Otherwise an atom containing whitespace or delimiters could change
+;; the signature when it reaches the native checker.
+(def validate-tree () ((node Json)) (Result Unit)
+  (if (string-equal (json-kind node) "array")
+    (list-fold (items node) (ok (unit))
+      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (validate-tree child))))
+    (expect (lex-valid-atom (atom node)) "invalid syntax atom")))
+
+(def includes () ((node Json) (key String)) Bool
+  (if (string-equal (json-stringify node) key) #t
+    (list-fold (items node) #f (lambda ((found Bool) (child Json)) Bool
+      (if found #t (includes child (string-concat key "")))))))
+
+(def contains-term () ((node Json) (term Json)) Bool
+  (includes node (json-stringify term)))
+
+;; Edits operate on complete subtrees. Refuse both missing and ambiguous
+;; targets rather than changing another lemma with a similar spelling.
+(def replace-all () ((node Json) (key String) (replacement (List Json))) (Pair U32 Json)
+  (if (string-equal (json-stringify node) key)
+    (pair 1 (list-get-or replacement 0 (json-null)))
+    (if (string-equal (json-kind node) "array")
+      (begin
+        (let-mut count 0)
+        (let-mut result (list Json))
+        (for-each child (items node)
+          (begin
+            (let part (replace-all child (string-concat key "") (items (json-array replacement))))
+            (assign-root count (add count (field part 0)))
+            (assign-root result (list-push result (field part 1)))
+            (unit)))
+        (pair count (json-array result)))
+      (pair 0 node))))
+
+(def replace-one () ((node Json) (before Json) (after Json)) (Result Json)
+  (begin
+    (let changed (replace-all node (json-stringify before) (list Json after)))
+    (let-ok one (expect (lex-equal (field changed 0) 1) "expected one matching subtree"))
+    (ok (field changed 1))))

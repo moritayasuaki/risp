@@ -1,0 +1,126 @@
+;; Native LF verification with the same interpreter as the staged tactics.
+(import "binary.risp" risp-path)
+(import "tactic/syntax.risp" head items atom)
+(import "../../bootstrap/reader.risp" lex-equal lex-between lex-valid-atom)
+(import "std/test" expect)
+(export checker-path native-check verify-module emit-lf emit-contract)
+
+;; The only LF text encoder for native proofs. Work in bulk here because
+;; modular replay submits the definition prefix for every obligation.
+;; Canonical JSON arrays already delimit every token. Only brackets,
+;; separators and complete, unescaped atom strings may pass. No JSON
+;; object, number, null, embedded whitespace or escape can become code.
+(def emit-lf () ((blocks (List Json))) (Result String)
+  (begin
+    (let-ok valid (list-fold blocks (ok (unit))
+      (lambda ((prior (Result Unit)) (block Json)) (Result Unit)
+        (begin
+          (let-ok earlier prior)
+          (expect (string-equal (head block) "lf") "expected an LF block")))))
+    (let tokens (string-join (list-map blocks
+      (lambda ((node Json)) String (json-stringify node))) "\n"))
+    (let-ok clean (regex-test "^(?:[\\[\\],\\n]|\"(?:[A-Za-z_][A-Za-z_0-9-]*|[+-]?[0-9]+|#[tf])\")+$" tokens))
+    (let-ok checked (expect clean "invalid syntax atom at native LF boundary"))
+    (let atoms (string-join (string-split tokens "\"") ""))
+    (let opened (string-join (string-split atoms "[") "("))
+    (let closed (string-join (string-split opened "]") ")"))
+    (ok (string-join (string-split closed ",") " "))))
+
+;; Program contracts also have string literals. Their values stay unquoted
+;; until the prove command or an explicit --emit request needs native LF.
+(def escape-char () ((c String)) String
+  (if (string-equal c "\"") "\\\""
+    (if (string-equal c "\\") "\\\\"
+      (begin
+        (let bytes (bytes-to-list (bytes-from-utf8 (string-concat c ""))))
+        (let first (list-get-or bytes 0 255))
+        (let second (list-get-or bytes 1 255))
+        (let control (if (lex-equal first 194) (lex-between second 128 159)
+          (if (lex-equal first 127) #t (lex-between first 0 31))))
+        (if control
+          (begin
+            (let raw (bytes-from-list (list U32 (if (lex-equal first 194) second first))))
+            (string-join (list String "\\u{" (bytes-to-hex (field (field raw 1) 0)) "}") ""))
+          c)))))
+
+(def literal () ((value String)) String
+  (string-join (list String "\""
+    (string-join (list-map (string-split value "") (fn-val escape-char)) "") "\"") ""))
+
+(def contract-term () ((node Json)) (Result String)
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (items node))
+      (if (string-equal (atom (list-get-or fields 0 (json-null))) "str")
+        (begin
+          (let-ok arity (expect (lex-equal (list-len fields) 2) "invalid string literal"))
+          (let-ok text (from-checked (json-as-string (list-get-or fields 1 (json-null)))
+            "expected a string literal"))
+          (ok (string-join (list String "(str " (literal text) ")") "")))
+        (begin
+          (let-ok parts (list-fold fields (ok (list String))
+            (lambda ((prev (Result (List String))) (child Json)) (Result (List String))
+              (begin
+                (let-ok acc prev)
+                (let-ok part (contract-term child))
+                (ok (list-push acc part))))))
+          (ok (string-join (list String "(" (string-join parts " ") ")") "")))))
+    (begin
+      (let token (atom node))
+      (let-ok safe (expect (lex-valid-atom (string-concat token "")) "invalid contract atom"))
+      (ok token))))
+
+(def emit-contract () ((block Json)) (Result String)
+  (begin
+    (let blocks (list Json block))
+    (let-ok valid (expect (string-equal (head (list-get-or blocks 0 (json-null))) "lf")
+      "expected an LF contract"))
+    (contract-term (list-get-or blocks 0 (json-null)))))
+
+(def checker-path () () String (risp-path))
+
+;; Native proofs use one line per block. Keep the diagnostic name for
+;; every module or expanded theorem, even when names repeat.
+(def report-error () ((report Json) (names (List String))) (Result Unit)
+  (begin
+    (let-ok number (from-checked (json-get report "line") (json-stringify report)))
+    (let-ok line (from-checked (parse-i64 (json-stringify number)) "invalid diagnostic line"))
+    (let column-node (json-get report "column"))
+    (let column (json-stringify (field column-node 1)))
+    (let class-node (json-get report "class"))
+    (let-ok class (from-checked (json-as-string (field class-node 1)) "missing diagnostic class"))
+    (let message-node (json-get report "message"))
+    (let-ok message (from-checked (json-as-string (field message-node 1)) "missing diagnostic message"))
+    (let-mut index +1)
+    (let-mut site "<stdin>")
+    (for-each name names
+      (begin
+        (assign-root site (if (i64-equal index line)
+          (string-join (list String name "1" (string-concat column "")) ":") site))
+        (assign-root index (i64-add index +1))
+        (unit)))
+    (err Unit (string-join (list String site class message) " "))))
+
+(def submit () ((blocks (List Json)) (names (List String))) (Result Unit)
+  (begin
+    (let-ok source (emit-lf blocks))
+    (let-ok child (try-pipeline-bytes
+      (list (List String) (list String (checker-path) "check" "--json" "-"))
+      (bytes-from-utf8 (string-concat source ""))))
+    (let-ok output (bytes-to-utf8 (field child 1)))
+    (let-ok report (json-parse output))
+    (let-ok flag (from-checked (json-get report "ok") "missing proof verdict"))
+    (let-ok accepted (from-checked (json-as-bool flag) "invalid proof verdict"))
+    (if accepted
+      (if (is-zero (list-get-or (field child 0) 0 1))
+        (ok (unit))
+        (err Unit "checker exited unsuccessfully"))
+      (report-error report names))))
+
+(def native-check () ((files (List (Pair String Json)))) (Result Unit)
+  (submit (list-map files (lambda ((file (Pair String Json))) Json (field file 1)))
+    (list-map files (lambda ((file (Pair String Json))) String (field file 0)))))
+
+(def verify-module () ((name String) (blocks (List Json))) (Result Unit)
+  (submit (items (json-array blocks))
+    (list-map blocks (lambda ((node Json)) String (string-concat "module " name)))))

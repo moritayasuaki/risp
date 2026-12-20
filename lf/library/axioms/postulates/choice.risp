@@ -1,0 +1,21 @@
+;; A predicate can be used for selection only with evidence of existence.
+;; The evidence eliminates into propositions, as in the Church encoding
+;; of an existential. The second rule specifies this exact chosen witness.
+(export declarations)
+
+(def declarations () ((rule (Fn (Symbol Datum) (Result Datum))))
+    (List (Result Datum))
+  (list (Result Datum)
+    (invoke rule (symbol Classical-choose)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+        (Pi (ex (Pi (p Prop)
+          (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+          (El A))))))
+
+    (invoke rule (symbol Classical-choose-spec)
+      (quote
+        (Pi (A Sort) (Pi (P (Pi (x (El A)) Prop))
+        (Pi (ex (Pi (p Prop)
+          (Pi (k (Pi (x (El A)) (Pi (h (Holds (app P x))) (Holds p)))) (Holds p))))
+          (Holds (app P (app (app (app Classical-choose A) P) ex))))))))))

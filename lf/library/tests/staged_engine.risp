@@ -1,0 +1,169 @@
+(import "fixtures.risp" stage-table)
+(import "../binary.risp" risp-path)
+(import "../staged/generate.risp" stage-source staged-rewrite)
+(import "../tree.risp" same-node)
+(import "../tactic/syntax.risp" atom head items unapply)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def rewrite-equations () () Datum
+  (quote
+    ((drop-f (Pi (t (El A)) (Holds (app (app (app Eq A) (app f t)) t))))
+     (drop-g (Pi (t (El A)) (Holds (app (app (app Eq A) (app g t)) t))))
+     (forward (Holds (app (app (app Eq A) x) y)))
+     (back (Holds (app (app (app Eq A) y) x))))))
+
+(def equations () () (Result (Map Json))
+  (stage-table "lf/library/tests/staged_engine.risp" "rewrite-equations"))
+
+(def rewrite-terms () () Datum
+  (quote
+    ((nested (Holds (app P (app g (app f x)))))
+     (at-x (Holds (app P x)))
+     (inner (app drop-f x))
+     (outer (app drop-g x))
+     (repeated (Holds (app (app P (app g y)) (app g y))))
+     (at-y (Holds (app (app P y) y)))
+     (once (app drop-g y))
+     (fold (Holds (app P (app Seq-fold nil))))
+     (at-z (Holds (app P z)))
+     (truth (Holds True))
+     (reverse (rev h))
+     (flexible (Pi (x (El A)) (Holds (app (app (app Eq A) x) y))))
+     (incomplete (Pi (y (El A)) (Holds (app (app (app Eq A) x) y))))
+     (capture (Holds (app P (lam y x))))
+     (escape (Holds (app P (lam x (app f x))))))))
+
+(def inputs () () (Result (Map Json))
+  (stage-table "lf/library/tests/staged_engine.risp" "rewrite-terms"))
+
+;; Run a prepared template with the same host argument encoding as the CLI.
+(def execute () ((source String) (goal Json)) (Result (List Json))
+  (begin
+    (let quoted (json-stringify (json-string (json-stringify goal))))
+    (let input (string-join (list String "(json" quoted ")") " "))
+    (let-ok child (try-pipeline-bytes
+      (list (List String) (list String (risp-path) "run" "-" "rewrite" input))
+      (bytes-from-utf8 source)))
+    (let-ok output (bytes-to-utf8 (field child 1)))
+    (let-ok ran (expect (is-zero (list-get-or (field child 0) 0 1)) (string-concat output "")))
+    (let-ok result (json-parse (string-concat output "")))
+    (let reply (items result))
+    (let-ok shape (expect (lex-equal (list-len reply) 2) output))
+    (ok reply)))
+
+(def wrapper () ((proof Json) (evidence Json)) (Result Unit)
+  (begin
+    (let parts (unapply proof))
+    (let-ok arity (expect (lex-equal (list-len parts) 6) "wrong transport arity"))
+    (let-ok rule (expect (string-equal (atom (list-get-or parts 0 (json-null))) "eq-subst-rev")
+      "transport has the wrong direction"))
+    (let-ok motive (expect (string-equal (head (list-get-or parts 4 (json-null))) "lam")
+      "missing transport predicate"))
+    (expect (same-node (list-get-or parts 5 (json-null)) evidence) "wrong equality evidence")))
+
+;; Specialize once. The first goal exercises rule priority inside a larger
+;; redex. The second uses a different variable with two identical occurrences.
+(def test-one-staged-program-two-goals () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok ctx (equations))
+    (let-ok source (stage-source ctx (list Json (json-string "drop-f") (json-string "drop-g")
+      (json-string "drop-f"))))
+    (let-ok base (expect (string-contains source "(staged 1 (base") "missing staged module"))
+    (let-ok code (expect (string-contains source "(code ") "missing code template"))
+    (let-ok splice (expect (string-contains source "(splice ") "missing splice"))
+    (let-ok count (expect (lex-equal (list-len (string-split source "(stage-attempt ")) 3)
+      "expected one instruction per distinct rule"))
+    (let-ok first (execute (string-concat source "") (map-get-or terms "nested" (json-null))))
+    (let-ok target (expect (same-node (list-get-or first 0 (json-null)) (map-get-or terms "at-x" (json-null)))
+      "staged rewrite produced the wrong goal"))
+    (let proofs (items (list-get-or first 1 (json-null))))
+    (let-ok two (expect (lex-equal (list-len proofs) 2) "expected two transports"))
+    (let-ok inner (wrapper (list-get-or proofs 0 (json-null)) (map-get-or terms "inner" (json-null))))
+    (let-ok outer (wrapper (list-get-or proofs 1 (json-null)) (map-get-or terms "outer" (json-null))))
+    (let-ok second (execute source (map-get-or terms "repeated" (json-null))))
+    (let-ok changed (expect (same-node (list-get-or second 0 (json-null)) (map-get-or terms "at-y" (json-null)))
+      "staged rewrite produced the wrong goal"))
+    (let steps (items (list-get-or second 1 (json-null))))
+    (let-ok one (expect (lex-equal (list-len steps) 1) "duplicate transport"))
+    (wrapper (list-get-or steps 0 (json-null)) (map-get-or terms "once" (json-null)))))
+
+(def selector-context () () Datum
+  (quote
+    ((Seq-fold-nil (Holds (app (app (app Eq A) (app Seq-fold nil)) x)))
+     (Other-fold-nil (Holds (app (app (app Eq A) x) y)))
+     (Box-mk (El Box)))))
+
+;; A constructor and an unrelated equation both look like generated names.
+;; Only the rule whose left side has the declared operation should run.
+(def test-data-selector-checks-equation-heads () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok ctx (stage-table "lf/library/tests/staged_engine.risp" "selector-context"))
+    (let goal (map-get-or terms "fold" (json-null)))
+    (let-ok step (staged-rewrite ctx goal (list Json (json-string "data"))))
+    (let-ok target (expect (same-node (field step 0) (map-get-or terms "at-x" (json-null)))
+      "staged rewrite produced the wrong goal"))
+    (wrapper (list-get-or (field step 1) 0 (json-null)) (json-string "Seq-fold-nil"))))
+
+(def reject () ((ctx (Map Json)) (goal Json) (names (List Json)) (reason String)) (Result Unit)
+  (begin
+    (let-ok valid (expect (if (string-equal (json-kind goal) "null") #f #t) "missing test goal"))
+    (match-result (staged-rewrite ctx goal names)
+      (ok _ (err Unit (string-concat "expected rejection for " reason)))
+      (err why (expect (string-contains why reason) why)))))
+
+(def test-cycles-and-no-progress () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok both (equations))
+    (let-ok cycle (reject both (map-get-or terms "at-x" (json-null))
+      (list Json (json-string "forward") (json-string "back")) "rewrite cycle"))
+    (let-ok none (equations))
+    (reject none (map-get-or terms "at-z" (json-null)) (list Json (json-string "forward")) "no progress")))
+
+(def test-invalid-selectors () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok a (reject (map-empty Json) (map-get-or terms "truth" (json-null)) (list Json) "stage-rw expects"))
+    (let-ok b (reject (map-empty Json) (map-get-or terms "truth" (json-null))
+      (list Json (json-string "data")) "no equations"))
+    (let-ok c (reject (map-empty Json) (map-get-or terms "truth" (json-null))
+      (list Json (json-string "absent")) "unknown staged equation"))
+    (let-ok d (reject (map-empty Json) (map-get-or terms "truth" (json-null))
+      (list Json (map-get-or terms "reverse" (json-null))) "lemma name"))
+    (let prop (map-get-or terms "truth" (json-null)))
+    (let-ok e (reject (map-put (map-empty Json) "h" prop) (map-get-or terms "truth" (json-null))
+      (list Json (json-string "h")) "rigid Eq"))
+    (let flexible (map-get-or terms "flexible" (json-null)))
+    (reject (map-put (map-empty Json) "h" flexible) (map-get-or terms "truth" (json-null))
+      (list Json (json-string "h")) "rigid Eq")))
+
+(def test-invalid-goal-and-unresolved-argument () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok a (reject (map-empty Json) (json-string "Prop") (list Json (json-string "h")) "Holds goal"))
+    (let-ok b (reject (map-put (map-empty Json) "universe globals" (json-null))
+      (map-get-or terms "truth" (json-null)) (list Json (json-string "h")) "native LF"))
+    (let incomplete (map-get-or terms "incomplete" (json-null)))
+    (reject (map-put (map-empty Json) "h" incomplete) (map-get-or terms "at-x" (json-null))
+      (list Json (json-string "h")) "explicit argument for y")))
+
+(def test-capture-avoiding-replacement () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok ctx (equations))
+    (let goal (map-get-or terms "capture" (json-null)))
+    (let-ok step (staged-rewrite ctx goal (list Json (json-string "forward"))))
+    (let prop (items (list-get-or (items (field step 0)) 1 (json-null))))
+    (let abstraction (items (list-get-or prop 2 (json-null))))
+    (let binder (atom (list-get-or abstraction 1 (json-null))))
+    (let-ok fresh (expect (if (string-equal binder "y") #f #t) "captured free y"))
+    (expect (string-equal (atom (list-get-or abstraction 2 (json-null))) "y") "missing free y")))
+
+(def test-bound-variable-cannot-escape () () (Result Unit)
+  (begin
+    (let-ok terms (inputs))
+    (let-ok ctx (equations))
+    (reject ctx (map-get-or terms "escape" (json-null)) (list Json (json-string "drop-f")) "no progress")))

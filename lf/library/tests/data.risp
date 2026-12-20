@@ -1,0 +1,108 @@
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "../tree.risp" contains-term)
+(import "../tactic/syntax.risp" items)
+(import "../proof.risp" check-proofs proof-source)
+(import "../audit.risp" audit-json)
+(import "../examples/nat.risp" (proof as nat-example))
+(import "../examples/records.risp" (proof as records-example))
+(import "../examples/tree.risp" (proof as tree-example))
+(import "../native.risp" verify-module)
+(import "fixtures.risp" stage-native-input stage-input replace-term)
+(import "std/test" expect)
+
+(def data-input () ((name String)) (Result Json)
+  (stage-native-input "lf/library/tests/data.risp" name))
+
+(def point-step () () Datum
+  (quote (apply Point-x-mk)))
+
+(def test-data-guide () () (Result Unit)
+  (begin
+    (let guide (read-file "lf/library/README.md"))
+    (let block (list-get-or (string-split guide "```lisp\n") 3 ""))
+    (let proof (list-get-or (string-split block "\n```") 0 ""))
+    (let-ok step (stage-input "lf/library/tests/data.risp" "point-step"))
+    (let-ok forms (boot-read proof))
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one guide block"))
+    (let-ok found (expect (contains-term (list-get-or forms 0 (json-null)) step) "missing record example"))
+    (check-proofs (list (Pair String Json) (pair "point.risp" (list-get-or forms 0 (json-null)))))))
+
+(def rejected () ((source Json) (reason String)) (Result Unit)
+  (match-result (check-proofs (list (Pair String Json) (pair "data.risp" source)))
+    (ok _ (err Unit (string-concat "unexpected acceptance, expected " reason)))
+    (err why (expect (string-contains why reason)
+      (string-join (list String "expected" reason "but got" why) " ")))))
+
+(def sample () () Datum
+  (quote ((structure Sample (value (Tree Nat)) (bounds (Product Nat Nat))))))
+
+;; The last file has no tactics. Its fields use two earlier declarations.
+(def test-data-across-files () () (Result Unit)
+  (begin
+    (let-ok nat (nat-example))
+    (let-ok records (records-example))
+    (let-ok tree (tree-example))
+    (let-ok source (data-input "sample"))
+    (check-proofs (list (Pair String Json) nat records tree (pair "sample.risp" source)))))
+
+(def missing-case () () Datum
+  (quote
+    ((inductive Color (red) (blue))
+     (theorem incomplete (Pi (c (El Color)) (Holds True))
+       (by (intro c) (induction c) (exact true-intro))))))
+
+(def test-induction-needs-every-case () () (Result Unit)
+  (begin
+    (let-ok source (data-input "missing-case"))
+    (rejected source "unsolved goal (Holds True)")))
+
+(def wrong-branch () () Datum
+  (quote ((exact ih-right) (exact ih-left))))
+
+(def test-tree-hypotheses-are-distinct () () (Result Unit)
+  (begin
+    (let-ok tree (tree-example))
+    (let-ok broken (replace-term "lf/library/tests/data.risp" "wrong-branch" (field tree 1)))
+    (rejected broken "StaticError LF type mismatch")))
+
+(def wrong-projection () () Datum
+  (quote
+    ((inductive Bit (off) (on))
+     (structure Flags (x Bit) (y Bit))
+     (theorem wrong
+       (Holds (app (app (app Eq Bit)
+         (app Flags-x (app (app Flags-mk Bit-off) Bit-on))) Bit-on))
+       (app (app Flags-x-mk Bit-off) Bit-on)))))
+
+(def test-projection-order () () (Result Unit)
+  (begin
+    (let-ok source (data-input "wrong-projection"))
+    (rejected source "StaticError LF type mismatch")))
+
+(def injected-rule () () Datum
+  (quote ((inductive Bit (off) (on)) (rule forge (Holds False)))))
+
+(def test-data-cannot-inject-raw-rules () () (Result Unit)
+  (begin
+    (let-ok source (data-input "injected-rule"))
+    (rejected source "introduces a rule")))
+
+(def invalid-induction () () Datum
+  (quote ((theorem wrong (Pi (p Prop) (Holds True)) (by (intro p) (induction p))))))
+
+(def test-induction-requires-data () () (Result Unit)
+  (begin
+    (let-ok source (data-input "invalid-induction"))
+    (rejected source "induction expects an element")))
+
+;; Inspect the trust boundary, then recheck the entire expansion with
+;; the ordinary binary, independent of the library's elaboration pass.
+(def test-generated-record-proofs () () (Result Unit)
+  (begin
+    (let-ok records (records-example))
+    (let-ok source (proof-source (list (Pair String Json) records) #f #f))
+    (let-ok proofs (audit-json (items (json-array source))))
+    (let-ok principle (from-checked (json-get proofs "Product-ind") "missing derived induction principle"))
+    (let-ok projection (from-checked (json-get proofs "Product-first-mk") "missing projection proof"))
+    (let-ok eta (from-checked (json-get proofs "Product-eta") "missing reconstruction proof"))
+    (verify-module "records" source)))
