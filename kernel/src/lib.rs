@@ -438,9 +438,35 @@ pub struct Ready {
     functions: BTreeMap<String, Function>,
     views: BTreeMap<String, View>,
     public: Vec<String>,
+    operations: BTreeMap<String, (Vec<Type>, Type)>,
     effects: effects::Effects,
 }
 impl Ready {
+    /// Monomorphic signatures keyed by qualified, module-resolved operation.
+    pub fn effect_operations(&self) -> &BTreeMap<String, (Vec<Type>, Type)> {
+        &self.operations
+    }
+
+    /// An open definition may be called under a handler, but never directly
+    /// from the host. Refuse before evaluating even the first operand.
+    pub fn check_entry_effects(&self, name: &str) -> Result<()> {
+        if self.operations.is_empty() {
+            return Ok(());
+        }
+        let row = self
+            .effect_scheme(name)
+            .ok_or_else(|| err(Kind::InterfaceError, 0, "unknown entry"))?;
+        if !row.custom.is_empty() {
+            let open = row.custom.iter().cloned().collect::<Vec<_>>().join(", ");
+            return Err(err(
+                Kind::StaticError,
+                self.functions[name].body.offset,
+                format!("unhandled effect in {name}: {open}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether execution may reach a host primitive. Indirect calls
     /// conservatively include every function whose address the module takes.
     pub fn may_perform_io(&self, name: &str) -> bool {
@@ -495,6 +521,11 @@ impl Ready {
     pub fn uses_continuations(&self) -> bool {
         self.effects.continuations
     }
+    /// Whether any handler has a suffix to run on a completed answer.
+    pub fn uses_deferred_resumption(&self) -> bool {
+        self.effects.deferred
+    }
+
     /// Whether this module uses features outside the core typing certificate.
     pub fn uses_host_extension(&self) -> bool {
         self.effects.uses_extension

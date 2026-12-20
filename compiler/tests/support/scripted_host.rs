@@ -3,12 +3,13 @@ use std::{
     io,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ScriptedHost {
     events: Vec<(String, String)>,
     input: VecDeque<String>,
     pending: bool,
     stdout: Vec<u8>,
+    stdout_limit: Option<usize>,
     stderr: Vec<u8>,
     files: BTreeMap<String, Vec<u8>>,
 }
@@ -22,6 +23,7 @@ impl ScriptedHost {
                 .into(),
             pending: true,
             stdout: Vec::new(),
+            stdout_limit: None,
             stderr: Vec::new(),
             files: [
                 ("source".into(), "A🌍B".as_bytes().to_vec()),
@@ -51,6 +53,14 @@ impl HostIo for ScriptedHost {
     }
 
     fn print(&mut self, s: &str) -> io::Result<()> {
+        if let Some(limit) = self.stdout_limit {
+            let left = limit.saturating_sub(self.stdout.len());
+            if left <= s.len() {
+                self.stdout.extend_from_slice(&s.as_bytes()[..left]);
+                self.event(format!("print {s:?}"), "partial write");
+                return Err(io::Error::other("partial write"));
+            }
+        }
         self.stdout.extend_from_slice(s.as_bytes());
         self.stdout.push(b'\n');
         self.event(format!("print {s:?}"), "ok");

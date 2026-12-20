@@ -1,0 +1,27 @@
+;; The middle handler shadows the outer logger. Its deferred call to
+;; Log.log runs outside that scope, so the outer logger receives it.
+(effect Log (log (String) Unit))
+(effect Audit (record (String) Unit))
+
+(def main () () Unit
+  (handle
+    (begin
+      (perform Log.log "first")
+      (handle
+        (handle
+          (begin
+            (perform Audit.record "audit")
+            (perform Log.log "forwarded")
+            (print "body"))
+          (Audit.record (label k)
+            (begin (resume k (unit)) (print label))))
+        (Log.log (text k)
+          (begin
+            (eprint "middle")
+            (resume k (unit))
+            (perform Log.log text)))))
+    (Log.log (text k)
+      (begin
+        (eprint "outer")
+        (resume k (unit))
+        (print text)))))

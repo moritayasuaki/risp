@@ -22,8 +22,8 @@ pub(crate) fn arity(op: &str) -> Option<usize> {
         return Some(params.len());
     }
     Some(match op {
-        "string-trim" | "parse-u32" | "format-u32" | "list-len" | "map-len" | "map-keys"
-        | "path-name" | "path-parent" => 1,
+        "string-trim" | "string-tail" | "parse-u32" | "format-u32" | "list-len" | "map-len"
+        | "map-keys" | "path-name" | "path-parent" => 1,
         "string-equal" | "string-contains" | "string-concat" | "string-split" | "string-join"
         | "path-join" | "list-push" | "map-has" => 2,
         "map-put" | "map-get-or" | "list-get-or" => 3,
@@ -144,7 +144,7 @@ pub(crate) fn result_type(op: &str, args: &[Type]) -> Option<Type> {
     Some(match (op, args) {
         ("string-equal" | "string-contains", [Str, Str]) => Bool,
         ("string-concat" | "path-join", [Str, Str]) => Str,
-        ("string-trim" | "path-name" | "path-parent", [Str]) => Str,
+        ("string-trim" | "string-tail" | "path-name" | "path-parent", [Str]) => Str,
         ("parse-u32", [Str]) => Pair(Box::new(Bool), Box::new(U32)),
         ("format-u32", [U32]) => Str,
         ("string-split", [Str, Str]) => List(Box::new(Str)),
@@ -208,6 +208,7 @@ pub(crate) fn evaluate(op: &str, args: Vec<Value>) -> Option<Value> {
             Str(a)
         }
         ("string-trim", Str(a), None, None) => Str(a.trim().to_owned()),
+        ("string-tail", Str(a), None, None) => Str(a.chars().skip(1).collect()),
         ("string-split", Str(a), Some(Str(b)), None) => {
             List(a.split(&b).map(|s| Str(s.to_owned())).collect())
         }

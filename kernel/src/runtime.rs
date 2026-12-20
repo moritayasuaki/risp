@@ -70,6 +70,7 @@ impl Ready {
                 return Err(interface("invalid host argument"));
             }
         }
+        self.check_entry_effects(n)?;
         Ok(r)
     }
     pub fn invoke(&self, n: &str, types: &[Type], args: Vec<Value>) -> Result<Value> {
@@ -246,6 +247,16 @@ impl Stream<'_> {
         }
     }
 }
+// A whole group has one dynamic extent. Clauses execute outside that extent.
+#[derive(Default)]
+struct Handler<'a> {
+    clauses: BTreeMap<&'a str, Value>,
+    after: Vec<Value>,
+}
+// Reserved internal label. The perform site's pending tasks are already the
+// continuation of the operation, so tail resume just delivers its operand.
+const RESUME_OPERATION: &str = "@resume-operation";
+
 enum Task<'a> {
     Expr(&'a Expr, Height),
     Stmt(&'a Stmt, usize, Height, usize),
@@ -253,6 +264,12 @@ enum Task<'a> {
     Actual(&'a Actual, Height),
     View(&'a View, usize, Height),
     Primitive(&'a str, usize, usize),
+    Handle(&'a str, &'a Expr, Height),
+    LeaveHandler(Height),
+    Defer,
+    AfterAnswer(Vec<Value>, Height),
+    Perform(&'a str, usize, usize, Height),
+    RestoreHandlers,
     InspectCollection(&'a Place, usize, Height),
     Choose(&'a Expr, &'a Expr, Height),
     Call(&'a str, Height),
@@ -279,6 +296,8 @@ struct Machine<'a, 't, 'h> {
     trace: Option<&'t mut Vec<TraceEvent>>,
     activations: usize,
     next_continuation: u64,
+    handlers: Vec<Handler<'a>>,
+    suspended: Vec<Vec<Handler<'a>>>,
     module: &'a Ready,
     frames: Vec<Frame>,
     store: BTreeMap<usize, Value>,
@@ -302,6 +321,8 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
             host,
             activations: 0,
             next_continuation: 0,
+            handlers: Vec::new(),
+            suspended: Vec::new(),
             frames: vec![Frame::default()],
             store: BTreeMap::new(),
             next: 0,
@@ -455,8 +476,61 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
         self.tasks.push(Task::Expr(&f.body, h));
         Ok(())
     }
-    fn operands(&mut self, op: &'a str, vs: &'a [Expr], offset: usize, h: Height) {
-        if let Some(operation) = ListOp::from_name(op) {
+    fn continuation(&mut self, name: &str, saved: Vec<Value>) -> Result<()> {
+        let id = self.next_continuation;
+        self.next_continuation = id
+            .checked_add(1)
+            .ok_or_else(|| fault("continuation identifier exhausted"))?;
+        self.host.control_event(ControlEvent::Create(id));
+        self.put(Value::Continuation(id, name.to_owned(), saved));
+        Ok(())
+    }
+    fn perform(&mut self, op: &str, count: usize, offset: usize, h: Height) -> Result<()> {
+        let (index, clause) = self
+            .handlers
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, group)| group.clauses.get(op).map(|clause| (i, clause.clone())))
+            .ok_or_else(|| {
+                err(
+                    Kind::RuntimeFault,
+                    offset,
+                    format!("unhandled operation {op}"),
+                )
+            })?;
+        let at = self
+            .operands
+            .len()
+            .checked_sub(count)
+            .ok_or_else(|| fault("missing operation argument"))?;
+        // The clause can itself perform, including forwarding this operation
+        // to an outer group. Resume reinstalls all suspended inner groups.
+        self.suspended.push(self.handlers.split_off(index));
+        self.tasks.push(Task::RestoreHandlers);
+        self.operands.insert(at, Arg::Val(clause));
+        self.continuation(RESUME_OPERATION, vec![])?;
+        self.tasks.push(Task::Invoke(count + 1, h));
+        Ok(())
+    }
+    fn operands(
+        &mut self,
+        op: &'a str,
+        mut vs: &'a [Expr],
+        offset: usize,
+        h: Height,
+    ) -> Result<()> {
+        if let Some(names) = op.strip_prefix("@handle:") {
+            let (body, clauses) = vs
+                .split_last()
+                .ok_or_else(|| fault("missing handled body"))?;
+            self.tasks.push(Task::Handle(names, body, h));
+            vs = clauses;
+        } else if let Some(name) = op.strip_prefix("@perform:") {
+            self.tasks.push(Task::Perform(name, vs.len(), offset, h));
+        } else if op == "@after" {
+            self.tasks.push(Task::Defer);
+        } else if let Some(operation) = ListOp::from_name(op) {
             self.tasks.push(Task::StartList(operation, h));
         } else if let Some(format) = RecordFormat::operation(op) {
             self.tasks.push(Task::OpenStream(format, op, offset, h));
@@ -474,6 +548,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                 self.tasks.push(Task::Expr(v, h));
             }
         }
+        Ok(())
     }
     fn effect(&mut self, op: &str, args: &[Arg], offset: usize) -> Result<Value> {
         if self.proof {
@@ -727,7 +802,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                             self.tasks.push(Task::StartLoop(*id, body, h));
                             self.tasks.push(Task::Expr(seq, h));
                         }
-                        ExprNode::Primitive(op, vs) => self.operands(op, vs, e.offset, h),
+                        ExprNode::Primitive(op, vs) => self.operands(op, vs, e.offset, h)?,
                         ExprNode::If(c, a, b) => {
                             self.tasks.push(Task::Choose(a, b, h));
                             self.tasks.push(Task::Expr(c, h))
@@ -947,6 +1022,56 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                         self.put(Value::Unit);
                     }
                 }
+                Task::Handle(names, body, h) => {
+                    let mut group = Handler::default();
+                    for name in names.rsplit(',') {
+                        group.clauses.insert(name, self.value()?);
+                    }
+                    self.handlers.push(group);
+                    self.tasks.push(Task::LeaveHandler(h));
+                    self.tasks.push(Task::Expr(body, h));
+                }
+                Task::Defer => {
+                    // Leave the reply on the operand stack. This suffix belongs
+                    // to the matching frame, even with inner groups suspended.
+                    let action = self.value()?;
+                    let frame = self
+                        .suspended
+                        .last_mut()
+                        .and_then(|s| s.first_mut())
+                        .ok_or_else(|| fault("missing suspended handler"))?;
+                    frame.after.push(action);
+                }
+                Task::LeaveHandler(h) => {
+                    let frame = self
+                        .handlers
+                        .pop()
+                        .ok_or_else(|| fault("missing handler"))?;
+                    if !frame.after.is_empty() {
+                        self.tasks.push(Task::AfterAnswer(frame.after, h));
+                    }
+                }
+                Task::AfterAnswer(mut actions, h) => {
+                    // The body succeeded and its frame is out of scope.
+                    let action = actions
+                        .pop()
+                        .ok_or_else(|| fault("missing answer callback"))?;
+                    let answer = self.value()?;
+                    self.put(action);
+                    self.put(answer);
+                    if !actions.is_empty() {
+                        self.tasks.push(Task::AfterAnswer(actions, h));
+                    }
+                    self.tasks.push(Task::Invoke(1, h));
+                }
+                Task::Perform(name, count, offset, h) => self.perform(name, count, offset, h)?,
+                Task::RestoreHandlers => {
+                    let groups = self
+                        .suspended
+                        .pop()
+                        .ok_or_else(|| fault("missing suspended handlers"))?;
+                    self.handlers.extend(groups);
+                }
                 Task::Primitive(op, n, offset) => {
                     let at = self
                         .operands
@@ -1084,12 +1209,7 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                     }
                     saved.reverse();
                     if control {
-                        let id = self.next_continuation;
-                        self.next_continuation = id
-                            .checked_add(1)
-                            .ok_or_else(|| fault("continuation identifier exhausted"))?;
-                        self.host.control_event(ControlEvent::Create(id));
-                        self.put(Value::Continuation(id, name.to_owned(), saved))
+                        self.continuation(name, saved)?
                     } else {
                         self.put(Value::Closure(name.to_owned(), saved.into()))
                     }
@@ -1105,6 +1225,11 @@ impl<'a, 't, 'h> Machine<'a, 't, 'h> {
                         Arg::Val(Value::Function(n)) => n,
                         Arg::Val(Value::Continuation(id, n, saved)) => {
                             self.host.control_event(ControlEvent::Resume(id));
+                            if n == RESUME_OPERATION {
+                                // Its argument is now the top of the operand stack.
+                                debug_assert!(arity == 1 && saved.is_empty());
+                                continue;
+                            }
                             self.operands
                                 .splice(at..at, saved.into_iter().map(Arg::Val));
                             n

@@ -1,0 +1,18 @@
+;; Both callbacks have the same type. Each call to run needs only its
+;; own handler, even when it forwards the callback through recursion.
+(effect A (out (String) Unit))
+(effect B (out (String) Unit))
+
+(def left () ((s String)) Unit (perform A.out s))
+(def right () ((s String)) Unit (perform B.out s))
+
+(def run () ((n U32) (f (Fn (String) Unit)) (s String)) Unit
+  (if (is-zero n) (invoke f s)
+    (run (add n 4294967295) f s)))
+
+(def main () () Unit
+  (begin
+    (drop (handle (run 2 (fn-val left) "a")
+      (A.out (s k) (begin (print s) (resume k (unit))))))
+    (handle (run 1 (fn-val right) "b")
+      (B.out (s k) (begin (resume k (unit)) (eprint s))))))

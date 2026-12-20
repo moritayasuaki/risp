@@ -1,0 +1,28 @@
+;; Give a scratch path. Save the first line, then alternate between
+;; suffixes of the next two lines. Each turn consumes one character
+;; and starts a fresh scan of the file. The closure keeps the path.
+(effect Visit (cell (String) Unit))
+
+(def walk () ((x String) (y String) (cols String) (path String)) Unit
+  (begin
+    (let saved (string-concat path ""))
+    (let advance (lambda ((a String) (b String) (c String)) Unit
+      (walk a b c saved)))
+    (if (string-equal cols "")
+      (if (string-equal x "") (unit)
+        (begin
+          (let rest (string-tail x))
+          (invoke advance y rest (read-file path))))
+      (begin
+        (perform Visit.cell (string-concat x (string-concat "/" cols)))
+        (invoke advance x y (string-tail cols))))))
+
+(def main () ((path String)) Unit
+  (begin
+    (write-file (string-concat path "") (read-line))
+    (handle (walk (read-line) (read-line) "" path)
+      (Visit.cell (label k)
+        (begin
+          (print (string-concat label ""))
+          (resume k (unit))
+          (eprint label))))))

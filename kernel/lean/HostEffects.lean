@@ -530,8 +530,8 @@ theorem eprint_streams (d : Devices) (s : String) :
 
 theorem read_after_write (d : Devices) (p s : String) (canWrite : writable d p = true) :
     (service (.readFile p) (service (.writeFile p s) d).2).1 = .ok s := by
-  simp [service, canWrite, deviceWrite, decode_bytes]
-  rfl
+  simp [service, canWrite, deviceWrite]
+  exact decode_bytes s
 
 /-- A round trip also preserves data with no UTF-8 representation. -/
 theorem binary_read_after_write (d : Devices) (p : String) (payload : Bytes)

@@ -33,15 +33,16 @@ def signedLiteral (s : String) : Option Int64 := do
   guard (s.startsWith "-" || s.startsWith "+")
   signedDecimal s
 
-private def lex (portable : Bool) : Nat → List Char → Nat → Except String (List (Nat × Token))
+private def lex (portable : Bool) (extraAtom : String → Bool) :
+    Nat → List Char → Nat → Except String (List (Nat × Token))
   | _, [], _ => pure []
   | 0, _::_, _ => throw "reader fuel exhausted"
   | fuel+1, c::cs, pos => do
-    if space c then return ← lex portable fuel cs (pos+1)
+    if space c then return ← lex portable extraAtom fuel cs (pos+1)
     if c == ';' then
       let comment := cs.takeWhile (· != '\n')
       unless comment.all (·.toNat < 128) do throw "non-ASCII comment"
-      return ← lex portable fuel (cs.drop comment.length) (pos+1+comment.length)
+      return ← lex portable extraAtom fuel (cs.drop comment.length) (pos+1+comment.length)
     let token ← match c with
       | '(' => pure (.start,cs,pos+1)
       | ')' => pure (.stop,cs,pos+1)
@@ -55,12 +56,13 @@ private def lex (portable : Bool) : Nat → List Char → Nat → Except String 
         unless word.all (·.toNat < 128) &&
           (Risp.LastUse.Front.identifier s || s == "#t" || s == "#f" ||
             (Risp.LastUse.Front.numeral s).any (· < 2^32) || (signedLiteral s).isSome ||
-            (portable && (signedDecimal s).isSome)) do throw s!"invalid atom {s}"
+            (portable && (signedDecimal s).isSome) || extraAtom s) do throw s!"invalid atom {s}"
         pure (.atom s,cs.drop (word.length-1),pos+word.length)
     let (value,tail,offset) := token
-    return (pos,value) :: (← lex portable fuel tail offset)
+    return (pos,value) :: (← lex portable extraAtom fuel tail offset)
 
-def readString (src : String) (sourceFile := false) : Except String (List Tree) := do
+def readStringWith (src : String) (sourceFile : Bool) (extraAtom : String → Bool) :
+    Except String (List Tree) := do
   let all := src.toList
   -- The script loader ignores a leading shebang. Keep subsequent byte sites,
   -- including when the interpreter path itself contains non-ASCII characters.
@@ -69,7 +71,7 @@ def readString (src : String) (sourceFile := false) : Except String (List Tree) 
       let first := all.takeWhile (· != '\n')
       (all.drop first.length, (String.ofList first).utf8ByteSize)
     | _, _ => (all,0)
-  let tokens ← lex (!sourceFile) chars.length chars start
+  let tokens ← lex (!sourceFile) extraAtom chars.length chars start
   let mut stack : List (Nat × List Tree) := []
   let mut current := []
   for (off,token) in tokens do
@@ -86,6 +88,9 @@ def readString (src : String) (sourceFile := false) : Except String (List Tree) 
       current := .group current.reverse start :: parent
   unless stack.isEmpty do throw "unclosed list"
   return current.reverse
+
+def readString (src : String) (sourceFile := false) : Except String (List Tree) :=
+  readStringWith src sourceFile (fun _ => false)
 
 def read (bytes : ByteArray) : Except String (List Tree) := do
   let some src := String.fromUTF8? bytes | throw "invalid UTF-8"

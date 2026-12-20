@@ -1,0 +1,50 @@
+
+// Handler frames belong to one invocation. A clause executes outside its
+// matching handle, so even a request for the same operation can delegate.
+struct ControlRun<'a> {
+    io: &'a mut dyn HostIo,
+    next: u64,
+    active: Option<std::rc::Rc<HandlerFrame>>,
+}
+
+impl<'a> ControlRun<'a> {
+    fn new(io: &'a mut dyn HostIo) -> Self {
+        Self { io, next: 0, active: None }
+    }
+
+    fn handle<T>(
+        &mut self,
+        mut frame: HandlerFrame,
+        body: impl FnOnce(&mut Self) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let outer = self.active.take();
+        frame.outer = outer.clone();
+        self.active = Some(std::rc::Rc::new(frame));
+        let result = body(self);
+        self.active = outer;
+        result
+    }
+
+    fn perform<H, T>(
+        &mut self,
+        name: &str,
+        lookup: impl Fn(&HandlerFrame) -> Option<H>,
+        clause: impl FnOnce(H, Continuation<T, T>, &mut Self) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut cursor = self.active.as_deref();
+        while let Some(frame) = cursor {
+            if let Some(handler) = lookup(frame) {
+                let outer = frame.outer.clone();
+                // Tail-only resumption returns a reply to the suspended Rust
+                // call. Reinstall the entire stack before that call continues.
+                let k = Continuation::new(|value, _| Ok(value), self)?;
+                let suspended = std::mem::replace(&mut self.active, outer);
+                let result = clause(handler, k, self);
+                self.active = suspended;
+                return result;
+            }
+            cursor = frame.outer.as_deref();
+        }
+        Err(std::io::Error::other(format!("unhandled operation {name}")))
+    }
+}

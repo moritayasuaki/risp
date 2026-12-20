@@ -1,0 +1,37 @@
+;; A reply is not the result of resume. The protected code turns it into text.
+(effect Question (ask () U32))
+
+(def test-reply-and-answer-have-different-types () () Bool
+  (string-equal
+    (handle (format-u32 (add 1 (perform Question.ask)))
+      (Question.ask (k) (string-concat "answer " (resume k 41))))
+    "answer 42"))
+
+(effect Wrap (tag (String) Unit))
+
+(def test-answer-order () () Bool
+  (string-equal
+    (handle
+      (begin (perform Wrap.tag "A") (perform Wrap.tag "B") "C")
+      (Wrap.tag (tag k) (string-concat (resume k (unit)) tag)))
+    "CBA"))
+
+;; string-concat inspects its operands. The first use must not move text.
+(effect Echo (send (String) String))
+
+(def test-inspected-operand-survives-resume () () Bool
+  (string-equal
+    (handle (perform Echo.send "hi")
+      (Echo.send (text k) (string-concat text (resume k text))))
+    "hihi"))
+
+(effect Transform (get ((Fn (String) String)) (Fn (String) String)))
+
+(def test-callback-captures-its-argument () () Bool
+  (string-equal
+    (invoke
+      (handle (perform Transform.get (lambda ((s String)) String (string-concat s "!")))
+        (Transform.get (f k)
+          (resume k (lambda ((s String)) String (invoke f (string-concat "hi " s))))))
+      "Risp")
+    "hi Risp!"))

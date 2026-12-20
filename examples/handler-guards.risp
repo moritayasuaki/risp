@@ -1,0 +1,14 @@
+;; Read two labels. If only the backup is present, swap it into first place.
+;; The recursive call starts with a label already known to be nonempty.
+(effect Form (read (String) String))
+
+(def show () ((first String) (backup String)) Unit
+  (if (string-equal first "")
+    (if (string-equal backup "") (eprint "missing label")
+      (show backup first))
+    (print first)))
+
+(def main () () Unit
+  (handle (show (perform Form.read "first") (perform Form.read "backup"))
+    (Form.read (label k)
+      (begin (resume k (read-line)) (eprint label)))))

@@ -55,6 +55,11 @@ fn expr(e: &Expr) -> String {
         ExprNode::Place(p, false) if p.fields.is_empty() => format!("(.move {})", p.root),
         ExprNode::Place(p, _) => access(p.root),
         ExprNode::Load(id) => access(*id),
+        // Include the pure capture set in the neutral part of the linear
+        // obligation. The action body has its own declaration in the image.
+        ExprNode::Primitive(op, args) if op == "@after" => {
+            format!("(.block false {} {})", expr(&args[1]), expr(&args[0]))
+        }
         ExprNode::Primitive(_, args) => {
             format!("(.bundle .atom {})", bundle(args.iter().map(expr)))
         }

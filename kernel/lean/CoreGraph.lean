@@ -222,7 +222,10 @@ private def typedEvent (limit : Nat) : (ev : Event Nat) → validEvent limit ev 
   | .dispatch gs,h => .dispatch (boundedList limit gs h)
 
 private theorem typedEvent_erase (limit : Nat) (e : Event Nat) (h : validEvent limit e) :
-    rawEvent (typedEvent limit e h) = e := by cases e <;> simp [rawEvent,typedEvent,boundedList_erase]
+    rawEvent (typedEvent limit e h) = e := by
+  cases e with
+  | dispatch gs => exact congrArg Event.dispatch (boundedList_erase limit gs h)
+  | _ => rfl
 
 /-- Materialization changes only the index types of nodes and loan identities. -/
 structure Matches (entry : Nat) (b : Builder) (t : Tables) : Prop where

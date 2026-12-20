@@ -1,0 +1,15 @@
+;; Pass a writer through the operation and decorate it before replying.
+;; On success the caller has finished writing when the final message runs.
+(effect Decorate
+  (wrap ((Fn (String) Unit)) (Fn (String) Unit)))
+
+(def main () ((path String)) Unit
+  (handle
+    (invoke (perform Decorate.wrap
+              (lambda ((text String)) Unit (write-file path text)))
+            (read-line))
+    (Decorate.wrap (emit k)
+      (begin
+        (resume k (lambda ((text String)) Unit
+                    (invoke emit (string-concat "got " text))))
+        (eprint "saved")))))

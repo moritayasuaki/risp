@@ -1,0 +1,17 @@
+;; Echo three lines. Each successful read resumes a single operation.
+;; The deferred labels count up as the calls return.
+(effect Input (next (String) String))
+
+(def copy-lines () ((n U32)) Unit
+  (if (is-zero n) (unit)
+    (begin
+      (print (perform Input.next (format-u32 n)))
+      (copy-lines (add n 4294967295)))))
+
+(def copy () ((count U32)) Unit
+  (handle (copy-lines count)
+    (Input.next (label k)
+      (begin (resume k (read-line)) (eprint label)))))
+
+(def main () () Unit
+  (copy 3))

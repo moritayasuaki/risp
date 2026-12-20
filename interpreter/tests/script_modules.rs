@@ -528,3 +528,37 @@ fn tasks_runs_only_the_current_projects_script_and_forwards_arguments() {
         .unwrap();
     assert!(String::from_utf8_lossy(&from_child.stderr).contains("no tasks.risp"));
 }
+
+#[test]
+fn effects_cross_import_aliases_and_distinct_families_remain_separate() {
+    let p = Project::new();
+    p.file(
+        "producer.risp",
+        r#"(export Log send)
+        (effect Log (log (String) Unit))
+        (def send () () Unit (perform Log.log "module"))"#,
+    );
+    p.file(
+        "script.risp",
+        r#"
+        (import "producer.risp" (Log as Remote) send)
+        (effect Log (log (String) Unit))
+        (def main () () Unit
+          (handle (begin (drop (send)) (perform Log.log "here"))
+            (Remote.log (s k) (begin (print s) (resume k (unit))))
+            (Log.log (s k) (begin (print (string-concat "local " s)) (resume k (unit))))))"#,
+    );
+    let expected = "module\nlocal here\n";
+    assert_eq!(success(p.cli(&["script.risp"])), expected);
+    assert_eq!(
+        success(native(&p.native("script.risp"), &p.0, &[])),
+        expected
+    );
+    p.file(
+        "missing.risp",
+        r#"
+        (import "producer.risp" send)
+        (def main () () Unit (handle (send) (Log.log (s k) (resume k (unit)))))"#,
+    );
+    assert!(!p.cli(&["check", "missing.risp"]).status.success());
+}

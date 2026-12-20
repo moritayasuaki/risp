@@ -144,8 +144,11 @@ struct Body<'a> {
     formats: bool,
     collections: bool,
     closures: bool,
+    captures_callback_env: bool,
     continuations: bool,
+    deferred: bool,
     io: BTreeSet<HostEffect>,
+    requests: BTreeSet<&'a str>,
     indirect: bool,
     calls: BTreeSet<&'a str>,
     pointers: BTreeSet<&'a str>,
@@ -180,7 +183,26 @@ impl<'a> Body<'a> {
         self.include_type(&expr.ty);
         match &expr.node {
             ExprNode::Primitive(op, args) => {
-                if crate::ListOp::from_name(op).is_some_and(crate::ListOp::has_callback) {
+                if let Some(key) = op.strip_prefix("@perform:") {
+                    self.requests.insert(key);
+                }
+                if op.starts_with("@perform:") || op.starts_with("@handle:") {
+                    self.continuations = true;
+                    self.closures = true;
+                    if op.starts_with("@handle:") {
+                        for clause in &args[..args.len() - 1] {
+                            if let ExprNode::Function(name, _) | ExprNode::Closure(name, _) =
+                                &clause.node
+                            {
+                                self.calls.insert(name);
+                            }
+                        }
+                    }
+                }
+                self.deferred |= op == "@after";
+                if op == "@after"
+                    || crate::ListOp::from_name(op).is_some_and(crate::ListOp::has_callback)
+                {
                     if let Some(Expr {
                         node: ExprNode::Function(name, _) | ExprNode::Closure(name, _),
                         ..
@@ -241,6 +263,7 @@ impl<'a> Body<'a> {
             }
             ExprNode::Closure(name, saved) => {
                 self.closures = true;
+                self.captures_callback_env |= !saved.is_empty() && !expr.ty.takes_continuation();
                 self.pointers.insert(name);
                 for value in saved {
                     self.visit(value)
@@ -284,9 +307,13 @@ pub(crate) struct Effects {
     pub(crate) formats: bool,
     pub(crate) numeric: bool,
     pub(crate) closures: bool,
+    pub(crate) indirect_closures: bool,
     pub(crate) continuations: bool,
+    pub(crate) deferred: bool,
     pub(crate) collections: bool,
     pub(crate) rows: BTreeMap<String, BTreeSet<HostEffect>>,
+    /// Closed call-graph bound before eliminating handled operations.
+    pub(crate) requests: BTreeMap<String, BTreeSet<String>>,
     pub(crate) callers: BTreeMap<String, Vec<String>>,
     pub(crate) address_users: BTreeMap<String, Vec<String>>,
     pub(crate) schemes: std::sync::OnceLock<BTreeMap<String, Vec<crate::EffectScheme>>>,
@@ -321,12 +348,20 @@ impl Effects {
                 || v.locals.iter().any(|(_, t, _)| t.contains_json())
         });
         let mut closures = false;
+        let mut captures_callback_env = false;
         let mut continuations = false;
+        let mut deferred = false;
         let mut libraries = BTreeSet::new();
         let mut indirect = Vec::new();
         let mut address_users = BTreeMap::<String, Vec<String>>::new();
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Request<'a> {
+            Host(HostEffect),
+            Custom(&'a str),
+        }
         let mut pending = Vec::new();
         let mut rows = BTreeMap::new();
+        let mut requests = BTreeMap::<String, BTreeSet<String>>::new();
         for (name, function) in functions {
             let mut body = Body::default();
             body.visit(&function.body);
@@ -350,6 +385,8 @@ impl Effects {
                     .iter()
                     .any(|p| p.ty.contains_collection());
             closures |= body.closures;
+            captures_callback_env |= body.captures_callback_env;
+            deferred |= body.deferred;
             continuations |= body.continuations
                 || function
                     .signature
@@ -364,7 +401,16 @@ impl Effects {
                     .params
                     .iter()
                     .any(|p| p.ty.contains_string());
-            pending.extend(body.io.into_iter().map(|op| (name.as_str(), op)));
+            pending.extend(
+                body.io
+                    .into_iter()
+                    .map(|op| (name.as_str(), Request::Host(op))),
+            );
+            pending.extend(
+                body.requests
+                    .into_iter()
+                    .map(|op| (name.as_str(), Request::Custom(op))),
+            );
             rows.insert(name.clone(), BTreeSet::new());
             if body.indirect {
                 indirect.push(name.as_str());
@@ -386,7 +432,14 @@ impl Effects {
         // All indirect call sites share the closed module's address-taken set.
         let mut indirect_effects = BTreeSet::new();
         while let Some((name, op)) = pending.pop() {
-            if !rows.get_mut(name).expect("known function").insert(op) {
+            let fresh = match op {
+                Request::Host(effect) => rows.get_mut(name).expect("known function").insert(effect),
+                Request::Custom(key) => requests
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(key.to_owned()),
+            };
+            if !fresh {
                 continue;
             }
             if address_users.contains_key(name) && indirect_effects.insert(op) {
@@ -402,9 +455,12 @@ impl Effects {
             numeric,
             collections,
             closures,
+            indirect_closures: captures_callback_env && !indirect.is_empty(),
             continuations,
+            deferred,
             formats,
             rows,
+            requests,
             callers,
             address_users,
             schemes: Default::default(),

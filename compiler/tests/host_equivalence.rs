@@ -7,6 +7,238 @@ use std::{env, fs, process::Command};
 include!("support/scripted_host.rs");
 
 #[test]
+fn body_and_post_failures_skip_only_the_outstanding_actions() {
+    let module = prepare(
+        r#"(effect Visit (enter (String) Unit))
+           (def run () ((body String) (post String)) U32
+             (handle
+               (begin (perform Visit.enter "first")
+                      (perform Visit.enter post)
+                      (write-file body "body")
+                      40)
+               (Visit.enter (path k)
+                 (begin (let n (resume k (unit)))
+                        (write-file path (format-u32 n))
+                        (add n 1)))))"#,
+    )
+    .unwrap();
+    for (body, post, completed) in [
+        ("body", "second", 2),
+        ("body", "damaged", 1),
+        ("damaged", "second", 0),
+    ] {
+        let mut host = ScriptedHost::new();
+        let result = module.invoke_with_host(
+            "run",
+            &[],
+            vec![
+                risp_kernel::Value::String(body.into()),
+                risp_kernel::Value::String(post.into()),
+            ],
+            None,
+            &mut host,
+        );
+        let mut events = vec![
+            "Create(0)".into(),
+            "Resume(0)".into(),
+            "Create(1)".into(),
+            "Resume(1)".into(),
+            format!(r#"write-file "{body}" "body""#),
+        ];
+        if completed >= 1 {
+            events.push(format!(r#"write-file "{post}" "40""#));
+        }
+        let assertion = if completed == 2 {
+            events.push(r#"write-file "first" "41""#.into());
+            assert_eq!(result.unwrap(), risp_kernel::Value::U32(42));
+            assert_eq!(host.files["first"], b"41");
+            "assert_eq!(result.unwrap(), 42);"
+        } else {
+            assert_eq!(result.unwrap_err().kind, Kind::HostError);
+            assert!(!host.files.contains_key("first"));
+            assert_eq!(
+                host.files["damaged"],
+                if completed == 1 { b"40" } else { b"bo" }
+            );
+            "assert!(result.is_err());"
+        };
+        assert_eq!(
+            host.events.iter().map(|(op, _)| op).collect::<Vec<_>>(),
+            events.iter().collect::<Vec<_>>()
+        );
+        let invoke = format!(
+            r#"let mut h = ScriptedHost::new();
+               let result = super::g0("{body}".into(), "{post}".into(), &mut super::ControlRun::new(&mut h));
+               {assertion}"#
+        );
+        compare_native_host("deep-handler", &module, &invoke, &host);
+    }
+}
+
+#[test]
+fn a_callback_round_trip_preserves_input_captures_and_file_effects() {
+    let module = prepare(
+        r#"(effect Decorate (wrap ((Fn (String) Unit)) (Fn (String) Unit)))
+           (def run () ((path String)) Unit
+             (handle
+               (invoke (perform Decorate.wrap (lambda ((s String)) Unit (write-file path s))) (read-line))
+               (Decorate.wrap (emit k)
+                 (begin
+                   (resume k (lambda ((s String)) Unit (invoke emit (string-concat "got " s))))
+                   (eprint "saved")))))"#,
+    )
+    .unwrap();
+    let mut host = ScriptedHost::new();
+    module
+        .invoke_with_host(
+            "run",
+            &[],
+            vec![risp_kernel::Value::String("log".into())],
+            None,
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.files["log"], b"got hello");
+    assert_eq!(
+        host.events
+            .iter()
+            .map(|(op, _)| op.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Create(0)",
+            "Resume(0)",
+            "read-line",
+            r#"write-file "log" "got hello""#,
+            r#"eprint "saved""#,
+        ]
+    );
+    compare_native_host(
+        "callback-round-trip",
+        &module,
+        r#"let mut h = ScriptedHost::new();
+           super::g0("log".into(), &mut super::ControlRun::new(&mut h)).unwrap();"#,
+        &host,
+    );
+}
+
+#[test]
+fn handler_calls_share_captures_and_resume_in_order_until_a_host_failure() {
+    let module = prepare(
+        r#"(effect Store
+             (ask () String)
+             (put (String String) Unit))
+           (def run () ((prefix String) (path String)) U32
+             (handle
+               (begin
+                 (perform Store.put "first" (perform Store.ask))
+                 (invoke (fn-val work) path))
+               (Store.ask (k) (deliver (read-line) k))
+               (Store.put (dest text k)
+                 (begin (write-file dest (string-concat prefix text)) (resume k (unit))))))
+           (def deliver () ((text String) (k (Cont String String))) String (resume k text))
+           (def work () ((path String)) U32
+             (begin (perform Store.put path (perform Store.ask)) 42))"#,
+    )
+    .unwrap();
+    for path in ["second", "damaged"] {
+        let mut host = ScriptedHost::new();
+        let result = module.invoke_with_host(
+            "run",
+            &[],
+            vec![
+                risp_kernel::Value::String("> ".into()),
+                risp_kernel::Value::String(path.into()),
+            ],
+            None,
+            &mut host,
+        );
+        let mut events = vec![
+            "Create(0)".into(),
+            "read-line".into(),
+            "Resume(0)".into(),
+            "Create(1)".into(),
+            r#"write-file "first" "> hello""#.into(),
+            "Resume(1)".into(),
+            "Create(2)".into(),
+            "read-line".into(),
+            "Resume(2)".into(),
+            "Create(3)".into(),
+            format!(r#"write-file "{path}" "> saved text""#),
+        ];
+        assert_eq!(host.files["first"], b"> hello");
+        let check = if path == "second" {
+            events.push("Resume(3)".into());
+            assert_eq!(result.unwrap(), risp_kernel::Value::U32(42));
+            assert_eq!(host.files[path], b"> saved text");
+            "assert_eq!(result.unwrap(), 42);"
+        } else {
+            assert_eq!(result.unwrap_err().kind, Kind::HostError);
+            assert_eq!(host.files[path], b"> ");
+            "assert!(result.is_err());"
+        };
+        assert_eq!(
+            host.events.iter().map(|(op, _)| op).collect::<Vec<_>>(),
+            events.iter().collect::<Vec<_>>()
+        );
+        let invoke = format!(
+            r#"let mut h = ScriptedHost::new();
+               let result = super::g0("> ".into(), "{path}".into(), &mut super::ControlRun::new(&mut h));
+               {check}"#
+        );
+        compare_native_host("handler-host", &module, &invoke, &host);
+    }
+}
+
+#[test]
+fn nested_handlers_delegate_to_the_outer_scope_and_reinstall_after_resume() {
+    let module = prepare(
+        r#"(effect Log (log (String) Unit))
+           (def run () () Unit
+             (handle
+               (begin
+                 (handle
+                   (begin (drop (say "one")) (say "two"))
+                   (Log.log (text k)
+                     (begin (drop (say (string-concat "> " text))) (resume k (unit)))))
+                 (say "done"))
+               (Log.log (text k) (begin (print text) (resume k (unit))))))
+           (def say () ((text String)) Unit (perform Log.log text))"#,
+    )
+    .unwrap();
+    let mut host = ScriptedHost::new();
+    module
+        .invoke_with_host("run", &[], vec![], None, &mut host)
+        .unwrap();
+    assert_eq!(
+        host.events
+            .iter()
+            .map(|(op, _)| op.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Create(0)",
+            "Create(1)",
+            r#"print "> one""#,
+            "Resume(1)",
+            "Resume(0)",
+            "Create(2)",
+            "Create(3)",
+            r#"print "> two""#,
+            "Resume(3)",
+            "Resume(2)",
+            "Create(4)",
+            r#"print "done""#,
+            "Resume(4)"
+        ]
+    );
+    compare_native_host(
+        "handler-scopes",
+        &module,
+        "let mut h = ScriptedHost::new(); super::g0(&mut super::ControlRun::new(&mut h)).unwrap();",
+        &host,
+    );
+}
+
+#[test]
 fn continuations_interleave_resumptions_and_io_in_both_engines() {
     let source = r#"(def run () () Unit
       (begin (drop (work "first")) (work "second")))

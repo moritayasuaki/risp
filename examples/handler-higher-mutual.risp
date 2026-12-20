@@ -1,0 +1,24 @@
+;; Two workers pass a writer back and forth. The callback keeps the path
+;; and receives the text only when a worker reaches the end of the relay.
+(effect Relay (pass (String) Unit))
+
+(def send () ((n U32) (save (Fn (String) Unit))) Unit
+  (if (is-zero n)
+    (invoke save (read-line))
+    (begin
+      (perform Relay.pass "send")
+      (receive (add n 4294967295) save))))
+
+(def receive () ((n U32) (save (Fn (String) Unit))) Unit
+  (if (is-zero n)
+    (invoke save (read-line))
+    (begin
+      (perform Relay.pass "receive")
+      (send (add n 4294967295) save))))
+
+(def main () ((path String)) Unit
+  (handle
+    (send 3 (lambda ((text String)) Unit
+      (begin (perform Relay.pass "save") (write-file path text))))
+    (Relay.pass (label k)
+      (begin (resume k (unit)) (eprint label)))))

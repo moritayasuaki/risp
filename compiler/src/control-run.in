@@ -1,0 +1,12 @@
+
+// One context per top-level invocation, shared by ordinary calls, callbacks and resumes.
+struct ControlRun<'a> {
+    io: &'a mut dyn HostIo,
+    next: u64,
+}
+
+impl<'a> ControlRun<'a> {
+    fn new(io: &'a mut dyn HostIo) -> Self {
+        Self { io, next: 0 }
+    }
+}

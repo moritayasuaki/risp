@@ -149,6 +149,164 @@ lake build IOExamples
 
 The greeting writes `Hello, world!` and one LF. Echo writes `first`, a blank line and `last`, each followed by LF. Its proof covers every finite sequence of successful line reads ending in EOF. It accounts for each input request, each printed line, and the final EOF poll. [Risp source](text-io.risp) · [Example proofs](IOExamples.lean)
 
+## Choose an effect handler
+
+[handlers.risp](handlers.risp) separates a request to log a message from the decision to print it, save it or discard it. Inspect the rows and try the console and quiet versions.
+
+```sh
+risp effects examples/handlers.risp greet
+risp effects examples/handlers.risp console
+risp run examples/handlers.risp console
+risp run examples/handlers.risp quiet
+printf 'Ada\n' | risp examples/handlers.risp
+risp test examples/tests/handlers.risp
+```
+
+The rows are `(Log)` and `(print)`. The console prints `Hello, world!` and the quiet version produces no output. The final script handles two requests, reading a name and printing `Hello, Ada`. [Handler scope, linearity and proofs](../spec/risp-host-io.md#custom-effect-handlers)
+
+### Inspect the answer after resuming
+
+[resume.risp](resume.risp) supplies Unit to each request. The handler uses the final U32 answer, prints the request label and adds one. The body finishes first, followed by the second clause and then the first. [handler-callbacks.risp](handler-callbacks.risp) passes a function to an operation and gets a closure back.
+
+```sh
+risp examples/resume.risp                                     # body, second, first, 42
+risp effects examples/handler-callbacks.risp logger            # ()
+risp effects examples/handler-callbacks.risp logger --stage 1  # (print)
+risp build examples/handler-callbacks.risp -o target/logger
+target/logger                                                # info: ready
+risp test examples/tests/resume.risp
+```
+
+### Trace a callback and the code after resume
+
+In [handler-round-trip.risp](handler-round-trip.risp), a handler receives a writer and resumes with a callback that adds `got ` to each message. The callback writes to the original path. The handler prints `saved` to stderr only after the write succeeds.
+
+```sh
+lake build handlerCheck
+src=examples/handler-round-trip.risp
+risp emit "$src" > target/round-trip.rs
+.lake/build/bin/handlerCheck trace "$src" target/round-trip.rs main --arg log --input hello
+```
+
+The [Lean validator](../tools/verify/artifact/README.md#handler-translation-validation) runs this trace on a virtual filesystem. Add `--partial-write 1 2 --state` to keep just the first two bytes of `got hello` and see why the final message is skipped.
+
+### Nest handlers and repeat a request
+
+[handler-nested.risp](handler-nested.risp) installs two loggers around an audit handler. The closest logger handles the request. After resuming, it passes the message to the outer logger.
+
+[handler-recursive.risp](handler-recursive.risp) counts down from three. Each request resumes immediately and leaves a message to print after the rest of the body finishes. The last request finishes first.
+
+```sh
+risp examples/handler-nested.risp
+risp examples/handler-recursive.risp
+lake build handlerCheck
+src=examples/handler-recursive.risp
+risp emit "$src" > target/handler-recursive.rs
+.lake/build/bin/handlerCheck trace "$src" target/handler-recursive.rs main
+```
+
+Look for three distinct `Create` and `Resume` pairs followed by `body` on stdout and `1`, `2`, `3` on stderr. Add `--partial-write 0 2 --state` to the trace command to simulate a failed write of `body`. Only `bo` reaches stdout and stderr stays empty.
+
+### Follow recursive calls through a handler
+
+In [handler-tree.risp](handler-tree.risp), each branch adds the results of two recursive calls. Its handler logs the depth after both return. In [handler-mutual.risp](handler-mutual.risp), `ping` and `pong` call each other and send requests to one outer logger.
+
+```sh
+lake build handlerCheck
+check=.lake/build/bin/handlerCheck
+src=examples/handler-tree.risp
+target/debug/risp emit "$src" > target/tree.rs
+"$check" trace "$src" target/tree.rs tree --arg 2 --result
+
+src=examples/handler-mutual.risp
+target/debug/risp emit "$src" > target/mutual.rs
+"$check" effects "$src" main
+"$check" trace "$src" target/mutual.rs main --arg log --input "$(printf 'write\nhello')" --state
+```
+
+The tree returns `4` after logging `1`, `1`, `2`. The second program writes `hello` to the virtual file `log`, then logs `pong`, `ping`, `pong`, `ping`. Try adding `--partial-write 2 2` to keep only `he` and skip all four logs. With `--depth 3` instead, the preview stops at `cutoff` before it reaches the file. [Trace options and proof scope](../tools/verify/artifact/README.md#trace-general-recursion)
+
+### Pass a callback through recursive handlers
+
+[handler-higher.risp](handler-higher.risp) passes a named callback to a recursive worker. Three calls to `(invoke visit ...)` send requests to the same handler. It prints `done` at the base case and logs `1`, `2`, `3` as the clauses finish.
+
+[handler-higher-mutual.risp](handler-higher-mutual.risp) passes a closure between `send` and `receive`. It remembers the file path and takes the text as its argument. Preview the write on a virtual filesystem with the [Lean checker](../tools/verify/artifact/README.md#trace-higher-order-recursion).
+
+```sh
+lake build handlerCheck
+src=examples/handler-higher-mutual.risp
+target/debug/risp emit "$src" > target/relay.rs
+.lake/build/bin/handlerCheck effects "$src" main
+.lake/build/bin/handlerCheck trace "$src" target/relay.rs main --arg log --input hello --state
+```
+
+The trace shows four `Create` and `Resume` pairs, a write of `hello` to `log` and the labels `save`, `send`, `receive`, `send` on stderr. Add `--partial-write 1 2` to see why the file contains only `he` and stderr stays empty on failure.
+
+## Pass callbacks through a handler
+
+In [handler-pipeline.risp](handler-pipeline.risp), each `Decorate.send` operation takes a number, a callback and a separator. Its handler resumes with a closure that adds a prefix and calls the previous callback. The other clause, `Decorate.line`, reads one line. The generic worker returns its original final argument, `"done"`.
+
+```sh
+src=examples/handler-pipeline.risp
+printf 'hello\n' | target/debug/risp "$src"
+lake build handlerCheck
+target/debug/risp emit "$src" > target/pipeline.rs
+.lake/build/bin/handlerCheck trace "$src" target/pipeline.rs main --input hello
+```
+
+The first line on stdout is `3-2-1-hello`. The suspended clauses then log `1`, `2`, `3` to stderr before `main` prints `done`. The trace shows four separate continuation IDs.
+
+| Try next | What to look for |
+| --- | --- |
+| [handler-multi.risp](handler-multi.risp) | Supply two lines. The read and echo clauses share a handler, and the echo logs appear in reverse order. |
+| [handler-generic.risp](handler-generic.risp) | One recursive definition handles both a String and a U32. [Check termination](../tools/verify/artifact/README.md#check-a-termination-bound). |
+| [handler-contexts.risp](handler-contexts.risp) | Both callbacks take a String. Each call to the recursive worker needs only its own handler. |
+
+## Check every possible input
+
+[handler-line-tail.risp](handler-line-tail.risp) prints each nonempty suffix, then logs the suffixes in reverse as the handlers return. [Check every input](../tools/verify/artifact/README.md#input-dependent-recursion) or run it directly.
+
+```sh
+printf '猫🌍\n' | risp examples/handler-line-tail.risp
+```
+
+The output on stdout is `猫🌍` then `🌍`. The two lines on stderr arrive in the opposite order. `(string-tail s)` removes one Unicode scalar and leaves an empty string unchanged. Test for empty input before recursing.
+
+[handler-indirect-tail.risp](handler-indirect-tail.risp) sends a shorter string through `(invoke f (string-tail s))`. Its callback passes that suffix unchanged to the next worker. [handler-closure-tail.risp](handler-closure-tail.risp) uses a lambda that captures a file path. [Verify both examples and trace their resumptions](../tools/verify/artifact/README.md#shortening-a-string-through-a-callback) on the virtual host. Running the closure example directly replaces the given file.
+
+[handler-lex.risp](handler-lex.risp) uses two strings as nested counters. Each time the outer string shrinks, the inner one can restart with a fresh line. [handler-lex-closure.risp](handler-lex-closure.risp) reverses the parameters in a closure and reloads the inner string from a captured path. [Check and trace both examples](../tools/verify/artifact/README.md#lexicographic-recursion) using a virtual file. Running the second example directly overwrites the supplied path.
+
+[handler-sct.risp](handler-sct.risp) invokes a callback with `y` and the tail of `x`. Two trips through the callback shorten both strings. [handler-sct-closure.risp](handler-sct-closure.risp) also scans a file after each swap. [Try size-change termination and trace both examples](../tools/verify/artifact/README.md#size-change-termination) using a virtual host. Running the closure directly overwrites the supplied path.
+
+[handler-antichain.risp](handler-antichain.risp) rotates four labels while consuming two strings through a callback. A signal changes which label survives. [Compare the two traces](../tools/verify/artifact/README.md#antichains-and-signals) and see how subsumption reduces the number of graphs needed for the proof.
+
+[handler-symbolic.risp](handler-symbolic.risp) sets four independent flags as it visits two strings. [Run with and without a signal](../tools/verify/artifact/README.md#symbolic-callbacks) to see how the callback resumes, prints and unwinds. The symbolic checker groups the possible flag changes when proving termination.
+
+[handler-correlated.risp](handler-correlated.risp) lights pairs of lamps through a callback. [Try the two signal schedules](../tools/verify/artifact/README.md#correlated-callbacks) and see how the termination checker keeps each pair together in a binary decision diagram.
+
+[handler-reordered.risp](handler-reordered.risp) passes all left lamps before the right lamps. [Compare both versions](../tools/verify/artifact/README.md#dynamic-variable-reordering) to see how the checker groups related decisions while keeping the same signal and resumption behavior.
+
+[handler-file-tail.risp](handler-file-tail.risp) reads a line, replaces the file at the supplied path, then visits the file contents using two mutually recursive functions. The [virtual host](../tools/verify/artifact/README.md#input-dependent-recursion) lets you inspect the writes without changing your files.
+
+[handler-descent.risp](handler-descent.risp) reads and prints one line per step. Its handler logs the labels in reverse order as the resumptions finish. [Check 300 steps and trace two](../tools/verify/artifact/README.md#check-a-termination-bound) without supplying a depth.
+
+[handler-inputs.risp](handler-inputs.risp) reads a prefix from a file and retries an empty name twice. The certificate covers every prefix and every sequence of lines for the given path. The checker needs no file or stdin.
+
+```sh
+lake build handlerCheck
+src=examples/handler-inputs.risp
+target/debug/risp emit "$src" > target/inputs.rs
+.lake/build/bin/handlerCheck terminates "$src" target/inputs.rs main --arg greeting
+```
+
+The checker derives a height of four. Add `--depth 3` to see why the final retry needs another call. To inspect exact file bytes and resumption order, [trace a write followed by a read](../tools/verify/artifact/README.md#arbitrary-lines-and-files) on the virtual host. Running [handler-file-input.risp](handler-file-input.risp) directly replaces the file at the supplied path.
+
+[handler-guards.risp](handler-guards.risp) reads two labels and swaps them if only the backup has text. The recursive call receives a first label already known to be nonempty. [Check the depth-3 proof and trace both resumptions](../tools/verify/artifact/README.md#string-comparisons).
+
+[handler-equations.risp](handler-equations.risp) doubles a drum cue if two copies spell `ドンドン`. [Prove it terminates for every cue](../tools/verify/artifact/README.md#repeated-strings-and-concatenation) and trace a failed write after the resumption.
+
+[handler-complete.risp](handler-complete.risp) requires one label to have two different endings before it can recurse. [Check the long prefix and trace the output](../tools/verify/artifact/README.md#complete-string-decision) at depth 2.
+
 ## Pass an I/O callback
 
 `destination` returns a function of type `(Fn (String) Unit)`. `send-line` reads the text and calls that function with `(invoke emit (read-line))`. The following command chooses the printing callback.

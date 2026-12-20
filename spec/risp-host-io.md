@@ -114,6 +114,146 @@ The factory’s creation row is `(eprint)`. Its invocation row is `(write-file)`
 
 To prove which argument supplies the filename and which supplies the contents, run `risp prove examples/factory-io.risp lf/writer-factory.lf`. Swapping `path` and `text` in the callback preserves both effect rows but makes this proof fail. [LF contract](../lf/writer-factory.lf) · [Lean proof](../lf/LFWriterFactory.lean)
 
+### Custom effect handlers
+
+An effect declaration names a family of typed requests. The producer asks for an operation by its qualified name. A caller chooses how to answer it.
+
+```lisp
+(effect Log (log (String) Unit))
+
+(def greet () () Unit
+  (perform Log.log "Hello, world!"))
+
+(def console () () Unit
+  (handle (greet)
+    (Log.log (message k)
+      (begin (print message) (resume k (unit))))))
+```
+
+Try [handlers.risp](../examples/handlers.risp) in the editor. Select `Log.log` and press F12 to jump to its signature. The Effects panel shows a different row for each caller.
+
+| Function | Inferred row | What happens |
+| --- | --- | --- |
+| `greet` | `(Log)` | Requests `Log.log` and needs a handler. |
+| `console` | `(print)` | Prints the message and resumes with Unit. |
+| `save` | `(write-file)` | Writes the message to the path captured by the handler. |
+| `quiet` | `()` | Resumes without doing I/O. |
+| `welcome` | `(Ask Log)` | Asks for a name and logs a greeting. |
+| `main` | `(print read-line)` | Handles both operations with stdin and stdout. |
+
+```sh
+risp effects examples/handlers.risp greet
+risp run examples/handlers.risp console
+printf 'Ada\n' | risp examples/handlers.risp
+risp build examples/handlers.risp -o target/handlers
+printf 'Ada\n' | target/handlers
+```
+
+Both versions of `main` print `Hello, Ada`. A definition with an open row is valid library code. Running `greet` directly raises an unhandled-effect error before the function starts. The same check runs when producing a standalone executable. The host still enforces its own permissions on every I/O request made inside a clause. A handler cannot intercept or authorize a built-in operation such as `write-file`.
+
+#### Scope and resumption
+
+Declare `(effect Family (op (ArgType ...) ReplyType) ...)` at module level. Types must be closed. Arguments and replies can include functions, closures and collections of callbacks. They cannot contain a `Cont`, even inside a function signature. Import or alias a family as a single name.
+
+In `(handle expression (Family.op (arg ... k) body) ...)`, the type of `expression` is the **answer** type. A request `(perform Family.op arg ...)` evaluates its arguments left to right, then selects the nearest matching clause. The clause receives the arguments and a fresh one-shot continuation `k`. Clause captures follow the rules for lambdas. Capturing an affine value moves it when the handler is installed.
+
+`(resume k reply)` supplies the operation's **reply** and continues the protected computation with all its handlers reinstalled. If the clause uses the result of `resume`, it gets the final **answer**, including any changes made by later requests. The clause must return that same answer type. For example, a request for a number can resume a computation that returns a string.
+
+```lisp
+(effect Question (ask () U32))
+(def explain () () String
+  (handle (format-u32 (add (perform Question.ask) 1))
+    (Question.ask (k)
+      (string-concat "answer " (resume k 41)))))
+```
+
+Here `perform` gives `41`, the protected expression produces `"42"`, and `explain` returns `"answer 42"`. In [resume.risp](../examples/resume.risp), two requests each add one to a final number. Run `risp examples/resume.risp` to see `body`, `second`, `first`, then `42` on separate lines.
+
+* Both parts of the clause run outside the matching group and any handlers nested inside it. They can delegate to an outer handler, including one for the same operation. A returned function uses the handlers active at invocation.
+* Each normal path must resume once or tail-forward the token to a checked CPS function. The checker rejects duplicates, escape, and normal exits that skip the token. A host failure can stop the computation at any point. Pending clauses are skipped on failure and completed writes remain visible.
+* A direct handler `resume` can be a strict operand, a statement, or the initializer in `(let answer (resume k reply))`. The checker splits the clause there. Earlier operands run before resumption. The rest is a closure from the answer type to itself, so it needs a concrete answer type and can carry only immutable owned captures. Keep borrows and mutable state on one side of the split. Put branching choices in tail position with a transfer in each arm, or bind the answer before branching.
+* Ordinary `Cont` functions and forwarding calls still require tail position. A continuation cannot be stored or resumed inside a nested lambda or loop. See the [scope tests](../examples/tests/handlers.risp) and [answer tests](../examples/tests/resume.risp).
+
+#### Passing callbacks through an operation
+
+[handler-callbacks.risp](../examples/handler-callbacks.risp) declares a request that takes a logging function and returns a decorated one.
+
+```lisp
+(effect Pipeline
+  (transform ((Fn (String) Unit)) (Fn (String) Unit)))
+```
+
+The handler returns a closure that remembers both the original function and a prefix. Returning it leaves the output untouched. Calling it prints the message.
+
+```sh
+risp effects examples/handler-callbacks.risp logger            # ()
+risp effects examples/handler-callbacks.risp logger --stage 1  # (print)
+risp examples/handler-callbacks.risp                           # info: ready
+```
+
+Effects follow the callback through the payload, the reply and any deferred clause code. A callback invoked in a clause sees the outer scope. The same callback invoked by the resumed body sees the reinstalled group. Unknown callback origins can produce a conservative row, particularly for a function that invokes a reply from an open request. Check the closed caller to see how its handler specializes the row.
+
+#### Effect rows through handlers
+
+Rows display family names and track the individual qualified operations internally. Handling `Store.get` leaves `Store.put` open. The checker removes the handled requests from the body's immediate row and adds the possible effects of the corresponding clauses. It preserves the rows of returned functions.
+
+```lisp
+(def silence () ((f (Fn () Unit))) Unit
+  (handle (invoke f)
+    (Log.log (message k) (resume k (unit)))))
+```
+
+The row of `silence` is `((without (row 0) Log.log))`. The mask applies when the actual callback is known. `(silence (fn-val greet))` is pure. Any direct I/O in the callback is still visible. If a callback is also called outside the handler, its unhandled operations remain in the union. Rows are upper bounds. Indirect calls, mutation involving callbacks and unknown callback arguments can retain extra effects and cause conservative entry rejection.
+
+#### Check a callback that writes a file
+
+[handler-round-trip.risp](../examples/handler-round-trip.risp) passes a writer into a request. The reply is a closure that prefixes the input with `got ` and calls that writer. The clause prints `saved` to stderr after resumption. Try the Lean checker on the emitted module to inspect behavior without writing a real file.
+
+```sh
+lake build handlerCheck
+src=examples/handler-round-trip.risp
+risp emit "$src" > target/round-trip.rs
+.lake/build/bin/handlerCheck trace "$src" target/round-trip.rs main --arg log --input hello
+```
+
+Add `--partial-write 1 2 --state` to stop the write after two bytes. The file contains `go` and stderr stays empty. [Proof guide](verification.md#user-defined-effect-handlers) · [Supported validator fragments](../tools/verify/artifact/README.md#handler-translation-validation) · [Interpreter, compiled Rust and Lean comparisons](../tools/verify/artifact/handler-traces.rs)
+
+#### Nest and repeat requests
+
+In [handler-nested.risp](../examples/handler-nested.risp), the middle logger handles a request through an intervening audit scope. It delegates the same operation from its suffix. This time the outer logger receives it. In [handler-recursive.risp](../examples/handler-recursive.risp), a recursive producer sends `3`, `2`, `1` to a single handler. Resumption schedules a distinct action for each request. Once the base case succeeds, those actions print `1`, `2`, `3` to stderr.
+
+Both examples have the row `(print eprint)`. For any accepted entry with only these effects, Lean proves that changing the virtual disk or input cannot affect the output given the same schedule, passive control hooks and matching initial output streams. Each run leaves its disk and input untouched. [Host comparison theorem](../compiler/lean/HandlerSimulation.lean) · [Run the examples](../tools/verify/artifact/README.md#follow-nested-requests-and-recursion)
+
+In [handler-mutual.risp](../examples/handler-mutual.risp), `ping` and `pong` can each reach the other's base case. The row of `main` includes both `print` and `write-file` even though only one occurs in a successful run. It also includes `read-line` for input and `eprint` for the logger. A failed write preserves the bytes already written and skips pending logs. [Trace the success and failure cases](../tools/verify/artifact/README.md#trace-general-recursion)
+
+#### Forward a callback through a call cycle
+
+In [handler-higher-mutual.risp](../examples/handler-higher-mutual.risp), the callback owns a path. Forwarding it from `send` to `receive` leaves the file untouched. At the base case `(invoke save (read-line))` reads the text, sends the last `Relay.pass` request and writes to that path. The handler in `main` discharges the request. Its deferred actions add `eprint` to the entry row, which is `(eprint read-line write-file)`.
+
+[handler-higher.risp](../examples/handler-higher.risp) passes a named function instead. Each invocation creates a fresh continuation for the request. The function can be called repeatedly while each continuation remains one-shot. [Compare the two traces](../tools/verify/artifact/README.md#trace-higher-order-recursion)
+
+### Typed operation replies
+
+A clause receives the operation arguments in declaration order followed by the continuation. The value passed to `resume` has the operation's result type. The value returned by `resume` has the type of the entire protected expression. In [the pipeline](../examples/handler-pipeline.risp), the first value is a callback and the second is a String.
+
+The [console example](../examples/handler-multi.risp) handles `read` and `echo` in a single frame. A request made by a clause itself, including while computing a reply or after resumption, goes to an enclosing handler. A request made by the resumed computation can use either clause in the restored frame.
+
+[The recursive worker](../examples/handler-contexts.risp) has two callers inside `main`. Passing `left` requires only `A.out`, and passing `right` requires only `B.out`. Once both operations are handled, the remaining host row is `(print eprint)`. The [validator guide](../tools/verify/artifact/README.md#supported-source-fragments) lists the supported types and conservative joins.
+
+### Termination with input
+
+For recursive groups, [`handlerCheck terminates`](../tools/verify/artifact/README.md#check-a-termination-bound) uses well-founded descent to certify termination across arbitrary replies from `read-line`, `read-file` and `signal-pending`. It first tries to derive a uniform height for the supplied arguments. In the [greeting example](../examples/handler-inputs.risp), each empty name consumes one retry. A limit of two retries permits three reads even when all three names are empty. A host that always returns an empty name can keep an unlimited retry loop running forever.
+
+When recursion depends on the length of a line or file, the checker can [infer a decreasing string argument](../tools/verify/artifact/README.md#input-dependent-recursion). The [suffix printer](../examples/handler-line-tail.risp) stops on empty text and recurses on `(string-tail s)` otherwise. Each step removes one Unicode scalar. It finishes for every line even though no single depth covers all lines. The same proof applies when [a callback receives the shorter string](../tools/verify/artifact/README.md#shortening-a-string-through-a-callback). When a signal chooses the callback, the checker verifies both possible targets.
+
+[Lexicographic recursion](../tools/verify/artifact/README.md#lexicographic-recursion) lets the inner argument reset to any line or file contents after an outer argument shrinks. The checker follows the selected order across calls even when a closure reverses the parameters and captures the file path.
+
+[Size-change termination](../tools/verify/artifact/README.md#size-change-termination) handles cycles where the shrinking value keeps moving between positions. [The swapping closure](../examples/handler-sct-closure.risp) scans a file after each swap. Its proof allows every read to return a different string. The checker follows the two outer strings through the swaps and checks that processing each file also terminates.
+
+The checker [remembers comparisons](../tools/verify/artifact/README.md#string-comparisons) on strings passed to another function or captured in a closure. Each subsequent read is independent, even at the same path. For example, writing a new value between two reads can change the answer.
+
+For each shared input and signal schedule, the [Lean proof](verification.md#termination-for-every-input) gives equal resumptions, outputs and file effects in both models. A read error can terminate a run early. The host must eventually answer each request.
+
 ### Linear continuations
 
 A named function or a reusable lambda can receive a final immutable parameter `(k (Cont A R))`. Its result type must be `R`. A caller supplies a fresh unary continuation literal or forwards its own continuation in a tail call. In this example either branch delivers a string to the caller.

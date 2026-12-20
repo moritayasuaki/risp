@@ -1,0 +1,20 @@
+;; Rotate two input strings and shorten one each turn. A pending signal
+;; keeps the outgoing label in the rotation. Otherwise replace it with "*".
+(effect Visit (tick (String) Unit))
+
+(def walk () ((x String) (y String) (a String) (b String) (c String) (d String)
+              (f (Fn (String String String String String String) Unit))) Unit
+  (if (string-equal x "") (unit)
+    (begin
+      (perform Visit.tick (string-concat x (string-concat "/" a)))
+      (if (signal-pending)
+        (invoke f y (string-tail x) b c d a)
+        (invoke f y (string-tail x) b c d "*")))))
+
+(def again () ((x String) (y String) (a String) (b String) (c String) (d String)) Unit
+  (walk x y a b c d (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) "a" "b" "c" "d" (fn-val again))
+    (Visit.tick (label k)
+      (begin (print (string-concat label "")) (resume k (unit)) (eprint label)))))

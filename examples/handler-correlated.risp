@@ -1,0 +1,39 @@
+;; Read two strings and one command per turn. Each switch turns on
+;; BOTH lamps in a pair. The display shows the alarm, then a, b and c.
+;; A signal lights the alarm instead of applying the current command.
+(effect Visit (tick (String) Unit))
+
+(def lamps () ((left U32) (right U32)) String
+  (string-concat (format-u32 left) (format-u32 right)))
+
+(def panel () ((p String) (q String)) String
+  (string-concat p (string-concat "-" q)))
+
+(def walk () ((x String) (y String) (on U32)
+              (s1 U32) (s2 U32) (a1 U32) (a2 U32) (b1 U32) (b2 U32) (c1 U32) (c2 U32)
+              (f (Fn (String String U32 U32 U32 U32 U32 U32 U32 U32 U32) Unit))) Unit
+  (if (string-equal x "") (unit)
+    (begin
+      (let rest (string-tail x))
+      (let left (panel (lamps s1 s2) (lamps a1 a2)))
+      (let right (panel (lamps b1 b2) (lamps c1 c2)))
+      (perform Visit.tick (string-concat x (string-concat "/" (panel left right))))
+      (let command (read-line))
+      (if (signal-pending)
+        (invoke f y rest on on on a1 a2 b1 b2 c1 c2)
+        (if (string-equal command "a")
+          (invoke f y rest on s1 s2 on on b1 b2 c1 c2)
+          (if (string-equal command "b")
+            (invoke f y rest on s1 s2 a1 a2 on on c1 c2)
+            (if (string-equal command "c")
+              (invoke f y rest on s1 s2 a1 a2 b1 b2 on on)
+              (invoke f y rest on s1 s2 a1 a2 b1 b2 c1 c2))))))))
+
+(def again () ((x String) (y String) (on U32)
+               (s1 U32) (s2 U32) (a1 U32) (a2 U32) (b1 U32) (b2 U32) (c1 U32) (c2 U32)) Unit
+  (walk x y on s1 s2 a1 a2 b1 b2 c1 c2 (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) 1 0 0 0 0 0 0 0 0 (fn-val again))
+    (Visit.tick (label k)
+      (begin (print (string-concat label "")) (resume k (unit)) (eprint label)))))

@@ -1,0 +1,25 @@
+;; Consume y, one character at a time. Whenever y runs out, shorten
+;; x before reading a fresh y of arbitrary length. The callback
+;; returns both strings to the worker unchanged.
+(effect Tick (step (String) Unit))
+
+(def walk () ((x String) (y String) (f (Fn (String String) Unit))) Unit
+  (if (string-equal y "")
+    (if (string-equal x "") (unit)
+      (begin
+        (perform Tick.step (string-concat x ""))
+        (invoke f (string-tail x) (read-line))))
+    (begin
+      (perform Tick.step (string-concat y ""))
+      (invoke f x (string-tail y)))))
+
+(def again () ((x String) (y String)) Unit
+  (walk x y (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) (fn-val again))
+    (Tick.step (suffix k)
+      (begin
+        (print (string-concat suffix ""))
+        (resume k (unit))
+        (eprint suffix)))))

@@ -1,0 +1,31 @@
+;; Choose where to send an event without changing the producer.
+(effect Log (log (String) Unit))
+
+(def greet () () Unit
+  (perform Log.log "Hello, world!"))
+
+(def console () () Unit
+  (handle (greet)
+    (Log.log (message k)
+      (begin (print message) (resume k (unit))))))
+
+(def save () ((path String)) Unit
+  (handle (greet)
+    (Log.log (message k)
+      (begin (write-file path message) (resume k (unit))))))
+
+(def quiet () () Unit
+  (handle (greet)
+    (Log.log (message k) (resume k (unit)))))
+
+;; The expression around perform consumes the handler's answer.
+(effect Ask (name () String))
+
+(def welcome () () Unit
+  (perform Log.log (string-concat "Hello, " (perform Ask.name))))
+
+(def main () () Unit
+  (handle (welcome)
+    (Ask.name (k) (resume k (read-line)))
+    (Log.log (message k)
+      (begin (print message) (resume k (unit))))))

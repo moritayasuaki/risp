@@ -1,0 +1,20 @@
+;; An operation replies with Unit. Resuming it yields the final U32 answer.
+(effect Visit (enter (String) Unit))
+
+(def work () () U32
+  (begin
+    (perform Visit.enter "first")
+    (perform Visit.enter "second")
+    (print "body")
+    40))
+
+(def counted () () U32
+  (handle (work)
+    (Visit.enter (label k)
+      (begin
+        (let answer (resume k (unit)))
+        (print label)
+        (add answer 1)))))
+
+(def main () () Unit
+  (print (format-u32 (counted))))

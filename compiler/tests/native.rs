@@ -57,6 +57,122 @@ fn native(source: &str, export: &str, types: &[Type], args: &[Value], expected: 
 }
 
 #[test]
+fn deferred_answers_and_higher_order_effects() {
+    native(
+        include_str!("../../examples/resume.risp"),
+        "counted",
+        &[],
+        &[],
+        "body\nsecond\nfirst\n(word 42)",
+    );
+    native(
+        include_str!("../../examples/handler-callbacks.risp"),
+        "main",
+        &[],
+        &[],
+        "info: ready",
+    );
+    let src = r#"(effect Env (ask () U32))
+      (def run () () U32
+        (handle (if (is-zero (perform Env.ask)) 10 0)
+          (Env.ask (k) (add (resume k 0) 2))))"#;
+    native(src, "run", &[], &[], "(word 12)");
+}
+
+#[test]
+fn operands_and_nested_handler_groups_have_distinct_scopes() {
+    let program = r#"
+      (effect E (ask () String) (notify (String) Unit))
+      ;; User-defined err takes ordinary operands, unlike the result constructor.
+      (def err () ((left String) (right String)) String (string-concat left right))
+      (def before () () String (begin (print "before") "<"))
+      (def after () () String (begin (print "after") ">"))
+      (def run () () Unit
+        (print
+          (handle
+            (handle
+              (handle (begin (let s (perform E.ask)) (perform E.notify "inside") s)
+                (E.notify (s k) (begin (eprint s) (resume k (unit)))))
+              (E.ask (k)
+                (begin
+                  (let result (err (before) (string-concat (resume k "body") (after))))
+                  (perform E.notify "outside")
+                  result)))
+            (E.notify (s k) (begin (print s) (resume k (unit)))))))"#;
+    let out = run_native(program, "run", &[], &[], b"");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"before\nafter\noutside\n<body>\n");
+    assert_eq!(out.stderr, b"inside\n");
+}
+
+#[test]
+fn outstanding_actions_use_an_iterative_stack() {
+    let program = r#"(effect Tick (take () Unit))
+        (def count () ((line String)) U32
+          (handle
+            (begin (for-each cell (string-split line ",") (perform Tick.take)) 0)
+            (Tick.take (k) (add (resume k (unit)) 1))))
+        (def main () () Unit (print (format-u32 (count (read-line)))))"#;
+    let line = ",".repeat(49_999);
+    let module = prepare(program).unwrap();
+    let count = module
+        .invoke("count", &[], vec![Value::String(line.clone())])
+        .unwrap();
+    assert_eq!(count, Value::U32(50_000));
+    let out = run_native(program, "main", &[], &[], format!("{line}\n").as_bytes());
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"50000\n");
+}
+
+#[test]
+fn operation_replies_feed_the_surrounding_native_expression() {
+    let program = r#"(effect Env (number () U32))
+        (effect Unused (format (Date) Json))
+        (def read () () U32 (perform Env.number))
+        (def run () () U32
+          (add (handle (read) (Env.number (k) (resume k 40)))
+               (handle (read) (Env.number (k) (resume k 2)))))"#;
+    let module = prepare(program).unwrap();
+    assert_eq!(module.invoke("run", &[], vec![]).unwrap(), Value::U32(42));
+    native(program, "run", &[], &[], "(word 42)");
+}
+
+#[test]
+fn a_clause_cannot_see_handlers_nested_inside_its_scope() {
+    let program = r#"(effect Log (log (String) Unit))
+        (effect Ask (query () String))
+        (def run () () Unit
+          (handle
+            (handle
+              (handle (perform Log.log (perform Ask.query))
+                (Log.log (text k) (begin (eprint text) (resume k (unit)))))
+              (Ask.query (k) (begin (perform Log.log "request") (resume k "reply"))))
+            (Log.log (text k) (begin (print text) (resume k (unit))))))"#;
+    let out = run_native(program, "run", &[], &[], &[]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"request\n");
+    assert_eq!(out.stderr, b"reply\n");
+}
+
+#[test]
+fn unhandled_operations_are_rejected_before_generating_an_entry() {
+    let module = prepare(
+        r#"(effect Env (number () U32))
+           (def main () () U32 (begin (print "never") (perform Env.number)))"#,
+    )
+    .unwrap();
+    for result in [
+        emit_call(&module, "main", &[], &[]),
+        risp_compiler::emit_script(&module),
+        risp_compiler::emit_restricted_script(&module, &[]),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::StaticError);
+        assert!(error.message.contains("Env"), "{error}");
+    }
+}
+
+#[test]
 fn library_and_portable_data() {
     let lib = include_str!("../../stdlib/core.risp");
     let inspect = "(def inspect () ((tree Datum)) (Pair Bool (Pair U32 Datum))
@@ -318,6 +434,35 @@ fn script_collection_callbacks_preserve_rows_and_visit_order() {
     );
     assert!(emitted.contains(visitor));
     native(source, "run", &[], &[], "A雪\nB雪");
+}
+
+#[test]
+fn string_tail_removes_one_unicode_scalar_and_keeps_the_source() {
+    let source = r#"(def run () () (List String)
+        (begin (let text "🌍雪")
+          (list String (string-tail "") (string-tail "雪")
+            (string-tail text) (string-tail "é") text)))"#;
+    let program = prepare(source).unwrap();
+    assert_eq!(program.effect_scheme("run").unwrap().to_string(), "()");
+    let values = ["", "", "雪", "\u{301}", "🌍雪"];
+    assert_eq!(
+        program.invoke("run", &[], vec![]).unwrap(),
+        Value::List(values.map(|s| Value::String(s.into())).to_vec())
+    );
+    native(
+        source,
+        "run",
+        &[],
+        &[],
+        r#"(list (string "") (string "") (string "雪") (string "́") (string "🌍雪"))"#,
+    );
+    for expr in [
+        "(string-tail)",
+        "(string-tail 1)",
+        "(string-tail \"\" \"\")",
+    ] {
+        assert!(prepare(&format!("(def bad () () String {expr})")).is_err());
+    }
 }
 
 #[test]

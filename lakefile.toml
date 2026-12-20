@@ -1,6 +1,6 @@
 name = "risp"
 version = "0.1.0"
-defaultTargets = ["EditorSafety", "TypeSoundness", "SoundScalar", "SoundExample", "ContUse", "ContinuationIO", "ContinuationForward", "ContinuationPoly", "ContLinearity", "ContFront", "ContArtifact", "contCheck", "RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFFileWrite", "LFFileWriteFactory", "LFFileWriteExample", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+defaultTargets = ["EditorSafety", "TypeSoundness", "SoundScalar", "SoundExample", "EffectHandlers", "DeepHandlers", "ContUse", "ContinuationIO", "ContinuationForward", "ContinuationPoly", "ContLinearity", "ContFront", "HandlerArtifact", "HandlerExtension", "HandlerCounts", "HandlerCallbacks", "HandlerRoundTrip", "HandlerRecursion", "HandlerComposition", "HandlerRanking", "HandlerNestedSyntax", "HandlerNested", "HandlerGroupSyntax", "HandlerGroupRead", "HandlerGroupRender", "HandlerGroupCalls", "HandlerGroupFlow", "HandlerGroupRows", "HandlerGroupSemantics", "HandlerCompression", "HandlerLinearBound", "HandlerPairCompress", "HandlerCompressionSize", "HandlerBlockPop", "HandlerEnumeration", "HandlerSectionSize", "HandlerThreshold", "HandlerSections", "HandlerRuns", "HandlerRunDecode", "HandlerBlockStep", "HandlerPairStep", "HandlerRecompress", "HandlerSmallModel", "HandlerEquations", "HandlerStringReduction", "HandlerStringWord", "HandlerStringBalance", "HandlerStringPowers", "HandlerStringRotation", "HandlerStringSearch", "HandlerQuickSat", "HandlerStringTerms", "HandlerStringRelation", "HandlerStringInspect", "HandlerStringFlow", "HandlerStringValues", "HandlerStringActions", "HandlerStringEval", "HandlerGroupValidation", "HandlerValidation", "HandlerTree", "HandlerWellFounded", "HandlerWFCore", "HandlerDynamic", "HandlerInputFacts", "HandlerTuple", "HandlerInputRank", "HandlerInputEdges", "HandlerInputSound", "HandlerRamsey", "HandlerSCTGraph", "HandlerSCTClosure", "HandlerSCTOrder", "HandlerSCTCycles", "HandlerSCTFrontier", "HandlerSCTWork", "HandlerSCTSubsumption", "HandlerSCTMinima", "HandlerSCTAntichain", "HandlerSCTDiagram", "HandlerSCTSymbolicTest", "HandlerSCTUnion", "HandlerSCTCoverage", "HandlerSCTSymbolicSub", "HandlerSCTSymbolicFamily", "HandlerSCTSymbolic", "HandlerSCTBDD", "HandlerSCTRoots", "HandlerSCTRootBDD", "HandlerSCTApply", "HandlerSCTSubstitute", "HandlerSCTRelation", "HandlerSCTSearch", "HandlerSCTROBDD", "HandlerSCTCorrelated", "HandlerSCTLinear", "HandlerSCTGenerators", "HandlerSCTCount", "HandlerSCTCompression", "HandlerSCTLayout", "HandlerSCTOrderedRoots", "HandlerSCTReorder", "HandlerSCTDynamic", "HandlerSCTSeparated", "HandlerSCTInterleaved", "HandlerSCTSift", "HandlerSCTBranchBound", "HandlerSCTCofactor", "HandlerSCTLevelCount", "HandlerSCTResidual", "HandlerSCTShannon", "HandlerSCTOptimal", "HandlerSCTExact", "HandlerSCTPacked", "HandlerSCTBaseline", "HandlerSCTSubsets", "HandlerSCTPowerset", "HandlerSCTDP", "HandlerSCTDPBound", "HandlerSCTMemo", "HandlerSCTPartition", "HandlerSCTRestrictionSize", "HandlerSCTLayerBuild", "HandlerSCTSegment", "HandlerSCTDivide", "HandlerSCTDivideSound", "HandlerSCTDivideBound", "HandlerSCTDivideTime", "HandlerSCTLimits", "HandlerSCTPolynomial", "HandlerSCTIndependent", "HandlerSCTComponents", "HandlerSCTFour", "HandlerSCTFactor", "HandlerSCTFactorBound", "HandlerSCTCapped", "HandlerSCTLevels", "HandlerSCTPrefix", "HandlerSCTSparse", "HandlerSCTAdaptive", "HandlerSCTSparseSpace", "HandlerSCTFamily", "HandlerSCTPreservation", "HandlerSCT", "HandlerSCTExample", "HandlerInputCheck", "HandlerInputExample", "HandlerIndirectExample", "HandlerLexExample", "HandlerDescent", "HandlerGroupTotal", "HandlerSimulation", "handlerCheck", "ContArtifact", "contCheck", "RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFFileWrite", "LFFileWriteFactory", "LFFileWriteExample", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
 
 [[lean_lib]]
 name = "SoundBase"
@@ -587,6 +587,14 @@ name = "ContLinearity"
 srcDir = "compiler/lean"
 
 [[lean_lib]]
+name = "EffectHandlers"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "DeepHandlers"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
 name = "ContFront"
 srcDir = "compiler/lean"
 
@@ -628,6 +636,575 @@ needs = ["continuationPolyRelaySource"]
 [[input_file]]
 name = "continuationPolyRelaySource"
 path = "examples/continuation-poly-relay.risp"
+
+[[lean_lib]]
+name = "HandlerArtifact"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerExtension"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerCounts"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerCallbacks"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRoundTrip"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerComposition"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRecursion"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRanking"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerNestedSyntax"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerNested"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupSyntax"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupRead"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupRender"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupCalls"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupFlow"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupRows"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupSemantics"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerCompression"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerLinearBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerPairCompress"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerCompressionSize"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerBlockPop"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerEnumeration"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSectionSize"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerThreshold"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSections"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRuns"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRunDecode"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerBlockStep"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerPairStep"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRecompress"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSmallModel"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerEquations"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringReduction"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringWord"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringBalance"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringPowers"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringRotation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringSearch"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerQuickSat"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringTerms"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringRelation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringInspect"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringFlow"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringValues"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringActions"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerStringEval"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupValidation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerValidation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerTree"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerWellFounded"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerWFCore"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerDynamic"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputFacts"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerTuple"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputRank"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputEdges"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputSound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerRamsey"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTGraph"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTClosure"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTOrder"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCycles"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFrontier"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTWork"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPreservation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSubsumption"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTMinima"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTAntichain"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFamily"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDiagram"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSymbolicTest"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTUnion"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSymbolic"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCoverage"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSymbolicSub"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSymbolicFamily"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBDD"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRoots"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRootBDD"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTApply"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSubstitute"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRelation"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSearch"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTROBDD"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCorrelated"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLinear"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTGenerators"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCount"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCompression"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLayout"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTOrderedRoots"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTReorder"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDynamic"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSeparated"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTInterleaved"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSift"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBranchBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCofactor"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLevelCount"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTResidual"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTShannon"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTOptimal"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTExact"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPacked"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBaseline"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSubsets"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPowerset"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDP"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDPBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTMemo"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPartition"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRestrictionSize"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLayerBuild"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSegment"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDivide"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDivideSound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDivideBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDivideTime"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLimits"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPolynomial"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTIndependent"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTComponents"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFour"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFactor"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFactorBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCapped"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLevels"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPrefix"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSparse"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTAdaptive"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSparseSpace"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCT"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTExample"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputCheck"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerInputExample"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerIndirectExample"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerLexExample"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerDescent"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerGroupTotal"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSimulation"
+srcDir = "compiler/lean"
+
+[[lean_exe]]
+name = "handlerCheck"
+root = "HandlerCheck"
+srcDir = "compiler/lean"
 
 [[lean_lib]]
 name = "ContArtifact"

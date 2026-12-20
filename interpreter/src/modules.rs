@@ -187,7 +187,7 @@ impl Module {
         let mut exports = None;
         for t in &self.forms {
             match t.form()? {
-                ("def" | "view", [name, ..]) => {
+                ("def" | "view" | "effect", [name, ..]) => {
                     let name = binding_name(name)?;
                     if !self.names.insert(name.clone()) {
                         return Err(front(t.start, format!("duplicate definition {name}")));
@@ -234,7 +234,7 @@ impl Module {
                 _ => {
                     return Err(front(
                         t.start,
-                        "a linked module contains def, view, import and export forms",
+                        "a linked module contains def, view, effect, import and export forms",
                     ))
                 }
             }
@@ -277,6 +277,22 @@ fn reference(
     Ok(())
 }
 
+// Effect families participate in ordinary imports and aliases. Only the
+// prefix is a module name. The operation and clause binders stay local.
+fn operation_reference(t: &Tree, scope: &Scope, edits: &mut Edits) -> Result<()> {
+    let (family, _) = t
+        .atom()?
+        .split_once('.')
+        .ok_or_else(|| front(t.start, "expected Effect.operation"))?;
+    let linked = scope
+        .get(family)
+        .ok_or_else(|| front(t.start, format!("unknown or unimported effect {family}")))?;
+    if linked != family {
+        edits.push((t.start, t.start + family.len(), linked.clone()));
+    }
+    Ok(())
+}
+
 // Only global reference positions are rewritten. A local binder, quoted data
 // or a same-spelled type parameter has independent lexical meaning.
 fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edits) -> Result<()> {
@@ -301,6 +317,21 @@ fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edit
         ("inst" | "fn-val" | "via", [n, ..]) => reference(n, scope, root, edits),
         ("lambda" | "cont", [_, _, body]) => expression(body, scope, root, edits),
         ("resume", [_, arg]) => expression(arg, scope, root, edits),
+        ("perform", [key, values @ ..]) => {
+            operation_reference(key, scope, edits)?;
+            walk(values, edits)
+        }
+        ("handle", [body, clauses @ ..]) => {
+            expression(body, scope, root, edits)?;
+            for clause in clauses {
+                let [key, _, rhs] = clause.list()? else {
+                    return Err(front(clause.start, "malformed handler clause"));
+                };
+                operation_reference(key, scope, edits)?;
+                expression(rhs, scope, root, edits)?;
+            }
+            Ok(())
+        }
         ("ok" | "err", _) if !scope.contains_key(op) => {
             // Resolve these short constructor names in their own module.
             // A different module may define an ordinary function named ok or err.
@@ -514,6 +545,9 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
         let mut edits = Vec::new();
         for form in &m.forms {
             match form.form().map_err(|e| at_module(e, m))? {
+                ("effect", [n, ..]) => {
+                    reference(n, &scope, &root_names, &mut edits).map_err(|e| at_module(e, m))?;
+                }
                 ("def" | "view", [n, _, _, _, body]) => {
                     reference(n, &scope, &root_names, &mut edits).map_err(|e| at_module(e, m))?;
                     expression(body, &scope, &root_names, &mut edits)
@@ -690,9 +724,8 @@ pub(crate) fn editor_export(path: &Tree, name: &str) -> Option<String> {
     if !module.exports.contains(name) {
         return None;
     }
-    let form = module
-        .forms
-        .iter()
-        .find(|t| matches!(t.form(), Ok(("def"|"view",[n,..])) if n.atom().ok()==Some(name)))?;
+    let form = module.forms.iter().find(
+        |t| matches!(t.form(), Ok(("def"|"view"|"effect",[n,..])) if n.atom().ok()==Some(name)),
+    )?;
     Some(module.text[form.start..form.end].to_string())
 }

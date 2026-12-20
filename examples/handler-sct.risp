@@ -1,0 +1,20 @@
+;; Print the first suffix, swap the strings and drop one character.
+;; The callback forwards both arguments unchanged to the next step.
+(effect Tick (step (String) Unit))
+
+(def walk () ((x String) (y String) (f (Fn (String String) Unit))) Unit
+  (if (string-equal x "") (unit)
+    (begin
+      (perform Tick.step (string-concat x ""))
+      (invoke f y (string-tail x)))))
+
+(def again () ((x String) (y String)) Unit
+  (walk x y (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) (fn-val again))
+    (Tick.step (suffix k)
+      (begin
+        (print (string-concat suffix ""))
+        (resume k (unit))
+        (eprint suffix)))))

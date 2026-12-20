@@ -1,0 +1,26 @@
+;; Pass a path between two functions. On "write", save the next input
+;; line there. Otherwise show the path. Each successful call leaves
+;; a message for the handler to print on the way back.
+(effect Log (note (String) Unit))
+
+(def ping () ((n U32) (path String)) Unit
+  (if (is-zero n)
+    (write-file path (read-line))
+    (begin
+      (perform Log.note "ping")
+      (pong (add n 4294967295) path))))
+
+(def pong () ((n U32) (path String)) Unit
+  (if (is-zero n)
+    (print path)
+    (begin
+      (perform Log.note "pong")
+      (ping (add n 4294967295) path))))
+
+(def main () ((path String)) Unit
+  (handle
+    (if (string-equal (read-line) "write")
+      (ping 4 path)
+      (ping 3 path))
+    (Log.note (label k)
+      (begin (resume k (unit)) (eprint label)))))

@@ -254,7 +254,7 @@ impl Session {
         let source = |t: &Tree| &text[t.start..t.end];
         if mode == Mode::Evaluate {
             match t.form() {
-                Ok(("def" | "view", [name, ..])) => {
+                Ok(("def" | "view" | "effect", [name, ..])) => {
                     return self.declare(Some(binding_name(name)?), source(t))
                 }
                 Ok(("import", _)) => return self.declare(None, source(t)),
@@ -350,7 +350,10 @@ fn editor_source(
         .partition(|t| {
             matches!(
                 t.form(),
-                Ok(("def" | "view" | "import" | "export" | "lf" | "staged", _))
+                Ok((
+                    "def" | "view" | "effect" | "import" | "export" | "lf" | "staged",
+                    _
+                ))
             )
         });
 
@@ -380,7 +383,7 @@ fn editor_source(
     };
     for t in forms {
         let name = match t.form()? {
-            ("def" | "view", [name, ..]) => Some(binding_name(name)?),
+            ("def" | "view" | "effect", [name, ..]) => Some(binding_name(name)?),
             ("import", _) => None,
             _ => continue,
         };

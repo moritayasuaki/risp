@@ -1,0 +1,18 @@
+;; Echo two lines. Both operations belong to the same console handler.
+;; The deferred messages show which calls have finished, newest first.
+(effect Console (read () String) (echo (String) Unit))
+
+(def copy-lines () ((n U32)) Unit
+  (if (is-zero n) (unit)
+    (begin
+      (perform Console.echo (perform Console.read))
+      (copy-lines (add n 4294967295)))))
+
+(def main () () Unit
+  (handle (copy-lines 2)
+    (Console.read (k) (resume k (read-line)))
+    (Console.echo (text k)
+      (begin
+        (print (string-concat "> " text))
+        (resume k (unit))
+        (eprint text)))))

@@ -1,0 +1,18 @@
+;; The same callback runs three times. Every operation gets its own
+;; continuation. Once the countdown finishes, the labels unwind in reverse.
+(effect Visit (step (String) Unit))
+
+(def note () ((text String)) Unit
+  (perform Visit.step text))
+
+(def walk () ((n U32) (visit (Fn (String) Unit))) Unit
+  (if (is-zero n)
+    (print "done")
+    (begin
+      (drop (invoke visit (format-u32 n)))
+      (walk (add n 4294967295) visit))))
+
+(def main () () Unit
+  (handle (walk 3 (fn-val note))
+    (Visit.step (label k)
+      (begin (resume k (unit)) (eprint label)))))

@@ -1,0 +1,33 @@
+;; Supply two strings and one command per turn. The four flags record
+;; an interrupt and commands a, b and c. A pending interrupt overrides
+;; the command for that turn. Each raised flag stays on.
+(effect Visit (tick (String) Unit))
+
+(def flags () ((alarm U32) (a U32) (b U32) (c U32)) String
+  (string-concat (string-concat (format-u32 alarm) (format-u32 a))
+                 (string-concat (format-u32 b) (format-u32 c))))
+
+(def walk () ((x String) (y String) (on U32) (alarm U32) (a U32) (b U32) (c U32)
+              (f (Fn (String String U32 U32 U32 U32 U32) Unit))) Unit
+  (if (string-equal x "") (unit)
+    (begin
+      (let rest (string-tail x))
+      (perform Visit.tick (string-concat x (string-concat "/" (flags alarm a b c))))
+      (let command (read-line))
+      (if (signal-pending)
+        (invoke f y rest on on a b c)
+        (if (string-equal command "a")
+          (invoke f y rest on alarm on b c)
+          (if (string-equal command "b")
+            (invoke f y rest on alarm a on c)
+            (if (string-equal command "c")
+              (invoke f y rest on alarm a b on)
+              (invoke f y rest on alarm a b c))))))))
+
+(def again () ((x String) (y String) (on U32) (alarm U32) (a U32) (b U32) (c U32)) Unit
+  (walk x y on alarm a b c (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) 1 0 0 0 0 (fn-val again))
+    (Visit.tick (label k)
+      (begin (print (string-concat label "")) (resume k (unit)) (eprint label)))))

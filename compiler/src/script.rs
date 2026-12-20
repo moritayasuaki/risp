@@ -16,6 +16,7 @@ fn arguments(m: &Ready) -> Result<Arguments> {
         .functions()
         .get("main")
         .ok_or_else(|| interface("script needs a function named main"))?;
+    m.check_entry_effects("main")?;
     let sig = &main.signature;
     let payload = match &sig.result {
         Type::Outcome(item) => item.as_ref(),

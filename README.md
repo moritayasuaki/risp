@@ -37,6 +37,41 @@ Run `cargo tasks check-editor-proofs` for the Lean proofs, axiom audit and check
 
 Run `cargo run --quiet --offline -p risp-interpreter -- run examples/hello-world.risp hello` to print the greeting directly. The runtime also supports stderr, line input, UTF-8 files and cooperative interrupt and shutdown handling. For monomorphic higher-order I/O programs, Lean checks the emitted Rust and proves that the interpreter and compiled target issue the same ordered requests. Inferred effect rows can depend on callback parameters. For a factory, `risp effects FILE NAME` reports the effects of obtaining the callback, and `--stage 1` reports the effects of invoking it. A returned lambda can keep an immutable argument such as the caller’s file path. [Strings and host I/O](spec/risp-host-io.md)
 
+## Choose how a request is handled
+
+The [handler example](examples/handlers.risp) defines a `Log` effect. The same `greet` function can print a message, write it to a captured path or stay quiet. Each handler must resume exactly once on normal completion.
+
+```sh
+risp effects examples/handlers.risp greet     # (Log)
+risp effects examples/handlers.risp console   # (print)
+risp run examples/handlers.risp console       # Hello, world!
+```
+
+Try [passing a callback through a request](examples/handler-callbacks.risp) and [doing work after resumption](examples/resume.risp). The first example builds a logger without printing until you invoke it. The second replies to two requests, prints `body`, then finishes the clauses in reverse order and returns `42`.
+
+```sh
+risp effects examples/handler-callbacks.risp logger            # ()
+risp effects examples/handler-callbacks.risp logger --stage 1  # (print)
+risp examples/handler-callbacks.risp                           # info: ready
+risp examples/resume.risp
+```
+
+The [nested example](examples/handler-nested.risp) forwards a request to an outer logger. The [recursive example](examples/handler-recursive.risp) shows why three requests made in descending order finish in ascending order. Lean checks both translations. Try [branching recursion](examples/handler-tree.risp) and [mutual recursion](examples/handler-mutual.risp) to [trace how calls resume](tools/verify/artifact/README.md#trace-general-recursion), including what happens if a file write fails.
+
+[Follow a callback through recursive calls](tools/verify/artifact/README.md#trace-higher-order-recursion). A pair of functions passes a writer back and forth. Lean checks that the file receives the input text and that a partial write skips pending logs in the example trace.
+
+The checker also handles [generic recursion](examples/handler-generic.risp) and [multiple clauses in one handler](examples/handler-multi.risp). [Try a callback pipeline](examples/README.md#pass-callbacks-through-a-handler) that builds a new function at each step.
+
+[Prove termination for every input line](tools/verify/artifact/README.md#input-dependent-recursion). The [suffix printer](examples/handler-line-tail.risp) resumes once per Unicode scalar. Lean infers that the remaining text gets shorter and proves that no fixed call depth covers all possible lines. [Try passing the shorter string through a callback](tools/verify/artifact/README.md#shortening-a-string-through-a-callback), including a closure that captures a file path.
+
+[Try a two-argument termination proof](tools/verify/artifact/README.md#lexicographic-recursion). When the inner string runs out, the worker shortens the outer one and reads a new line of any length. Lean infers which argument to compare first across the callback and proves that both executions agree for every input.
+
+When the callback swaps the arguments, [size-change termination](tools/verify/artifact/README.md#size-change-termination) can still prove progress. In [this example](examples/handler-sct.risp) either position can grow on one call, but two trips through the callback shorten both strings. [Compare two paired-lamp examples](tools/verify/artifact/README.md#dynamic-variable-reordering) to see how the checker reorders binary decision diagrams to keep related choices together. [Try exact ordering](tools/verify/artifact/README.md#optimal-variable-ordering) on the swapping callback to see why nine shared decisions suffice.
+
+[Prove termination without choosing a call depth](tools/verify/artifact/README.md#check-a-termination-bound). Give the [recursive copier](examples/handler-descent.risp) a count of 300 and Lean checks all 300 steps for every possible sequence of input lines. The same check covers [retries on empty input](examples/handler-inputs.risp) and arbitrary file contents. See how [remembering a string comparison](tools/verify/artifact/README.md#string-comparisons) or [solving a repeated string equation](tools/verify/artifact/README.md#repeated-strings-and-concatenation) proves that a function can recurse only once. The [string solver](spec/verification.md#deciding-string-equations) decides complete path conditions, including [a match beyond the old split limit](tools/verify/artifact/README.md#complete-string-decision).
+
+[Handler guide](spec/risp-host-io.md#custom-effect-handlers) · [Proof coverage](spec/verification.md#user-defined-effect-handlers) · [Translation checker](tools/verify/artifact/README.md#handler-translation-validation)
+
 ## Review a generated function
 
 Suppose an AI changes `writer`, a function that accepts a path and returns a callback. A reviewer wants to know when the file can change and what will be written there. From the checkout, run these checks before executing the function.
