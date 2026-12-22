@@ -1,0 +1,43 @@
+;; Work under open binders, then specialize and run with the same Risp.
+(import "../contextual.risp" read-contextual contextual-residual map-contextual)
+(import "../binary.risp" risp-path risp-output)
+(import "../tactic/syntax.risp" atom)
+(import "std/test" expect)
+(export declarations fold-add main)
+
+(def declarations () () Datum
+  (quote
+    (contextual
+      (letbox offset (box ((x U32) (step U32)) U32 (add x step)))
+      (letbox advance
+        (box ((start U32)) U32
+          (let (delta U32) (add 1 1)
+            (clo offset ((step delta) (x start))))))
+      (emit advance-twice
+        (box ((x U32)) U32
+          (clo advance ((start (clo advance ((start x)))))))))))
+
+;; Bottom-up computation on open code. Fold literal additions and leave
+;; additions that depend on run-time variables in the generated program.
+(def fold-add () ((ctx Json) (term Json)) (Result Json)
+  (begin
+    (let raw (json-as-array term))
+    (let parts (field raw 1))
+    (if (string-equal (atom (list-get-or parts 0 (json-null))) "add")
+      (begin
+        (let lhs (parse-u32 (atom (list-get-or parts 1 (json-null)))))
+        (let rhs (parse-u32 (atom (list-get-or parts 2 (json-null)))))
+        (if (if (field lhs 0) (field rhs 0) #f)
+          (ok (json-string (format-u32 (add (field lhs 1) (field rhs 1)))))
+          (ok term)))
+      (ok term))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    (let-ok input (read-contextual "lf/library/examples/contextual.risp" "declarations"))
+    (let-ok folded (map-contextual input (fn-val fold-add)))
+    (let-ok code (contextual-residual folded))
+    (let-ok output (risp-output (list String (risp-path) "run" "-" "advance-twice" "(word 38)")
+      code "could not run advance-twice"))
+    (let-ok answer (expect (string-equal (string-trim output) "(word 42)") "expected 42"))
+    (ok (print (string-trim output)))))

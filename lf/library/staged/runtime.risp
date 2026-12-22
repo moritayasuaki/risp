@@ -1,5 +1,5 @@
-;; Pure rewrite engine used as the base of a staged module. Only its
-;; final export prints a result. All input received here is data.
+;; Ordinary runtime imported by the CMTT rewrite plan. Only stage-run
+;; prints a result. All input received here is data.
 (import "../tactic/rewrite.risp" try-rewrite)
 (import "../tactic/match.risp" beta)
 (import "../tactic/syntax.risp" items)
@@ -7,7 +7,7 @@
 (import "std/test" expect)
 (export stage-attempt stage-run)
 
-;; Each spliced instruction handles one fixed equation. Stop at the first
+;; Each generated call handles one fixed equation. Stop at the first
 ;; successful match, then restart the plan on the new goal.
 (def stage-attempt () ((prior (Result (Pair Json Json))) (root String) (lemma String) (signature Json))
     (Result (Pair Json Json))

@@ -1,86 +1,93 @@
-;; Specialize all constructors together so a module can mix explicit
-;; definitions and tactic proofs in dependency order.
-(staged 1
-  (base
-    (def binder-name () ((shared binding Datum)) (Result Symbol)
-      (match-ref binding
-        (nil (err Symbol "expected a binder"))
-        (bool (b) (err Symbol "expected a binder"))
-        (num (n) (err Symbol "expected a binder"))
-        (sym (s) (err Symbol "expected a binder"))
-        (cons (name rest)
-          (match-ref name
-            (nil (err Symbol "expected a binder name"))
-            (bool (b) (err Symbol "expected a binder name"))
-            (num (n) (err Symbol "expected a binder name"))
-            (sym (s) (ok s))
-            (cons (h t) (err Symbol "expected a binder name"))))))
+;; The runtime traverses a finite telescope supplied as ordinary Datum.
+;; The CMTT program below supplies the operations under each binder.
+(export abstract-all bind-all templates)
 
-    (def abstract-all () ((params Datum) (term (Pair Datum Datum))
-        (wrap (Fn (Symbol Datum (Pair Datum Datum)) (Pair Datum Datum))))
-        (Result (Pair Datum Datum))
-      (match-datum params
-        (nil (ok term))
-        (bool (b) (err (Pair Datum Datum) "expected a list of binders"))
-        (num (n) (err (Pair Datum Datum) "expected a list of binders"))
-        (sym (s) (err (Pair Datum Datum) "expected a list of binders"))
-        (cons (param rest)
-          (begin
-            (let-ok name (binder-name (share param)))
-            (let-ok inner (abstract-all rest term wrap))
-            (ok (invoke wrap name param inner))))))
+(def binder-name () ((shared binding Datum)) (Result Symbol)
+  (match-ref binding
+    (nil (err Symbol "expected a binder"))
+    (bool (b) (err Symbol "expected a binder"))
+    (num (n) (err Symbol "expected a binder"))
+    (sym (s) (err Symbol "expected a binder"))
+    (cons (name rest)
+      (match-ref name
+        (nil (err Symbol "expected a binder name"))
+        (bool (b) (err Symbol "expected a binder name"))
+        (num (n) (err Symbol "expected a binder name"))
+        (sym (s) (ok s))
+        (cons (h t) (err Symbol "expected a binder name"))))))
 
-    ;; An improper telescope must never silently drop a hypothesis.
-    (def bind-all () ((params Datum) (goal Datum) (bind (Fn (Datum Datum) Datum))) (Result Datum)
-      (match-datum params
-        (nil (ok goal))
-        (bool (b) (err Datum "expected a list of theorem binders"))
-        (num (n) (err Datum "expected a list of theorem binders"))
-        (sym (s) (err Datum "expected a list of theorem binders"))
-        (cons (param rest)
-          (begin
-            (let-ok body (bind-all rest goal bind))
-            (ok (invoke bind param body)))))))
+(def abstract-all () ((params Datum) (term (Pair Datum Datum))
+    (wrap (Fn (Symbol Datum (Pair Datum Datum)) (Pair Datum Datum))))
+    (Result (Pair Datum Datum))
+  (match-datum params
+    (nil (ok term))
+    (bool (b) (err (Pair Datum Datum) "expected a list of binders"))
+    (num (n) (err (Pair Datum Datum) "expected a list of binders"))
+    (sym (s) (err (Pair Datum Datum) "expected a list of binders"))
+    (cons (param rest)
+      (begin
+        (let-ok name (binder-name (share param)))
+        (let-ok inner (abstract-all rest term wrap))
+        (ok (invoke wrap name param inner))))))
 
-  ;; An explicit definition abstracts the same variables in type and term.
-  (emit make-definition (Symbol Datum Datum Datum) (Result Datum)
-    (glet bind (Code (Symbol Datum (Pair Datum Datum)) (Pair Datum Datum))
-      (code ((id Symbol) (param Datum) (inner (Pair Datum Datum))) (Pair Datum Datum)
-        (pair
-          (cons (quote Pi) (cons param (cons (field inner 0) (quote ()))))
-          (cons (quote lam) (cons (symbol->datum id) (cons (field inner 1) (quote ()))))))
-      (code ((name Symbol) (params Datum) (goal Datum) (body Datum)) (Result Datum)
-        (begin
-          (let-ok term (abstract-all params (pair goal body)
-            (lambda ((id Symbol) (param Datum) (inner (Pair Datum Datum))) (Pair Datum Datum)
-              (splice (Symbol Datum (Pair Datum Datum)) (Pair Datum Datum) bind id param inner))))
+;; An improper telescope must never silently drop a hypothesis.
+(def bind-all () ((params Datum) (goal Datum) (bind (Fn (Datum Datum) Datum))) (Result Datum)
+  (match-datum params
+    (nil (ok goal))
+    (bool (b) (err Datum "expected a list of theorem binders"))
+    (num (n) (err Datum "expected a list of theorem binders"))
+    (sym (s) (err Datum "expected a list of theorem binders"))
+    (cons (param rest)
+      (begin
+        (let-ok body (bind-all rest goal bind))
+        (ok (invoke bind param body))))))
+
+;; Specialize all four constructors together. The declaration loader
+;; decides which constructors and declaration roles a client may use.
+(def templates () () Datum
+  (quote
+    (contextual (phases 1) (base)
+      ;; An explicit definition abstracts the same variables in type and term.
+      (emit make-definition (Symbol Datum Datum Datum) (Result Datum)
+        (glet bind (Code (Symbol Datum (Pair Datum Datum)) (Pair Datum Datum))
+          (box ((id Symbol) (param Datum) (inner (Pair Datum Datum))) (Pair Datum Datum)
+            (pair
+              (cons (quote Pi) (cons param (cons (field inner 0) (quote ()))))
+              (cons (quote lam) (cons (symbol->datum id) (cons (field inner 1) (quote ()))))))
+          (box ((name Symbol) (params Datum) (goal Datum) (body Datum)) (Result Datum)
+            (begin
+              (let-ok term (abstract-all params (pair goal body)
+                (lambda ((id Symbol) (param Datum) (inner (Pair Datum Datum))) (Pair Datum Datum)
+                  (clo ((id Symbol) (param Datum) (inner (Pair Datum Datum)))
+                    (Pair Datum Datum) bind ((inner inner) (param param) (id id))))))
+              (ok (cons (quote theorem)
+                (cons (symbol->datum name) (cons (field term 0) (cons (field term 1) (quote ()))))))))))
+
+      ;; Syntax stays in Datum throughout. The generated constructor supplies
+      ;; the Pi binders and the by block, leaving every proof step to the client.
+      (emit make-theorem (Symbol Datum Datum Datum) (Result Datum)
+        (glet quantify (Code (Datum Datum) Datum)
+          (box ((binding Datum) (body Datum)) Datum
+            (cons (quote Pi) (cons binding (cons body (quote ())))))
+          (box ((name Symbol) (params Datum) (goal Datum) (steps Datum)) (Result Datum)
+            (begin
+              (let-ok statement (bind-all params goal
+                (lambda ((param Datum) (body Datum)) Datum
+                  (clo ((binding Datum) (body Datum)) Datum quantify
+                    ((binding param) (body body))))))
+              (let proof (cons (quote by) steps))
+              (ok (cons (quote theorem)
+                    (cons (symbol->datum name) (cons statement (cons proof (quote ()))))))))))
+
+      ;; The universe checker receives an explicit level telescope even when
+      ;; it is empty. Its statements and proofs use the universe language.
+      (emit make-universe (Symbol Datum Datum Datum) (Result Datum)
+        (box ((name Symbol) (levels Datum) (statement Datum) (body Datum)) (Result Datum)
           (ok (cons (quote theorem)
-            (cons (symbol->datum name) (cons (field term 0) (cons (field term 1) (quote ()))))))))))
+            (cons (symbol->datum name) (cons (cons (quote levels) levels)
+              (cons statement (cons body (quote ())))))))))
 
-  ;; Syntax stays in Datum throughout. The generated constructor supplies
-  ;; the Pi binders and the by block, leaving every proof step to the client.
-  (emit make-theorem (Symbol Datum Datum Datum) (Result Datum)
-    (glet quantify (Code (Datum Datum) Datum)
-      (code ((binding Datum) (body Datum)) Datum
-        (cons (quote Pi) (cons binding (cons body (quote ())))))
-      (code ((name Symbol) (params Datum) (goal Datum) (steps Datum)) (Result Datum)
-        (begin
-          (let-ok statement (bind-all params goal
-            (lambda ((param Datum) (body Datum)) Datum
-              (splice (Datum Datum) Datum quantify param body))))
-          (let proof (cons (quote by) steps))
-          (ok (cons (quote theorem)
-                (cons (symbol->datum name) (cons statement (cons proof (quote ()))))))))))
-
-  ;; The universe checker receives an explicit level telescope even when
-  ;; it is empty. Its statements and proofs use the universe language.
-  (emit make-universe (Symbol Datum Datum Datum) (Result Datum)
-    (code ((name Symbol) (levels Datum) (statement Datum) (body Datum)) (Result Datum)
-      (ok (cons (quote theorem)
-        (cons (symbol->datum name) (cons (cons (quote levels) levels)
-          (cons statement (cons body (quote ())))))))))
-
-  ;; Passed only to signature producers. The consumer determines trust.
-  (emit make-rule (Symbol Datum) (Result Datum)
-    (code ((name Symbol) (statement Datum)) (Result Datum)
-      (ok (cons (quote rule) (cons (symbol->datum name) (cons statement (quote ()))))))))
+      ;; Passed only to signature producers. The consumer determines trust.
+      (emit make-rule (Symbol Datum) (Result Datum)
+        (box ((name Symbol) (statement Datum)) (Result Datum)
+          (ok (cons (quote rule) (cons (symbol->datum name) (cons statement (quote ()))))))))))

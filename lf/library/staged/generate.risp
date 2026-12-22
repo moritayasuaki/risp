@@ -1,9 +1,11 @@
-;; Compile selected LF equations into a typed Risp code template.
+;; Specialize selected LF equations as a typed CMTT program.
 ;; The goal is a runtime argument. The stage has no access to the proof
 ;; context beyond the selected equation names and their signatures.
 (import "../../../bootstrap/reader.risp" lex-identifier lex-equal)
 (import "../tactic/syntax.risp" atom head items copy-map telescope unapply)
-(import "code.risp" literal tree-code)
+(import "../data/terms.risp" refs)
+(import "code.risp" literal tree-expr string-expr)
+(import "executable.risp" cmtt-link)
 (import "../binary.risp" risp-path risp-output)
 (import "std/test" expect)
 (export stage-source staged-rewrite)
@@ -64,14 +66,29 @@
     (let-ok nonempty (expect (if (is-zero (list-len names)) #f #t) "stage-rw found no equations"))
     (ok names)))
 
-;; Each static equation wraps the preceding code value. Splicing yields
-;; one residual pass with fixed dispatch order, no search over the global
-;; signature and no dynamically interpreted tactic commands.
-(def specialize () ((ctx (Map Json)) (rules (List String))) (Result String)
+(def goal-context () () Json
+  (json-array (list Json (json-array (refs (list String "goal" "Json"))))))
+
+(def pass-type () () Json
+  (json-array (list Json (json-string "Result") (json-array (refs (list String "Pair" "Json" "Json"))))))
+
+(def pass-box () ((body Json)) Json
+  (json-array (list Json (json-string "box") (goal-context) (pass-type) body)))
+
+(def apply-pass () ((plan Json)) Json
   (begin
-    (let initial "(code ((goal Json)) (Result (Pair Json Json)) (ok (pair goal (json-null))))")
+    (let args (json-array (list Json (json-array (refs (list String "goal" "goal"))))))
+    (json-array (list Json (json-string "clo") (goal-context) (pass-type) plan args))))
+
+;; Each box tries one equation after the preceding boxes. The runtime
+;; matcher preserves the first successful transport in selection order.
+(def specialize () ((ctx (Map Json)) (rules (List String))) (Result Json)
+  (begin
+    (let none (json-array (list Json (json-string "json-null"))))
+    (let state (json-array (list Json (json-string "pair") (json-string "goal") none)))
+    (let initial (pass-box (json-array (list Json (json-string "ok") state))))
     (list-fold rules (ok initial)
-      (lambda ((prior (Result String)) (name String)) (Result String)
+      (lambda ((prior (Result Json)) (name String)) (Result Json)
         (begin
           (let-ok plan prior)
           (let-ok valid (expect (lex-identifier (string-concat name "")) "stage-rw expects a lemma name"))
@@ -79,26 +96,28 @@
           (let root (equation-root (map-get-or ctx name (json-null))))
           (let-ok rigid (expect (lex-identifier (string-concat root ""))
             (string-concat "stage-rw expects a rigid Eq left side in " name)))
-          (let-ok signature (tree-code (map-get-or ctx name (json-null))))
-          (ok (string-join (list String
-            "(code ((goal Json)) (Result (Pair Json Json))"
-            "(stage-attempt (splice (Json) (Result (Pair Json Json))" plan "goal)"
-            (literal root) (literal name) signature "))") " ")))))))
+          (let-ok signature (tree-expr (map-get-or ctx name (json-null))))
+          (ok (pass-box (json-array (list Json (json-string "stage-attempt")
+            (apply-pass plan) (string-expr root) (string-expr name) signature)))))))))
 
-;; A staged base takes definitions, not file-relative imports. Link the
-;; fixed library module with the interpreter's residual command in memory.
+;; The runtime import is fixed here. It is available to final-phase
+;; functions only, including when CMTT checks the written templates.
 (def stage-source () ((ctx (Map Json)) (args (List Json))) (Result String)
   (begin
     (let-ok rules (select-rules (copy-map (json-object ctx)) args))
     (let-ok plan (specialize ctx rules))
-    (let-ok base (risp-output (list String (risp-path) "residual" "lf/library/staged/runtime.risp")
-      "" "could not link stage-rw runtime"))
-    (ok (string-join (list String "(staged 1 (base" base ")"
-      "(emit rewrite (Json) Unit"
-      "(glet pass (Code (Json) (Result (Pair Json Json)))" plan
-      "(code ((input Json)) Unit (stage-run input"
-      "(lambda ((goal Json)) (Result (Pair Json Json))"
-      "(splice (Json) (Result (Pair Json Json)) pass goal)))))))") "\n"))))
+    (let step (json-array (list Json (json-string "lambda") (goal-context) (pass-type)
+      (apply-pass plan))))
+    (let body (json-array (list Json (json-string "stage-run") (json-string "input") step)))
+    (let inputs (json-array (list Json (json-array (refs (list String "input" "Json"))))))
+    (let package (json-array (list Json (json-string "box") inputs (json-string "Unit") body)))
+    (let entry (json-array (list Json (json-string "emit") (json-string "rewrite")
+      (json-array (list Json (json-string "Json"))) (json-string "Unit") package)))
+    (let program (json-array (list Json (json-string "contextual")
+      (json-array (refs (list String "phases" "1"))) (json-array (list Json (json-string "base"))) entry)))
+    (let runtime (json-array (list Json (json-string "import")
+      (string-expr "lf/library/staged/runtime.risp") (json-string "stage-run") (json-string "stage-attempt"))))
+    (cmtt-link program (list Json runtime))))
 
 (def staged-rewrite () ((ctx (Map Json)) (goal Json) (args (List Json)))
     (Result (Pair Json (List Json)))

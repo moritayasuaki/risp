@@ -1,0 +1,232 @@
+(import "../contextual.risp" read-contextual stage-contextual map-contextual contextual-residual)
+(import "../universe/library.risp" replay-universes universe-source)
+(import "../examples/dependent-context.risp" proof)
+(import "../tactic/syntax.risp" items)
+(import "../tree.risp" replace-one contains-term)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/dependent_context.risp" name))
+
+(def reject () ((name String) (why String)) (Result Unit)
+  (begin
+    (let-ok source (input (string-concat name "")))
+    (match-result (stage-contextual source)
+      (ok _ (err Unit (string-concat "unexpectedly accepted " name)))
+      (err message (expect (string-contains message why) message)))))
+
+(def certificate () ((name String)) (Result Json)
+  (begin
+    (let-ok source (input name))
+    (stage-contextual source)))
+
+;; A closure computes the type of a later parameter and appears in the
+;; result type of another box. Labels deliberately differ in order.
+(def fibers () () Datum
+  (quote (contextual (dependent u v)
+    (letbox fiber (box ((A (Type u)) (B (Pi (t A) (Type v))) (x A))
+      (Type v) (app B x)))
+    (letbox keep (box ((D (Type u)) (F (Pi (d D) (Type v))) (i D) (p (app F i)))
+      (clo fiber ((x i) (B F) (A D))) p))
+    (emit transport-same-index
+      (box ((T (Type u)) (P (Pi (a T) (Type v))) (q T)
+            (w (clo fiber ((x q) (A T) (B P)))))
+        (app P q)
+        (clo keep ((p w) (F P) (i q) (D T))))))))
+
+(def level-binders () () Datum (quote (levels u v)))
+
+(def test-dependent-context-and-result () () (Result Unit)
+  (begin
+    (let-ok block (certificate "fibers"))
+    (let fields (items block))
+    (let-ok levels (input "level-binders"))
+    (let-ok symbolic (expect (contains-term (json-array fields) levels) "lost symbolic universe parameters"))
+    (let-ok expanded (expect (if (contains-term (json-array fields) (json-string "clo")) #f #t)
+      "closure survived elaboration"))
+    (replay-universes (json-array fields))))
+
+;; The argument to the inner closure is bound inside the emitted lambda.
+;; The family in the outer closure has the very same name as its formal.
+(def under-lambda () () Datum
+  (quote (contextual (dependent u)
+    (letbox ident (box ((A (Type u)) (x A)) A x))
+    (letbox witness
+      (box ((A (Type u)) (P (Pi (i A) Prop)) (x A) (h (app P x))) (app P x) h))
+    (emit lift-witness
+      (box ((T (Type u)) (P (Pi (j T) Prop)))
+        (Pi (z T) (Pi (evidence (app P z)) (app P z)))
+        (lam z (lam evidence
+          (clo witness ((h evidence) (x (clo ident ((x z) (A T)))) (P P) (A T))))))))))
+
+(def test-nested-closure-under-binders () () (Result Unit)
+  (begin
+    (let-ok block (certificate "under-lambda"))
+    (replay-universes block)))
+
+(def closed-type () () Datum
+  (quote (contextual (dependent)
+    (letbox props (box () (Sort 1) Prop))
+    (emit reuse (box () (Type 0) (clo props ()))))))
+
+(def test-dependent-output-is-a-certificate () () (Result Unit)
+  (begin
+    (let-ok block (certificate "closed-type"))
+    (let-ok replayed (replay-universes block))
+    (let-ok source (input "closed-type"))
+    (match-result (contextual-residual source)
+      (ok _ (err Unit "treated dependent declarations as native staged code"))
+      (err msg (expect (string-contains msg "universe certificate") msg)))))
+
+;; Even the same family at two variables of the same type has distinct
+;; fibers. The outer result is P y, so the bad actual must be detected
+;; while checking the dependent substitution itself.
+(def wrong-index () () Datum
+  (quote (contextual (dependent u)
+    (letbox use (box ((T (Type u)) (Q (Pi (z T) Prop)) (i T) (h (app Q i)))
+      (app Q i) h))
+    (emit bad (box ((A (Type u)) (P (Pi (t A) Prop)) (x A) (y A) (px (app P x)))
+      (app P y) (clo use ((i y) (h px) (Q P) (T A))))))))
+
+(def test-index-mismatch () () (Result Unit) (reject "wrong-index" "expected (app"))
+
+(def forward-reference () () Datum
+  (quote (contextual (dependent u)
+    (emit bad (box ((x A) (A (Type u))) A x)))))
+
+(def unused-invalid () () Datum
+  (quote (contextual (dependent)
+    (letbox bad (box ((P Prop) (Q Prop) (p P)) Q p))
+    (emit good (box ((R Prop) (r R)) R r)))))
+
+(def bare-name () () Datum
+  (quote (contextual (dependent)
+    (letbox props (box () (Type 0) Prop))
+    (emit bad (box () (Type 0) props)))))
+
+(def test-check-every-box-in-order () () (Result Unit)
+  (begin
+    (let-ok ordered (reject "forward-reference" "unknown name A"))
+    (let-ok all (reject "unused-invalid" "expected #"))
+    (reject "bare-name" "unknown name props")))
+
+(def missing-actual () () Datum
+  (quote (contextual (dependent)
+    (letbox k (box ((P Prop) (p P)) Prop P))
+    (emit bad (box ((Q Prop) (p Q)) Prop (clo k ((P Q))))))))
+
+(def duplicate-actual () () Datum
+  (quote (contextual (dependent)
+    (letbox k (box ((P Prop) (p P)) P p))
+    (emit bad (box ((Q Prop) (q Q)) Q (clo k ((P Q) (p q) (p q))))))))
+
+(def test-exact-substitution () () (Result Unit)
+  (begin
+    (let-ok complete (reject "missing-actual" "missing substitution for p"))
+    (reject "duplicate-actual" "duplicate binding p")))
+
+(def unknown-level () () Datum
+  (quote (contextual (dependent u)
+    (emit bad (box ((T (Type v)) (x T)) T x)))))
+
+(def wrong-level () () Datum
+  (quote (contextual (dependent u v)
+    (emit bad (box ((T (Type u))) (Type v) T)))))
+
+(def test-symbolic-universe-checks () () (Result Unit)
+  (begin
+    (let-ok scope (reject "unknown-level" "unknown universe level v"))
+    (reject "wrong-level" "expected Sort")))
+
+;; The closure argument is a proof of P z. Replacing it by the index z
+;; must fail even though z is in scope.
+(def test-dependent-rewrite-rechecked () () (Result Unit)
+  (begin
+    (let-ok source (input "under-lambda"))
+    (let fields (items source))
+    (let-ok accepted (stage-contextual (json-array fields)))
+    (match-result (map-contextual (json-array fields)
+      (lambda ((ctx Json) (expr Json)) (Result Json)
+        (begin
+          (let token (json-as-string expr))
+          (if (string-equal (field token 1) "evidence") (ok (json-string "z")) (ok expr)))))
+      (ok _ (err Unit "accepted an ill-typed rewritten closure argument"))
+      (err msg (expect (string-contains msg "expected (app") msg)))))
+
+(def too-large () () Datum (quote (Type 0)))
+
+(def test-replay-rejects-tampered-type () () (Result Unit)
+  (begin
+    (let-ok block (certificate "closed-type"))
+    (let fields (items block))
+    (let-ok valid (replay-universes (json-array fields)))
+    (let-ok larger (input "too-large"))
+    (let-ok broken (replace-one (json-array fields) (json-string "Prop") larger))
+    (match-result (replay-universes broken)
+      (ok _ (err Unit "replayed a certificate with a type in the wrong universe"))
+      (err _ (ok (unit))))))
+
+;; Check the public result in an independent client. After instantiation
+;; its type must reduce to the fiber at f x, even for symbolic u and v.
+(def use-image () () Datum
+  (quote (universes
+    (theorem apply-image (levels u v)
+      (Pi (A (Type u)) (Pi (x A) (Pi (f (Pi (a A) A))
+      (Pi (B (Pi (z A) (Type v))) (Pi (s (Pi (t A) (app B t)))
+        (app B (app f x)))))))
+      (inst eval-at-image u v)))))
+
+(def test-dependent-context-polymorphism () () (Result Unit)
+  (begin
+    (let-ok file (proof))
+    (let-ok client (input "use-image"))
+    (let-ok checked (universe-source (list (Pair String Json) file (pair "client" client))))
+    (replay-universes checked)))
+
+(def wrong-point () () Datum
+  (quote (contextual (dependent u)
+    (letbox keep (ctx-lam G ((carrier (Type u)) (point (clo carrier (wk G))))
+      (box (G) (clo carrier (wk G)) (clo point (wk G)))))
+    (letbox ty (box ((A (Type u)) (B (Type u)) (y B)) (Type u) A))
+    (letbox other (box ((A (Type u)) (B (Type u)) (y B)) B y))
+    (emit mistaken (ctx-app keep ((A (Type u)) (B (Type u)) (y B))
+      ((point other) (carrier ty)))))))
+
+(def test-dependent-context-argument-type () () (Result Unit)
+  (reject "wrong-point" "expected #"))
+
+(def bypass () () Datum
+  (quote (contextual (dependent)
+    (letbox props (box () (Type 0) Prop))
+    (emit bad (box () (Type 0) __cm-b-props)))))
+
+(def test-private-bindings () () (Result Unit)
+  (reject "bypass" "reserved contextual name"))
+
+(def test-map-dependent-context () () (Result Unit)
+  (begin
+    (let-ok input (read-contextual "lf/library/examples/dependent-context.risp" "declarations"))
+    (let-ok mapped (map-contextual input
+      (lambda ((ctx Json) (term Json)) (Result Json) (ok term))))
+    (let-ok cert (stage-contextual mapped))
+    (replay-universes cert)))
+
+;; A weakening in a binder name must not be rewritten into the private
+;; name of a formal that has not yet come into scope.
+(def forged-binder () () Datum
+  (quote (contextual (dependent)
+    (letbox bad (ctx-lam G
+      ((x (Pi ((clo y (wk G)) (Type 0)) (clo y (wk G)))) (y (Type 0)))
+      (box (G) (Type 0) Prop)))
+    (emit okay (box () (Type 0) Prop)))))
+
+(def future-formal () () Datum
+  (quote (contextual (dependent)
+    (letbox bad (ctx-lam G ((x (clo ty (wk G))) (ty (Type 0)))
+      (box (G) (Type 0) Prop)))
+    (emit okay (box () (Type 0) Prop)))))
+
+(def test-abstract-telescope-scope () () (Result Unit)
+  (begin
+    (let-ok labels (reject "forged-binder" "expected (name value)"))
+    (reject "future-formal" "unknown name")))

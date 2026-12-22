@@ -1,0 +1,197 @@
+;; Extract a plain Risp function only from the normal form obtained by
+;; replaying a complete dependent CMTT module. Its calculus contains Pi,
+;; Sort, lambda, variables and applications, without data primitives.
+(import "../../../bootstrap/reader.risp" lex-sub)
+(import "../tactic/syntax.risp" atom items head render unapply tail)
+(import "../universe/kernel.risp" signature-env infer-type)
+(import "../tree.risp" validate-tree contains-term)
+(import "../universe/library.risp" replay-signature)
+(import "../universe/normal.risp" part index-of lift variable apply-value)
+(import "../universe/levels.risp" level-equal level-max level-succ)
+(import "direct.risp" check-source)
+(import "std/test" expect)
+(export erase-proof)
+
+;; Slots retain their original positions, including erased types and
+;; proofs. A normal variable counts backwards from the innermost binder.
+(def slot-of () ((depth U32) (term Json)) (Result U32)
+  (begin
+    (let fields (items term))
+    (let-ok var (expect (string-equal (atom (list-get-or fields 0 (json-null))) "var")
+      "runtime extraction requires a variable or a fully reduced application"))
+    (let n (index-of (list-get-or fields 1 (json-null))))
+    (let-ok bound (expect (i64-lt (u32-to-i64 n) (u32-to-i64 depth)) "unbound runtime variable"))
+    (ok (lex-sub depth (add n 1)))))
+
+(def numbered () ((prefix String) (n U32)) Json
+  (json-string (string-concat prefix (format-u32 n))))
+
+(def tag () ((name String)) Json (json-array (list Json (json-string name))))
+
+;; A type family has one uniform runtime representation for all fibers.
+;; Sort 0 marks a predicate. Only a level known to be positive for every
+;; assignment can give rise to a runtime type parameter.
+(def family () ((level Json) (depth U32)) (Result Json)
+  (begin
+    (let levels (list Json level))
+    (let zero (json-object (map-empty Json)))
+    (let-ok one (level-succ (json-object (map-empty Json))))
+    (if (level-equal (list-get-or levels 0 (json-null)) zero) (ok (tag "predicate"))
+      (begin
+        (let-ok positive (expect (level-equal (level-max (list-get-or levels 0 (json-null)) one) (list-get-or levels 0 (json-null)))
+          "cannot erase a universe that may be either Prop or a data sort"))
+        (ok (json-array (list Json (json-string "carrier") (numbered "T" depth))))))))
+
+(def live () ((kind String)) Bool
+  (if (string-equal kind "data") #t (string-equal kind "arrow")))
+
+;; Classify a normalized type in the original, unerased telescope.
+;; P : Prop is a predicate, p : P is a proof. A : Type u is a carrier,
+;; x : A is data. Products ending in a proof are themselves proofs.
+(def layout () ((ctx (List Json)) (ty Json)) (Result Json)
+  (begin
+    (let fields (items ty))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (let depth (list-len ctx))
+    (if (string-equal op "Sort") (family (list-get-or fields 1 (json-null)) depth)
+    (if (string-equal op "Pi")
+      (begin
+        (let-ok arg (layout (items (json-array ctx)) (list-get-or fields 1 (json-null))))
+        (let domain (items arg))
+        (let-ok result (layout (list-push ctx (json-array domain)) (list-get-or fields 2 (json-null))))
+        (let raw (json-as-array result))
+        (let kind (atom (list-get-or (field raw 1) 0 (json-null))))
+        (if (string-equal kind "carrier")
+          (ok (json-array (list Json (json-string "carrier") (numbered "T" depth))))
+          (if (live kind)
+            (begin
+              (let k (atom (list-get-or domain 0 (json-null))))
+              (let-ok simple (expect (if (live (string-concat k "")) #t (string-equal k "proof"))
+                "higher-rank runtime functions are unsupported"))
+              (ok (json-array (list Json (json-string "arrow") (json-array domain) result))))
+            (ok result))))
+      (begin
+        (let spine (unapply (json-array fields)))
+        (let-ok i (slot-of depth (list-get-or spine 0 (json-null))))
+        (let binder (items (list-get-or ctx i (json-null))))
+        (let kind (atom (list-get-or binder 0 (json-null))))
+        (if (string-equal kind "predicate") (ok (tag "proof"))
+          (begin
+            (let-ok carrier (expect (string-equal kind "carrier") "unsupported runtime type family"))
+            (ok (json-array (list Json (json-string "data") (list-get-or binder 1 (json-null))))))))))))
+
+;; Risp functions are curried one retained argument at a time. A proof
+;; arrow disappears at both the type and call sites.
+(def runtime-type () ((shape Json)) Json
+  (begin
+    (let fields (items shape))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "arrow")
+      (begin
+        (let result (runtime-type (list-get-or fields 2 (json-null))))
+        (if (string-equal (head (list-get-or fields 1 (json-null))) "proof") result
+          (json-array (list Json (json-string "Fn")
+            (json-array (list Json (runtime-type (list-get-or fields 1 (json-null))))) result))))
+      (list-get-or fields 1 (json-null)))))
+
+(def expression () ((ctx (List Json)) (value Json)) (Result (Pair Json Json))
+  (begin
+    (let fields (items value))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "app")
+      (begin
+        (let-ok callee (expression (items (json-array ctx)) (list-get-or fields 1 (json-null))))
+        (let shape (items (field callee 1)))
+        (let-ok fn (expect (string-equal (atom (list-get-or shape 0 (json-null))) "arrow") "expected a runtime function"))
+        (let-ok call (if (string-equal (head (list-get-or shape 1 (json-null))) "proof")
+          (ok (field callee 0))
+          (begin
+            (let-ok arg (expression ctx (list-get-or fields 2 (json-null))))
+            (ok (json-array (list Json (json-string "invoke") (field callee 0) (field arg 0)))))))
+        (ok (pair call (list-get-or shape 2 (json-null)))))
+      (begin
+        (let-ok i (slot-of (list-len ctx) (json-array fields)))
+        (let-ok data (expect (live (head (list-get-or ctx i (json-null))))
+          "erased variable escaped into runtime code"))
+        (ok (pair (numbered "v" i) (list-get-or ctx i (json-null))))))))
+
+(def definition () ((name Json) (vars (List Json)) (params (List Json)) (ty Json) (body Json)) Json
+  (json-array (list Json (json-string "def") name (json-array vars) (json-array params) ty body)))
+
+(def finish () ((name Json) (ctx (List Json)) (ty Json) (value Json)) (Result Json)
+  (begin
+    (let-ok result (layout (items (json-array ctx)) ty))
+    (let kind (json-as-array result))
+    (let tag-name (atom (list-get-or (field kind 1) 0 (json-null))))
+    (let-ok data (expect (live tag-name) "type-valued exports only have a universe certificate"))
+    (let-ok code (expression (items (json-array ctx)) value))
+    (let-mut i 0)
+    (let-mut carriers (list Json))
+    (let-mut params (list Json))
+    (for-each entry ctx
+      (begin
+        (let shape (items entry))
+        (let op (atom (list-get-or shape 0 (json-null))))
+        (drop (if (string-equal op "carrier")
+          (begin (assign-root carriers (list-push carriers (list-get-or shape 1 (json-null)))) (unit))
+          (if (live op)
+            (begin
+              (let param (json-array (list Json (numbered "v" i) (runtime-type (json-array shape)))))
+              (assign-root params (list-push params param))
+              (unit))
+            (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let out (runtime-type (json-array (field kind 1))))
+    (let signature (list Json (json-array params) out))
+    (let used (list-filter carriers (lambda ((id Json)) Bool (contains-term (json-array signature) id))))
+    (let vars (list-map used (lambda ((id Json)) Json (json-array (list Json id (json-string "Copy"))))))
+    (ok (definition name vars params (runtime-type result) (field code 0)))))
+
+;; Eta-expand a neutral function result so all leading products form a
+;; single Risp argument list even if the last expression is a variable.
+(def extract () ((name Json) (ctx (List Json)) (ty Json) (value Json)) (Result Json)
+  (begin
+    (let fields (items ty))
+    (if (string-equal (atom (list-get-or fields 0 (json-null))) "Pi")
+      (begin
+        (let-ok domain (layout (items (json-array ctx)) (list-get-or fields 1 (json-null))))
+        (let raw (json-as-array value))
+        (let body (if (string-equal (atom (list-get-or (field raw 1) 0 (json-null))) "lam")
+          (part (field raw 1) 1)
+          (apply-value (lift value 1) (variable 0))))
+        (extract name (list-push ctx domain) (list-get-or fields 2 (json-null)) body))
+      (finish name ctx (json-array fields) value))))
+
+;; Check the sort of the entire export before assigning runtime layouts.
+;; A theorem in Prop erases even when one of its binders has a polymorphic
+;; sort which could not be assigned a fixed computational representation.
+(def proof-only () ((globals (Map Json)) (decl (List Json))) (Result Bool)
+  (begin
+    (let name (atom (list-get-or decl 1 (json-null))))
+    (let id (string-concat name ""))
+    (let before (list-fold (map-keys globals) (map-empty Json)
+      (lambda ((acc (Map Json)) (key String)) (Map Json)
+        (if (string-equal id key) acc
+          (map-put acc (string-concat key "") (map-get-or globals key (json-null)))))))
+    (let-ok env (signature-env before name (tail (list-get-or decl 2 (json-null)))))
+    (let-ok inferred (infer-type env 0 (list-get-or decl 3 (json-null))))
+    (let sort (items (field inferred 0)))
+    (ok (level-equal (list-get-or sort 1 (json-null)) (json-object (map-empty Json))))))
+
+;; Never accept normal forms from a caller. Replay all declarations before
+;; inspecting the public entry, including proofs absent from the residual.
+(def erase-proof () ((block Json)) (Result String)
+  (begin
+    (let rows (items block))
+    (let-ok globals (replay-signature (json-array rows)))
+    (let last (items (list-get-or rows (lex-sub (list-len rows) 1) (json-null))))
+    (let-ok theorem (expect (string-equal (atom (list-get-or last 0 (json-null))) "theorem") "expected a checked export"))
+    (let checked (items (map-get-or globals (atom (list-get-or last 1 (json-null))) (json-null))))
+    (let-ok proof (proof-only globals (items (json-array last))))
+    (let-ok term (if proof
+      (ok (definition (list-get-or last 1 (json-null)) (list Json) (list Json) (json-string "Unit") (tag "unit")))
+      (extract (list-get-or last 1 (json-null)) (list Json) (list-get-or checked 1 (json-null)) (list-get-or checked 2 (json-null)))))
+    (let form (items term))
+    (let-ok valid (validate-tree (json-array form)))
+    (let source (render (json-array form)))
+    (let-ok runtime (check-source (string-concat source "")))
+    (ok source)))

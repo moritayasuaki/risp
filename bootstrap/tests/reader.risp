@@ -32,9 +32,9 @@
 
 (def test-bootstrap-atoms () () Bool
   (begin
-    (let-mut valid (accepts "007 +42 -9223372036854775808 +9223372036854775807 4294967295 _ _2 id-3 #f"))
+    (let-mut valid (accepts "007 +42 -9223372036854775808 +9223372036854775807 4294967295 _ _2 id-3 #f bool->datum u32->datum symbol->datum"))
     (for-each source (list String "+" "-" "+9223372036854775808" "-9223372036854775809"
-                                 "4294967296" "1.25" "0xFF" "#true" "hi!" "a/b"
+                                 "4294967296" "1.25" "0xFF" "#true" "hi!" "id->datum" "symbol->datum2" "a/b"
                                  "a$" "foo\u{00}bar" "雪" "; non-ASCII 雪")
       (begin (assign-root valid (if valid (rejects source) #f)) (unit)))
     valid))

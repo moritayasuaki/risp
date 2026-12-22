@@ -1,7 +1,8 @@
 ;; Native LF verification with the same interpreter as the staged tactics.
 (import "binary.risp" risp-path)
 (import "tactic/syntax.risp" head items atom)
-(import "../../bootstrap/reader.risp" lex-equal lex-between lex-valid-atom)
+(import "../../bootstrap/reader.risp" lex-equal lex-valid-atom)
+(import "staged/code.risp" literal)
 (import "std/test" expect)
 (export checker-path native-check verify-module emit-lf emit-contract)
 
@@ -28,25 +29,6 @@
 
 ;; Program contracts also have string literals. Their values stay unquoted
 ;; until the prove command or an explicit --emit request needs native LF.
-(def escape-char () ((c String)) String
-  (if (string-equal c "\"") "\\\""
-    (if (string-equal c "\\") "\\\\"
-      (begin
-        (let bytes (bytes-to-list (bytes-from-utf8 (string-concat c ""))))
-        (let first (list-get-or bytes 0 255))
-        (let second (list-get-or bytes 1 255))
-        (let control (if (lex-equal first 194) (lex-between second 128 159)
-          (if (lex-equal first 127) #t (lex-between first 0 31))))
-        (if control
-          (begin
-            (let raw (bytes-from-list (list U32 (if (lex-equal first 194) second first))))
-            (string-join (list String "\\u{" (bytes-to-hex (field (field raw 1) 0)) "}") ""))
-          c)))))
-
-(def literal () ((value String)) String
-  (string-join (list String "\""
-    (string-join (list-map (string-split value "") (fn-val escape-char)) "") "\"") ""))
-
 (def contract-term () ((node Json)) (Result String)
   (if (string-equal (json-kind node) "array")
     (begin

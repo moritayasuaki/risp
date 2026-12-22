@@ -1,0 +1,182 @@
+(import "../contextual.risp" read-contextual stage-contextual contextual-residual contextual-direct)
+(import "../binary.risp" risp-path risp-output)
+(import "../tactic/syntax.risp" items render)
+(import "../tree.risp" replace-one)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/erasure.risp" name))
+
+;; Compare both executable paths and run the residual with an ordinary
+;; typed client. The call checks the erased interface as well as the value.
+(def run-both () ((source Json) (client String) (expected String)) (Result Unit)
+  (begin
+    (let fields (items source))
+    (let-ok code (contextual-residual (json-array fields)))
+    (let-ok direct (contextual-direct (json-array fields)))
+    (let-ok same (expect (string-equal code direct) "dependent erasure differs between paths"))
+    (let-ok actual (risp-output (list String (risp-path) "run" "-" "demo")
+      (string-join (list String code client) "\n") "cannot run erased definition"))
+    (expect (string-equal (string-trim actual) expected) actual)))
+
+(def execute () ((name String) (client String) (expected String)) (Result Unit)
+  (begin
+    (let-ok source (input name))
+    (run-both source client expected)))
+
+(def reject () ((source Json)) (Result Unit)
+  (begin
+    (let fields (items source))
+    (let-ok first (match-result (contextual-residual (json-array fields))
+      (ok _ (err Unit "unexpected residual from rejected input"))
+      (err _ (ok (unit)))))
+    (match-result (contextual-direct (json-array fields))
+      (ok _ (err Unit "unexpected direct code from rejected input"))
+      (err _ (ok (unit))))))
+
+;; Separate a valid certificate lacking an executable representation
+;; from a program rejected during dependent checking.
+(def unsupported () ((source Json)) (Result Unit)
+  (begin
+    (let fields (items source))
+    (let-ok valid (stage-contextual (json-array fields)))
+    (reject (json-array fields))))
+
+;; The de Bruijn index of left spans a type family and a proof. Both
+;; disappear, while left and right must remain in their original order.
+(def choose-slot () () Datum
+  (quote (contextual (dependent u)
+    (letbox preserve (box ((T (Type u)) (p Prop) (e p) (value T)) T value))
+    (emit choose (box ((A (Type u)) (left A) (P (Pi (i A) Prop))
+                       (witness (app P left)) (right A)) A
+      (clo preserve ((value left) (e witness) (p (app P left)) (T A))))))))
+
+(def test-erase-intervening-proof () () (Result Unit)
+  (execute "choose-slot"
+    "(def demo () () U32 ((inst choose U32) 42 13))" "(word 42)"))
+
+;; Preserve two distinct runtime carriers in order, even if a proposition
+;; separates them and the returned value is the innermost binder.
+(def two-carriers () () Datum
+  (quote (contextual (dependent u v)
+    (emit second-of (box ((A (Type u)) (x A) (P Prop) (proof P) (B (Type v)) (y B)) B y)))))
+
+(def test-runtime-carrier-order () () (Result Unit)
+  (execute "two-carriers"
+    "(def demo () () U32 ((inst second-of Bool U32) #f 42))" "(word 42)"))
+
+;; Erasing the first argument of step must also remove the corresponding
+;; application. A residual callback of type Fn (T) T takes one value.
+(def callback () () Datum
+  (quote (contextual (dependent u)
+    (emit apply-step
+      (box ((A (Type u)) (x A) (P Prop) (valid P)
+            (step (Pi (h P) (Pi (z A) A))))
+        A (apps step valid x))))))
+
+(def test-callback-proof-argument () () (Result Unit)
+  (execute "callback"
+    (string-join (list String "(def increment () ((x U32)) U32 (add x 1))"
+      "(def demo () () U32 ((inst apply-step U32) 41 (fn-val increment)))") "\n") "(word 42)"))
+
+(def identity-proof () () Datum
+  (quote (contextual (dependent)
+    (emit identity-law (box () (Pi (P Prop) (Pi (hp P) P)) (lam P (lam hp hp)))))))
+
+(def test-closed-proof-to-unit () () (Result Unit)
+  (execute "identity-proof" "(def demo () () Unit (identity-law))" "unit"))
+
+(def good-call () () Datum (quote (apps step valid x)))
+(def forged-call () () Datum (quote (apps step x x)))
+
+;; Both terms would have the same runtime skeleton. Erasure must check
+;; the changed evidence before dropping it.
+(def test-forged-erased-evidence () () (Result Unit)
+  (begin
+    (let-ok source (input "callback"))
+    (let fields (items source))
+    (let-ok valid (stage-contextual (json-array fields)))
+    (let-ok before (input "good-call"))
+    (let-ok after (input "forged-call"))
+    (let-ok tampered (replace-one (json-array fields) before after))
+    (reject tampered)))
+
+(def test-wrong-index-before-erasure () () (Result Unit)
+  (begin
+    (let-ok source (read-contextual "lf/library/tests/dependent_context.risp" "wrong-index"))
+    (reject source)))
+
+(def family-result () () Datum
+  (quote (contextual (dependent)
+    (emit family (box ((A (Type 0))) (Pi (x A) (Type 0)) (lam x A))))))
+
+(def test-no-runtime-universes () () (Result Unit)
+  (begin
+    (let-ok ty (read-contextual "lf/library/tests/dependent_context.risp" "closed-type"))
+    (let-ok first (unsupported ty))
+    (let-ok family (input "family-result"))
+    (unsupported family)))
+
+(def uncertain-sort () () Datum
+  (quote (contextual (dependent u)
+    (emit maybe-proof (box ((A (Sort u)) (x A)) A x)))))
+
+(def test-ambiguous-proof-or-data () () (Result Unit)
+  (begin (let-ok source (input "uncertain-sort")) (unsupported source)))
+
+(def higher-rank () () Datum
+  (quote (contextual (dependent)
+    (emit use-poly
+      (box ((A (Type 0)) (x A) (poly (Pi (T (Type 0)) (Pi (v T) T))))
+        A (apps poly A x))))))
+
+(def test-reject-higher-rank-callback () () (Result Unit)
+  (begin (let-ok source (input "higher-rank")) (unsupported source)))
+
+;; Two independent contexts contribute the data and the proof. Unfolding
+;; the abstract helper must eliminate both proof applications from step.
+(def test-independent-data-and-proof-prefixes () () (Result Unit)
+  (begin
+    (let file "lf/library/examples/erased-context.risp")
+    (let-ok source (read-contextual (string-concat file "") "declarations"))
+    (let-ok client (read-contextual file "client"))
+    (run-both source (render client) "(word 42)")))
+
+;; The same representation is used at every index of the family. This
+;; instantiates its dependent section at Bool and the input type at U32.
+(def section-client () () Datum
+  (quote (def demo () () Bool
+    ((inst eval-at-image U32 Bool) 4294967295
+      (lambda ((x U32)) U32 (add x 1))
+      (lambda ((x U32)) Bool (is-zero x))))))
+
+(def test-runtime-family-at-image () () (Result Unit)
+  (begin
+    (let-ok source (read-contextual "lf/library/examples/dependent-context.risp" "declarations"))
+    (let-ok client (input "section-client"))
+    (run-both source (render client) "(boolean #t)")))
+
+;; A neutral function can be returned without a source lambda. Eta
+;; expansion must retain its data parameter after dropping the proof.
+(def neutral () () Datum
+  (quote (contextual (dependent u)
+    (emit apply-eta
+      (box ((A (Type u)) (P Prop) (step (Pi (h P) (Pi (y A) A))))
+        (Pi (p P) (Pi (z A) A)) step)))))
+
+(def test-neutral-function-result () () (Result Unit)
+  (execute "neutral"
+    "(def demo () () U32 ((inst apply-eta U32) (lambda ((x U32)) U32 (add x 1)) 41))"
+    "(word 42)"))
+
+(def test-check-irrelevant-declarations () () (Result Unit)
+  (begin
+    (let-ok source (read-contextual "lf/library/tests/dependent_context.risp" "unused-invalid"))
+    (reject source)))
+
+(def proof-over-any-sort () () Datum
+  (quote (contextual (dependent u)
+    (emit assume (box ((A (Sort u)) (P Prop) (hp P)) P hp)))))
+
+(def test-proof-with-ambiguous-binder () () (Result Unit)
+  (execute "proof-over-any-sort" "(def demo () () Unit (assume))" "unit"))

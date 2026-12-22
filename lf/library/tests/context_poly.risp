@@ -1,0 +1,166 @@
+(import "../contextual.risp" read-contextual stage-contextual contextual-residual map-contextual)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/context_poly.risp" name))
+
+(def evaluate () ((program Json)) (Result Unit)
+  (begin
+    (let-ok code (contextual-residual program))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer") code "cannot run answer"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def reject () ((name String) (why String)) (Result Unit)
+  (begin
+    (let-ok program (input (string-concat name "")))
+    (match-result (stage-contextual program)
+      (ok _ (err Unit (string-concat "accepted invalid contextual program " name)))
+      (err message (expect (string-contains message why) message)))))
+
+;; Each instance forwards only G to val. The caller supplies the extra
+;; delta independently, in either position of the named substitution.
+(def two-prefixes () () Datum
+  (quote (contextual
+    (letbox bump (ctx-lam G ((val U32))
+      (box (G (delta U32)) U32 (add (clo val (wk G)) delta))))
+    (letbox fixed (box () U32 20))
+    (letbox choose (box ((x U32) (b Bool)) U32 (if b x 0)))
+    (letbox closed (ctx-app bump () ((val fixed))))
+    (letbox opened (ctx-app bump ((x U32) (b Bool)) ((val choose))))
+    (emit answer (box () U32
+      (add (clo closed ((delta 1))) (clo opened ((delta 3) (b #t) (x 18)))))))))
+
+(def test-empty-and-open-prefixes () () (Result Unit)
+  (begin
+    (let-ok program (input "two-prefixes"))
+    (evaluate program)))
+
+(def test-map-polymorphic-program () () (Result Unit)
+  (begin
+    (let-ok program (input "two-prefixes"))
+    (let-ok mapped (map-contextual program (lambda ((ctx Json) (term Json)) (Result Json) (ok term))))
+    (evaluate mapped)))
+
+;; The same copyable prefix can feed two code arguments. The labels are
+;; supplied in reverse order, and the two fragments differ in result type.
+(def named () () Datum
+  (quote (contextual
+    (letbox guard (ctx-lam G ((enabled Bool) (value U32))
+      (box (G) U32 (if (clo enabled (wk G)) (clo value (wk G)) 0))))
+    (letbox test (box ((x U32)) Bool (is-zero x)))
+    (letbox compute (box ((x U32)) U32 (add x 42)))
+    (letbox guarded (ctx-app guard ((x U32)) ((value compute) (enabled test))))
+    (emit answer (box () U32 (clo guarded ((x 0))))))))
+
+(def test-named-code-arguments () () (Result Unit)
+  (begin
+    (let-ok program (input "named"))
+    (evaluate program)))
+
+;; The generic body cannot guess a variable in a later concrete prefix.
+(def capture () () Datum
+  (quote (contextual
+    (letbox unsafe (ctx-lam G ((val U32)) (box (G) U32 (add secret (clo val (wk G))))))
+    (letbox known (box ((secret U32)) U32 1))
+    (letbox leak (ctx-app unsafe ((secret U32)) ((val known))))
+    (emit answer (box () U32 (clo leak ((secret 41))))))))
+
+(def wrong-wk () () Datum
+  (quote (contextual
+    (letbox invalid (ctx-lam G ((val U32)) (box (G) U32 (clo val (wk H)))))
+    (emit answer (box () U32 42)))))
+
+(def unused-bad-body () () Datum
+  (quote (contextual
+    (letbox invalid (ctx-lam G ((val Bool)) (box (G) U32 (clo val (wk G)))))
+    (emit answer (box () U32 42)))))
+
+(def test-abstract-scope () () (Result Unit)
+  (begin
+    (let-ok closed (reject "capture" "unknown owner secret"))
+    (let-ok scope (reject "wrong-wk" "incorrect context in weakening"))
+    (reject "unused-bad-body" "expected U32, got Bool")))
+
+;; Even if both boxes discard d, both calls consume it by value.
+(def double-move () () Datum
+  (quote (contextual
+    (letbox sum (ctx-lam G ((lhs U32) (rhs U32))
+      (box (G) U32 (add (clo lhs (wk G)) (clo rhs (wk G))))))
+    (letbox a (box ((d Datum)) U32 20))
+    (letbox b (box ((d Datum)) U32 22))
+    (letbox combined (ctx-app sum ((d Datum)) ((lhs a) (rhs b))))
+    (emit answer (box () U32 (clo combined ((d (empty)))))))))
+
+(def test-affine-prefix () () (Result Unit)
+  (reject "double-move" "possibly moved place"))
+
+(def missing () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 42)))
+    (letbox bad (ctx-app keep () ()))
+    (emit answer (box () U32 42)))))
+
+(def duplicate () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 (clo val (wk G)))))
+    (letbox a (box () U32 42))
+    (letbox bad (ctx-app keep () ((val a) (val a))))
+    (emit answer (box () U32 42)))))
+
+(def extra () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 (clo val (wk G)))))
+    (letbox a (box () U32 42))
+    (letbox bad (ctx-app keep () ((val a) (other a))))
+    (emit answer (box () U32 42)))))
+
+(def forward () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 (clo val (wk G)))))
+    (letbox bad (ctx-app keep () ((val later))))
+    (letbox later (box () U32 42))
+    (emit answer (box () U32 42)))))
+
+(def test-exact-code-arguments () () (Result Unit)
+  (begin
+    (let-ok required (reject "missing" "wrong number of contextual arguments"))
+    (let-ok once (reject "duplicate" "duplicate binding val"))
+    (let-ok enough (reject "extra" "wrong number of contextual arguments"))
+    (reject "forward" "expected a prior box")))
+
+;; An unused formal still has a result type and an exact named prefix.
+(def wrong-result () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 42)))
+    (letbox a (box () Bool #t))
+    (letbox bad (ctx-app keep () ((val a))))
+    (emit answer (box () U32 42)))))
+
+(def wrong-name () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 42)))
+    (letbox a (box ((y U32)) U32 42))
+    (letbox bad (ctx-app keep ((x U32)) ((val a))))
+    (emit answer (box () U32 42)))))
+
+(def wrong-type () () Datum
+  (quote (contextual
+    (letbox keep (ctx-lam G ((val U32)) (box (G) U32 42)))
+    (letbox a (box ((x Bool)) U32 42))
+    (letbox bad (ctx-app keep ((x U32)) ((val a))))
+    (emit answer (box () U32 42)))))
+
+(def prefix-collision () () Datum
+  (quote (contextual
+    (letbox bump (ctx-lam G ((val U32)) (box (G (x U32)) U32 (add (clo val (wk G)) x))))
+    (letbox a (box ((x U32)) U32 x))
+    (letbox bad (ctx-app bump ((x U32)) ((val a))))
+    (emit answer (box () U32 42)))))
+
+(def test-exact-prefix-and-result () () (Result Unit)
+  (begin
+    (let-ok result (reject "wrong-result" "expected U32, got Bool"))
+    (let-ok same-name (reject "wrong-name" "context mismatch"))
+    (let-ok same-type (reject "wrong-type" "context mismatch"))
+    (reject "prefix-collision" "duplicate binding x")))

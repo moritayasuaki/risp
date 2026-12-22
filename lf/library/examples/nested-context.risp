@@ -1,0 +1,30 @@
+;; Phase 0 produces a generator. Phase 1 calls count with named arguments
+;; and composes the increment three times. Only the result runs at phase 2.
+(import "../contextual.risp" read-contextual contextual-bounded)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+(export declarations main)
+
+(def declarations () () Datum
+  (quote
+    (contextual (phases 2) (base)
+      (emit advance (U32) U32
+        (glet count (Code (Bool U32) U32)
+          (box ((enabled Bool) (n U32)) U32 (if enabled (add n 1) 0))
+          (box () (Code (U32) U32)
+            (fold-u32
+              (clo ((enabled Bool) (n U32)) U32 count ((n 2) (enabled #t)))
+              (prev (Code (U32) U32)
+                (contextual (emit identity (box ((x U32)) U32 x))))
+              (box ((x U32)) U32
+                (add 1 (clo ((x U32)) U32 prev ((x x))))))))))))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok program (read-contextual "lf/library/examples/nested-context.risp" "declarations"))
+    (let-ok code (contextual-bounded program 256))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "advance" "(word 39)")
+      (string-concat code "") "generated advance failed"))
+    (let-ok valid (expect (string-equal (string-trim result) "(word 42)") "expected 42"))
+    (print code)
+    (ok (print (string-trim result)))))

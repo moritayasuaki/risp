@@ -1,0 +1,127 @@
+;; Contextual staging. Generate ordinary Risp directly or through the
+;; terminating phase evaluator. Check dependent proofs before erasure.
+(import "tree.risp" validate-tree)
+(import "staged/datum.risp" read-program)
+(import "staged/context.risp" walk)
+(import "staged/direct.risp" direct-source)
+(import "staged/executable.risp" source-names single-stage explicit-phases phase-module)
+(import "staged/phases.risp" check-phases run-phases)
+(import "staged/polymorphic.risp" expand-contexts)
+(import "staged/dependent.risp" dependent-stage dependent-runtime)
+(import "tactic/syntax.risp" items atom head tail)
+(import "std/test" expect)
+(export read-contextual stage-contextual contextual-residual contextual-direct contextual-bounded
+        map-contextual map-contextual-direct)
+
+(def read-contextual () ((file String) (producer String)) (Result Json)
+  (read-program file producer))
+
+(def prepare () ((program Json)) (Result (Pair Json (List Json)))
+  (begin
+    (let forms (items program))
+    (let-ok tokens (validate-tree (json-array forms)))
+    (let-ok safe (source-names (json-array forms)))
+    (let-ok tag (expect (string-equal (atom (list-get-or forms 0 (json-null))) "contextual") "expected a contextual module"))
+    (let rest (tail (json-array forms)))
+    (if (string-equal (head (list-get-or forms 1 (json-null))) "dependent")
+      (begin
+        (let-ok boxes (expand-contexts #t (tail (json-array rest))))
+        (ok (pair (list-get-or forms 1 (json-null)) boxes)))
+      (begin
+        (let-ok boxes (expand-contexts #f rest))
+        (ok (pair (json-null) boxes))))))
+
+(def checked-stage () ((stage Json)) (Result Json)
+  (begin
+    (let forms (items stage))
+    (let-ok valid (check-phases (json-array forms)))
+    (ok (json-array forms))))
+
+(def stage-contextual () ((program Json)) (Result Json)
+  (begin
+    (let forms (items program))
+    (if (explicit-phases (items (json-array forms)))
+      (begin (let-ok stage (phase-module forms)) (checked-stage stage))
+      (begin
+        (let-ok input (prepare (json-array forms)))
+        (if (string-equal (json-kind (field input 0)) "null")
+          (begin (let-ok stage (single-stage (field input 1))) (checked-stage stage))
+          (dependent-stage (tail (field input 0)) (field input 1)))))))
+
+(def executable () ((program Json) (direct Bool) (budget U32) (allow-proof Bool)) (Result String)
+  (begin
+    (let forms (items program))
+    (if (explicit-phases (items (json-array forms)))
+      (begin (let-ok stage (phase-module forms)) (run-phases stage budget))
+      (begin
+        (let-ok input (prepare (json-array forms)))
+        (if (string-equal (json-kind (field input 0)) "null")
+          (if direct (direct-source (field input 1))
+            (begin (let-ok stage (single-stage (field input 1))) (run-phases stage budget)))
+          (if allow-proof (dependent-runtime (tail (field input 0)) (field input 1))
+            (err String "dependent replay is outside the generator budget")))))))
+
+(def contextual-bounded () ((program Json) (budget U32)) (Result String)
+  (executable program #f budget #f))
+
+(def contextual-residual () ((program Json)) (Result String)
+  (executable program #f 1000000 #t))
+
+(def contextual-direct () ((program Json)) (Result String)
+  (executable program #t 1000000 #t))
+
+;; Map source bodies, never the generated wrappers. A ctx-app has no body.
+;; Mapping the abstraction once keeps all instances in sync.
+(def map-box () ((dep Bool) (box (List Json)) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (begin
+    (let-ok body (walk dep (items (list-get-or box 1 (json-null))) (list-get-or box 3 (json-null)) visit))
+    (ok (json-array (list Json (json-string "box") (list-get-or box 1 (json-null)) (list-get-or box 2 (json-null)) body)))))
+
+(def map-value () ((dep Bool) (value Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (begin
+    (let xs (items value))
+    (let tag (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal tag "ctx-app") (ok (json-array xs))
+      (if (string-equal tag "ctx-lam")
+        (begin
+          (let-ok box (map-box dep (items (list-get-or xs 3 (json-null))) visit))
+          (ok (json-array (list Json (list-get-or xs 0 (json-null)) (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null)) box))))
+        (map-box dep xs visit)))))
+
+;; Recheck box interfaces without running a generator. Proof visitors
+;; can transform type-valued definitions with no runtime representation.
+(def check-map () ((program Json) (direct Bool)) (Result Unit)
+  (begin
+    (let-ok input (prepare program))
+    (if (string-equal (json-kind (field input 0)) "null")
+      (if direct
+        (begin (let-ok checked (direct-source (field input 1))) (ok (unit)))
+        (begin (let-ok stage (single-stage (field input 1)))
+          (let-ok checked (check-phases stage)) (ok (unit))))
+      (begin
+        (let-ok checked (dependent-stage (tail (field input 0)) (field input 1)))
+        (ok (unit))))))
+
+(def transform () ((program Json) (visit (Fn (Json Json) (Result Json))) (direct Bool)) (Result Json)
+  (begin
+    (let forms (items program))
+    (let-ok original (check-map (json-array forms) direct))
+    (let dep (string-equal (head (list-get-or forms 1 (json-null))) "dependent"))
+    (let rest (tail (json-array forms)))
+    (let rows (if dep (tail (json-array rest)) rest))
+    (let prefix (if dep (list Json (list-get-or forms 0 (json-null)) (list-get-or forms 1 (json-null))) (list Json (list-get-or forms 0 (json-null)))))
+    (let-ok changed (list-fold rows (ok prefix)
+      (lambda ((prior (Result (List Json))) (decl Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let row (items decl))
+          (let-ok next (map-value dep (list-get-or row 2 (json-null)) visit))
+          (ok (list-push acc (json-array (list Json (list-get-or row 0 (json-null)) (list-get-or row 1 (json-null)) next))))))))
+    (let-ok validated (check-map (json-array changed) direct))
+    (ok (json-array changed))))
+
+(def map-contextual () ((program Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (transform program visit #f))
+
+(def map-contextual-direct () ((program Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (transform program visit #t))

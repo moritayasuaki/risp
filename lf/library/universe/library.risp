@@ -10,7 +10,7 @@
 (import "data.risp" declare-data)
 (import "derived.risp" constructors)
 (import "std/test" expect)
-(export check-universes universe-terms universe-source replay-universes universe-audit)
+(export check-universes universe-terms universe-source replay-universes replay-signature universe-audit)
 
 ;; Give apply the surface type of each explicitly instantiated lemma.
 ;; This is only a matching hint. The kernel specializes the checked
@@ -164,9 +164,16 @@
     (let-ok terms (universe-terms files #f))
     (ok (json-array (join-args (list Json (json-string "universes")) terms)))))
 
+;; Extraction needs the normalized types and terms produced by replay.
+;; Always rebuild the whole signature from a fresh empty environment.
+(def replay-signature () ((block Json)) (Result (Map Json))
+  (match-result (check-block (pair (map-empty Json) (list Json)) block #t)
+    (ok result (ok (field result 0)))
+    (err why (err (Map Json) (string-concat "replay " why)))))
+
 (def replay-universes () ((block Json)) (Result Unit)
   (begin
-    (let-ok checked (universe-terms (list (Pair String Json) (pair "replay" block)) #t))
+    (let-ok checked (replay-signature block))
     (ok (unit))))
 
 (def universe-audit () ((files (List (Pair String Json)))) (Result Json)

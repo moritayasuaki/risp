@@ -1,0 +1,49 @@
+;; Each CMTT box captures one block of proof syntax. Its diagnostic name
+;; is supplied by a named substitution. The resulting module has no imports.
+(import "../data/terms.risp" refs)
+(import "../tactic/syntax.risp" render)
+(import "code.risp" tree-expr string-expr)
+(import "executable.risp" cmtt-link)
+(export bundle-template bundle-source)
+
+(def entry-type () () Json
+  (json-array (refs (list String "Pair" "String" "Json"))))
+
+(def result-type () () Json
+  (json-array (list Json (json-string "List") (entry-type))))
+
+(def label () ((value Json)) Json
+  (json-array (list Json (json-array (list Json (json-string "label") value)))))
+
+(def entry () ((file (Pair String Json))) (Result Json)
+  (begin
+    (let-ok block (tree-expr (field file 1)))
+    (let body (json-array (list Json (json-string "pair") (json-string "label") block)))
+    (let producer (json-array (list Json (json-string "box")
+      (label (json-string "String")) (entry-type) body)))
+    (ok (json-array (list Json (json-string "clo")
+      (label (json-string "String")) (entry-type) producer (label (string-expr (field file 0))))))))
+
+(def bundle () ((files (List (Pair String Json)))) (Result Json)
+  (begin
+    (let prefix (list Json (json-string "list") (entry-type)))
+    (let-ok body (list-fold files (ok prefix)
+      (lambda ((prior (Result (List Json))) (file (Pair String Json))) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let-ok fragment (entry file))
+          (ok (list-push acc fragment))))))
+    (let empty (list Json))
+    (let package (json-array (list Json (json-string "box") (json-array empty)
+      (result-type) (json-array body))))
+    (let output (json-array (list Json (json-string "emit") (json-string "proofs")
+      (json-array empty) (result-type) package)))
+    (ok (json-array (list Json (json-string "contextual")
+      (json-array (refs (list String "phases" "1"))) (json-array (list Json (json-string "base"))) output)))))
+
+(def bundle-template () ((files (List (Pair String Json)))) (Result String)
+  (begin (let-ok tree (bundle files)) (ok (render tree))))
+
+;; Packing conveys no trust. The caller still verifies the imported proofs.
+(def bundle-source () ((files (List (Pair String Json)))) (Result String)
+  (begin (let-ok tree (bundle files)) (cmtt-link tree (list Json))))

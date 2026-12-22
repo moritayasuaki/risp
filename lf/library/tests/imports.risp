@@ -1,6 +1,6 @@
-;; Direct imports, a staged theorem producer and its ordinary residual.
+;; Import proofs from a self-contained module specialized by CMTT.
 (import "../examples/imports.risp" lemmas)
-(import "../stage.risp" stage-library)
+(import "../stage.risp" stage-library library-template)
 (import "fixtures.risp" stage-terms)
 (import "../tactic/syntax.risp" tail)
 (import "../tree.risp" replace-one)
@@ -22,6 +22,35 @@
         (let program (string-join (list String
           "(import " (json-stringify (json-string path)) " proofs)\n" client) ""))
         (risp-output (list String (risp-path) "-") program "could not import staged library"))))))
+
+;; Inspection exposes structured contextual code. Specialization leaves
+;; only ordinary definitions with one public entry point.
+(def test-cmtt-bundle () () (Result Unit)
+  (begin
+    (let files (list (Pair String Json)
+      (pair "first" (json-array (list Json (json-string "lf"))))
+      (pair "second" (json-array (list Json (json-string "universes"))))))
+    (let-ok template (library-template (list-map files
+      (lambda ((file (Pair String Json))) (Pair String Json) file))))
+    (let-ok root (expect (string-contains template "(contextual (phases 1)") "expected a CMTT module"))
+    (let-ok boxes (expect (lex-equal (list-len (string-split template "(clo ")) 3)
+      "expected one contextual substitution per named block"))
+    (let-ok source (stage-library files))
+    (let-ok ordinary (expect (if (string-contains source "(staged ") #f #t) "native stage survived"))
+    (let-ok public (risp-output (list String (risp-path) "check" "-") source "cannot check bundle"))
+    (expect (string-equal (string-trim public) "Ready (proofs)") public)))
+
+(def test-empty-bundle () () (Result Unit)
+  (begin
+    (let-ok output (consume (list (Pair String Json))
+      "(def main () () Unit (print (format-u32 (list-len (proofs)))))"))
+    (expect (string-equal (string-trim output) "0") output)))
+
+(def test-non-syntax-leaf () () (Result Unit)
+  (match-result (stage-library (list (Pair String Json)
+      (pair "bad" (json-array (list Json (json-null))))))
+    (ok _ (err Unit "unexpected null leaf"))
+    (err reason (expect (string-contains reason "expected a syntax token or array") reason))))
 
 ;; A second client imports the bundle and appends this staged theorem.
 (def theorems () ((theorem (Fn (Symbol Datum Datum Datum) (Result Datum))))

@@ -4,7 +4,8 @@
 (import "../../../bootstrap/reader.risp" boot-read lex-equal lex-identifier)
 (import "../tactic/syntax.risp" atom items head tail)
 (import "std/test" expect)
-(export theorem-source foundation-source module-source read-datum)
+(import "../binary.risp" risp-path risp-output)
+(export theorem-source foundation-source module-source read-datum read-program)
 
 (def tag () ((fields (List Json))) String
   (atom (list-get-or fields 0 (json-null))))
@@ -97,10 +98,10 @@
 ;; use the general reader. Both paths still validate every Datum below.
 (def read-host () ((output String)) (Result (List Json))
   (begin
-    (let-ok canonical (regex-test "^[a-zA-Z0-9#()_ -]+\\n?$" output))
+    (let-ok canonical (regex-test "^[a-zA-Z0-9#()_ >-]+\\n?$" output))
     (if canonical
       (begin
-        (let-ok quoted (regex-replace "([a-zA-Z0-9#_-]+)" (string-trim output) "\"$1\""))
+        (let-ok quoted (regex-replace "([a-zA-Z0-9#_>-]+)" (string-trim output) "\"$1\""))
         (let opened (string-join (string-split quoted "(") "["))
         (let closed (string-join (string-split opened ")") "]"))
         (match-result (from-tagged (json-parse (string-join (string-split closed " ") ",")))
@@ -115,6 +116,13 @@
     (let-ok one (expect (lex-equal (list-len forms) 1) "expected one datum"))
     (let-ok raw (unwrap (list-get-or forms 0 (json-null)) "datum"))
     (decode raw (list Json))))
+
+;; The producer is a trusted Risp function returning one quoted Datum.
+(def read-program () ((file String) (producer String)) (Result Json)
+  (begin
+    (let-ok output (risp-output (list String (risp-path) "run" file producer) ""
+      "could not read contextual code"))
+    (read-datum output)))
 
 (def host-list () ((output String)) (Result (List Json))
   (begin

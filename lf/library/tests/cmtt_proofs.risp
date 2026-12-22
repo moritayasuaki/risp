@@ -1,0 +1,70 @@
+;; Probe the same boundary used by constructors and stage-rw. An ordinary
+;; import is available to runtime boxes, including dead ones during checking.
+(import "../staged/executable.risp" cmtt-link)
+(import "../staged/datum.risp" read-program)
+(import "../staged/code.risp" string-expr)
+(import "../binary.risp" risp-output risp-path)
+(import "../stage.risp" stage-definitions)
+(import "../tree.risp" same-node)
+(import "std/test" expect)
+
+(def here () () String "lf/library/tests/cmtt_proofs.risp")
+
+(def increment () ((x U32)) U32 (add x 1))
+
+(def runtime () () Json
+  (json-array (list Json (json-string "import") (string-expr (here)) (json-string "increment"))))
+
+(def live () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (box () U32 (increment 41))))))
+
+(def test-runtime-import () () (Result Unit)
+  (begin
+    (let-ok program (read-program (here) "live"))
+    (let-ok source (cmtt-link program (list Json (runtime))))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer")
+      source "could not call the linked runtime function"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def dead () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (if #t (lift U32 42) (box () U32 (increment #f)))))))
+
+(def early () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (lift U32 (increment 41))))))
+
+(def reject () ((name String) (link Json) (message String)) (Result Unit)
+  (begin
+    (let-ok program (read-program (here) name))
+    (match-result (cmtt-link program (list Json link))
+      (ok _ (err Unit "accepted an invalid runtime dependency"))
+      (err why (expect (string-contains why message) why)))))
+
+(def test-import-scope () () (Result Unit)
+  (begin
+    (let-ok checked (reject "dead" (runtime) "expected U32"))
+    (let-ok closed (reject "early" (runtime) "unsupported build operation increment"))
+    (let forged (json-array (list Json (json-string "export") (json-string "increment"))))
+    (reject "live" forged "expected a runtime import")))
+
+;; Compare syntax before tactic expansion. The same binders must give
+;; nested Pi and lambda terms in the same order, with tactics still intact.
+(def declarations () ((define (Fn (Symbol Datum Datum Datum) (Result Datum)))
+    (theorem (Fn (Symbol Datum Datum Datum) (Result Datum)))) (List (Result Datum))
+  (list (Result Datum)
+    (invoke define (symbol explicit-id) (quote ((p Prop) (h (Holds p)))) (quote (Holds p)) (quote h))
+    (invoke theorem (symbol tactic-id) (quote ((q Prop) (e (Holds q)))) (quote (Holds q))
+      (quote ((intro q e) (exact e))))))
+
+(def expected () () Datum
+  (quote (lf
+    (theorem explicit-id (Pi (p Prop) (Pi (h (Holds p)) (Holds p))) (lam p (lam h h)))
+    (theorem tactic-id (Pi (q Prop) (Pi (e (Holds q)) (Holds q))) (by (intro q e) (exact e))))))
+
+(def test-constructor-trees () () (Result Unit)
+  (begin
+    (let-ok file (stage-definitions (here)))
+    (let-ok target (read-program (here) "expected"))
+    (expect (same-node (field file 1) target) "proof constructors changed the syntax tree")))

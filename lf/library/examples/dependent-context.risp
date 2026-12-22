@@ -1,0 +1,63 @@
+;; Reuse one operation at two different contexts. The operation knows
+;; neither the number of caller variables nor how the point was computed.
+(import "../contextual.risp" read-contextual stage-contextual contextual-residual)
+(import "../universe/library.risp" replay-universes)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+(export declarations native-example proof main)
+
+(def declarations () () Datum
+  (quote
+    (contextual (dependent u v)
+      ;; For any G, given a type A and a point a : A over G, extend G
+      ;; by a family B and a section s. Evaluation produces s a : B a.
+      (letbox evaluate
+        (ctx-lam G ((carrier (Type u)) (point (clo carrier (wk G))))
+          (box (G (B (Pi (z (clo carrier (wk G))) (Type v)))
+                  (s (Pi (t (clo carrier (wk G))) (app B t))))
+            (app B (clo point (wk G)))
+            (app s (clo point (wk G))))))
+
+      (letbox type-of-x (box ((T (Type u)) (x T)) (Type u) T))
+      (letbox at-x (box ((T (Type u)) (x T)) T x))
+      (letbox eval-at-x
+        (ctx-app evaluate ((T (Type u)) (x T))
+          ((carrier type-of-x) (point at-x))))
+
+      ;; The point in this context is f x. Labels can be supplied in
+      ;; either order, even when the second formal depends on the first.
+      (letbox domain (box ((A (Type u)) (x A) (f (Pi (a A) A))) (Type u) A))
+      (letbox image (box ((A (Type u)) (x A) (f (Pi (a A) A))) A (app f x)))
+      (emit eval-at-image
+        (ctx-app evaluate ((A (Type u)) (x A) (f (Pi (a A) A)))
+          ((point image) (carrier domain)))))))
+
+(def proof () () (Result (Pair String Json))
+  (begin
+    (let file "lf/library/examples/dependent-context.risp")
+    (let-ok program (read-contextual (string-concat file "") "declarations"))
+    (let-ok terms (stage-contextual program))
+    (ok (pair file terms))))
+
+;; The native path can use exactly the same context abstraction syntax.
+(def native-example () () Datum
+  (quote
+    (contextual
+      (letbox increment (ctx-lam G ((value U32))
+        (box (G) U32 (add (clo value (wk G)) 1))))
+      (letbox fixed (box () U32 20))
+      (letbox open (box ((n U32)) U32 n))
+      (letbox left (ctx-app increment () ((value fixed))))
+      (letbox right (ctx-app increment ((n U32)) ((value open))))
+      (emit total (box ((x U32)) U32 (add (clo left ()) (clo right ((n x)))))))))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok file (proof))
+    (let-ok valid (replay-universes (field file 1)))
+    (let-ok example (read-contextual "lf/library/examples/dependent-context.risp" "native-example"))
+    (let-ok code (contextual-residual example))
+    (let-ok answer (risp-output (list String (risp-path) "run" "-" "total" "(word 20)")
+      code "could not run total"))
+    (let-ok result (expect (string-equal (string-trim answer) "(word 42)") "expected 42"))
+    (ok (print "Replayed eval-at-image and computed 42"))))

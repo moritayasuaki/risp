@@ -1,0 +1,201 @@
+(import "../contextual.risp" read-contextual stage-contextual contextual-residual map-contextual)
+(import "../binary.risp" risp-path risp-output)
+(import "../examples/contextual.risp" fold-add)
+(import "../tree.risp" contains-term)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/contextual.risp" name))
+
+(def reject () ((name String) (why String)) (Result Unit)
+  (begin
+    (let-ok program (input name))
+    (match-result (stage-contextual program)
+      (ok _ (err Unit "accepted invalid contextual code"))
+      (err message (expect (string-contains message why) message)))))
+
+(def evaluate () ((program Json)) (Result Unit)
+  (begin
+    (let-ok code (contextual-residual program))
+    (let-ok answer (risp-output (list String (risp-path) "run" "-" "answer") code "cannot run answer"))
+    (expect (string-equal (string-trim answer) "(word 42)") answer)))
+
+(def run-closed () ((name String)) (Result Unit)
+  (begin
+    (let-ok program (input name))
+    (evaluate program)))
+
+;; The two labels are reversed AND the arguments exchange x and y.
+;; The unused parameter witnesses weakening in the caller's context.
+(def swap () () Datum
+  (quote (contextual
+    (letbox first-of (box ((x U32) (y U32)) U32 x))
+    (letbox flipped (box ((x U32) (y U32) (unused Bool)) U32
+      (clo first-of ((y x) (x y)))))
+    (emit answer (box () U32 (clo flipped ((unused #t) (y 42) (x 3))))))))
+
+(def test-simultaneous-renaming () () (Result Unit) (run-closed "swap"))
+
+;; The callee's local y cannot capture the caller's y. The ordinary
+;; variable plus and modal variable plus have different scopes.
+(def hygiene () () Datum
+  (quote (contextual
+    (letbox plus (box ((x U32)) U32 (let (y U32) 2 (add y x))))
+    (letbox caller (box ((plus U32) (y U32)) U32
+      (add (clo plus ((x y))) plus)))
+    (emit answer (box () U32 (clo caller ((y 39) (plus 1))))))))
+
+(def test-binder-hygiene () () (Result Unit) (run-closed "hygiene"))
+
+(def closed () () Datum
+  (quote (contextual
+    (letbox twenty-one (box () U32 21))
+    (emit answer (box () U32 (add (clo twenty-one ()) (clo twenty-one ())))))))
+
+(def test-closed-code-reuse () () (Result Unit) (run-closed "closed"))
+
+(def inspected () () Datum
+  (quote (contextual
+    (letbox branch (box ((flag Bool) (n U32)) U32 (if flag n 0)))
+    (emit answer (box () U32 (let (tmp U32) 21
+      (clo branch ((n (add tmp tmp)) (flag (is-zero 0))))))))))
+
+;; The initializer sees the outer scope. The body and both substitution
+;; arguments see the extended one. An unrelated box starts fresh.
+(def observe () ((ctx Json) (expr Json)) (Result Json)
+  (begin
+    (let token (json-as-string expr))
+    (let text (field token 1))
+    (let found (contains-term ctx (json-string "tmp")))
+    (let-ok scope (if (string-equal text "tmp") (expect found "missing binder")
+      (if (if (string-equal text "21") #t (string-equal text "flag"))
+        (expect (if found #f #t) "binder leaked") (ok (unit)))))
+    (ok expr)))
+
+(def test-under-a-binder () () (Result Unit)
+  (begin
+    (let-ok program (input "inspected"))
+    (let-ok observed (map-contextual program (fn-val observe)))
+    (evaluate observed)))
+
+(def test-specialize-open-code () () (Result Unit)
+  (begin
+    (let-ok program (read-contextual "lf/library/examples/contextual.risp" "declarations"))
+    (let-ok folded (map-contextual program (fn-val fold-add)))
+    (let-ok code (contextual-residual folded))
+    (let-ok constant (expect (string-contains code "(let delta U32 2)") "missed static addition"))
+    (let-ok dynamic (expect (string-contains code "(add x step)") "lost dynamic addition"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "advance-twice" "(word 38)")
+      code "specialized code failed"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def duplicate-context () () Datum
+  (quote (contextual (emit f (box ((x U32) (x U32)) U32 x)))))
+
+(def repeated-box () () Datum
+  (quote (contextual (letbox a (box () Bool #f)) (letbox a (box () Bool #t))
+    (emit f (box () Bool (clo a ()))))))
+
+(def test-distinct-bindings () () (Result Unit)
+  (begin
+    (let-ok ordinary (reject "duplicate-context" "duplicate binding x"))
+    (reject "repeated-box" "duplicate box a")))
+
+(def missing () () Datum
+  (quote (contextual (letbox k (box ((x U32)) U32 42))
+    (emit f (box ((x U32)) U32 (clo k ()))))))
+
+(def extra () () Datum
+  (quote (contextual (letbox k (box () U32 42))
+    (emit f (box () U32 (clo k ((extra 0))))))))
+
+(def repeated () () Datum
+  (quote (contextual (letbox k (box ((x U32)) U32 x))
+    (emit f (box () U32 (clo k ((x 0) (x 1))))))))
+
+(def malformed () () Datum
+  (quote (contextual (letbox k (box () U32 42))
+    (emit f (box () U32 (clo k bogus))))))
+
+(def test-total-exact-substitution () () (Result Unit)
+  (begin
+    (let-ok required (reject "missing" "missing substitution for x"))
+    (let-ok no-extra (reject "extra" "extra substitution binding"))
+    (let-ok once (reject "repeated" "duplicate binding x"))
+    (reject "malformed" "expected a list of bindings")))
+
+(def escape () () Datum
+  (quote (contextual (letbox bad (box () U32 caller))
+    (emit f (box ((caller U32)) U32 (clo bad ()))))))
+
+(def recursive () () Datum
+  (quote (contextual (letbox bad (box () U32 (clo bad ())))
+    (emit f (box () U32 0)))))
+
+(def bare () () Datum
+  (quote (contextual (letbox val (box () U32 42)) (emit f (box () U32 val)))))
+
+(def test-separated-contexts () () (Result Unit)
+  (begin
+    (let-ok capture (reject "escape" "unknown owner caller"))
+    (let-ok cycle (reject "recursive" "unknown box bad"))
+    (reject "bare" "unknown owner val")))
+
+(def wrong () () Datum
+  (quote (contextual (letbox k (box ((x U32)) U32 x))
+    (emit f (box () U32 (clo k ((x #t))))))))
+
+(def unused () () Datum
+  (quote (contextual (letbox bad (box () U32 #t)) (emit f (box () U32 42)))))
+
+(def test-native-types () () (Result Unit)
+  (begin
+    (let-ok actual (reject "wrong" "expected U32"))
+    (reject "unused" "expected U32")))
+
+(def unused-branch () () Datum
+  (quote (contextual (emit f (box () U32 (if #t 1 #f))))))
+
+(def wrong-binder () () Datum
+  (quote (contextual (emit f (box () U32 (let (x U32) x x))))))
+
+(def invalid-sort () () Datum
+  (quote (contextual (emit f (box ((a String)) String a)))))
+
+(def test-lexical-scope-and-types () () (Result Unit)
+  (begin
+    (let-ok dead (reject "unused-branch" "expected U32"))
+    (let-ok fresh (reject "wrong-binder" "unknown owner x"))
+    (reject "invalid-sort" "expected U32, Bool or Datum")))
+
+(def move-twice () () Datum
+  (quote (contextual (letbox discard (box ((x Datum)) Datum (empty)))
+    (emit f (box ((d Datum)) Datum
+      (cons (clo discard ((x d))) (clo discard ((x d)))))))))
+
+(def test-ownership-preserved () () (Result Unit)
+  (reject "move-twice" "possibly moved place"))
+
+(def effect () () Datum
+  (quote (contextual (emit f (box () U32 (print 1))))))
+
+(def test-no-host-operations () () (Result Unit)
+  (reject "effect" "unknown contextual operation"))
+
+(def lit () () Datum (quote (contextual (emit f (box () U32 1)))))
+
+(def bad-map () ((name String) (replacement String) (why String)) (Result Unit)
+  (begin
+    (let-ok program (input name))
+    (match-result (map-contextual program
+      (lambda ((ctx Json) (term Json)) (Result Json) (ok (json-string (string-concat replacement "")))))
+      (ok _ (err Unit "accepted an invalid transformation"))
+      (err message (expect (string-contains message why) message)))))
+
+(def test-recheck-transforms () () (Result Unit)
+  (begin
+    (let-ok typed (bad-map "lit" "#t" "expected U32"))
+    (let-ok captured (bad-map "lit" "x" "unknown owner x"))
+    (let-ok injected (bad-map "lit" "1) (print 2" "invalid syntax atom"))
+    ;; Even a callback that would repair every body cannot hide bad input.
+    (bad-map "unused" "1" "expected U32")))

@@ -1,6 +1,8 @@
 ;; Import a zero-argument Datum producer from the test module. Keep even
 ;; invalid declarations as data until the parser or checker under test.
-(import "../staged/datum.risp" read-datum)
+(import "../staged/datum.risp" read-datum read-program)
+(import "../staged/code.risp" literal)
+(import "../staged/executable.risp" cmtt-link)
 (import "../binary.risp" risp-path risp-output)
 (import "../tactic/syntax.risp" items tail atom)
 (import "../tree.risp" replace-one)
@@ -13,12 +15,12 @@
 (def load-input () ((path String) (name String) (tag String) (single Bool)) (Result Json)
   (begin
     (let-ok valid (expect (lex-identifier (string-concat name "")) "expected a fixture name"))
-    (let-ok constructor (risp-output (list String (risp-path) "residual" "lf/library/staged/fixtures.risp")
-      "" "cannot stage fixture constructor"))
+    (let-ok templates (read-program "lf/library/staged/fixtures.risp" "templates"))
+    (let-ok constructor (cmtt-link templates (list Json)))
     (let program (string-join (list String
-      "(import" (json-stringify (json-string (string-concat path ""))) "(" name "as input-data))"
+      "(import" (literal (string-concat path "")) "(" name "as input-data))"
       constructor "(def collect () () Datum (make-input (symbol" tag ")"
-      (if single "(cons (input-data) (quote ()))" "(input-data)") "))") " "))
+      (if single "(cons (input-data) (quote ()))" "(input-data)") ")) (export collect)") " "))
     (let-ok output (risp-output (list String (risp-path) "run" "-" "collect")
       program (string-concat "cannot load fixture from " path)))
     (read-datum output)))

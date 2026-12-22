@@ -1,0 +1,183 @@
+;; A state carries one remaining work budget and an append-only package
+;; table. Values are scalar literals or private names indexing that table.
+;; There is no operation to invoke a Risp callback or execute final code.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" atom items tail copy-map)
+(import "../tree.risp" same-node)
+(import "phase-core.risp" after-fields)
+(import "std/test" expect)
+(export generate-phases package-name)
+
+(def package-name () ((i U32)) Json
+  (json-string (string-concat "__cm-package-" (format-u32 i))))
+
+(def allocate () ((state (Pair U32 (List Json))) (params Json) (ty Json) (body Json))
+    (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let id (package-name (list-len (field state 1))))
+    (let package (json-array (list Json params ty body)))
+    (ok (pair (pair (field state 0) (list-push (field state 1) package)) id))))
+
+(def apply-package () ((state (Pair U32 (List Json))) (name String) (args (List Json)))
+    (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let-ok index (from-checked (parse-u32 (list-get-or (string-split name "__cm-package-") 1 ""))
+      "invalid build operation"))
+    (let package (items (list-get-or (field state 1) index (json-null))))
+    (let params (items (list-get-or package 0 (json-null))))
+    (let-ok found (expect (if (lex-equal (list-len package) 3)
+      (lex-equal (list-len params) (list-len args)) #f) "invalid build package application"))
+    (let-mut local (map-empty Json))
+    (let-mut i 0)
+    (for-each param params
+      (begin
+        (let key (atom (list-get-or (items param) 0 (json-null))))
+        (assign-root local (map-put local key (list-get-or args i (json-null))))
+        (assign-root i (add i 1))
+        (unit)))
+    (visit state local 0 (list-get-or package 2 (json-null)))))
+
+;; Visit arguments left to right, threading the updated budget and store.
+(def sequence () ((state (Pair U32 (List Json))) (env (Map Json)) (depth U32)
+    (prefix (List Json)) (args (List Json))) (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let-ok done (list-fold args (ok (pair state prefix))
+      (lambda ((prior (Result (Pair (Pair U32 (List Json)) (List Json)))) (arg Json))
+          (Result (Pair (Pair U32 (List Json)) (List Json)))
+        (begin
+          (let-ok acc prior)
+          (let-ok next (visit (field acc 0) (copy-map (json-object env)) depth arg))
+          (ok (pair (field next 0) (list-push (field acc 1) (field next 1))))))))
+    (ok (pair (field done 0) (json-array (field done 1))))))
+
+;; Divide the iteration count for logarithmic stack usage. Both halves
+;; share the accumulator and budget. Even a trivial step costs one visit.
+(def iterate () ((current (Pair (Pair U32 (List Json)) Json)) (env (Map Json))
+    (binder String) (step Json) (n U32)) (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let-ok fits (expect (i64-le (u32-to-i64 n) (u32-to-i64 (field (field current 0) 0)))
+      "CMTT build budget exhausted"))
+    (if (is-zero n) (ok current)
+    (if (lex-equal n 1)
+      (visit (field current 0) (map-put env binder (field current 1)) 0 step)
+      (begin
+        (let quotient (i64-div (u32-to-i64 n) +2))
+        (let bounded (i64-to-u32 (field quotient 1)))
+        (let half (field bounded 1))
+        (let template (list Json step))
+        (let-ok left (iterate current (copy-map (json-object env)) (string-concat binder "")
+          (list-get-or template 0 (json-null)) half))
+        (iterate left env binder (list-get-or template 0 (json-null)) (lex-sub n half)))))))
+
+(def number () ((value Json)) (Result U32)
+  (from-checked (parse-u32 (atom value)) "expected a build word"))
+
+(def boolean () ((value Bool)) Json (json-string (if value "#t" "#f")))
+
+(def evaluate () ((state (Pair U32 (List Json))) (env (Map Json)) (xs (List Json)))
+    (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (let a (list-get-or xs 1 (json-null)))
+    (let b (list-get-or xs 2 (json-null)))
+    (let c (list-get-or xs 3 (json-null)))
+    (if (if (string-equal op "symbol") #t (string-equal op "unit"))
+      (ok (pair state (json-array xs)))
+    (if (string-equal op "code")
+      (begin
+        (let-ok body (visit state env 1 c))
+        (allocate (field body 0) a b (field body 1)))
+    (if (string-equal op "lift")
+      (begin
+        (let-ok value (visit state env 0 b))
+        (allocate (field value 0) (json-array (list Json)) a (field value 1)))
+    (if (string-equal op "glet")
+      (begin
+        (let-ok init (visit state (copy-map (json-object env)) 0 c))
+        (visit (field init 0) (map-put env (atom a) (field init 1)) 0 (list-get-or xs 4 (json-null))))
+    (if (string-equal op "fold-u32")
+      (begin
+        (let binding (items b))
+        (let-ok count (visit state (copy-map (json-object env)) 0 a))
+        (let-ok n (number (field count 1)))
+        (let-ok init (visit (field count 0) (copy-map (json-object env)) 0 (list-get-or binding 2 (json-null))))
+        (iterate init env (atom (list-get-or binding 0 (json-null))) c n))
+    (if (string-equal op "if")
+      (begin
+        (let-ok test (visit state (copy-map (json-object env)) 0 a))
+        (visit (field test 0) env 0 (if (string-equal (atom (field test 1)) "#t") b c)))
+      (begin
+        (let-ok evaluated (sequence state env 0 (list Json) (tail (json-array xs))))
+        (let args (items (field evaluated 1)))
+        (let next (field evaluated 0))
+        (if (string-equal op "symbol-equal")
+          (ok (pair next (boolean (same-node (list-get-or args 0 (json-null)) (list-get-or args 1 (json-null))))))
+        (if (string-equal op "is-zero")
+          (begin
+            (let-ok n (number (list-get-or args 0 (json-null))))
+            (ok (pair next (boolean (is-zero n)))))
+        (if (string-equal op "add")
+          (begin
+            (let-ok x (number (list-get-or args 0 (json-null))))
+            (let-ok y (number (list-get-or args 1 (json-null))))
+            (ok (pair next (json-string (format-u32 (add x y))))))
+          (apply-package next op args)))))))))))))
+
+;; Depth is relative to the constructing phase. Cross a quotation by
+;; increasing it and cross only the producer of an escape by decreasing
+;; it. At depth one the producer runs now, even under a future branch.
+(def construct () ((state (Pair U32 (List Json))) (env (Map Json)) (depth U32) (xs (List Json)))
+    (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (if (if (string-equal op "quote") #t (string-equal op "symbol"))
+      (ok (pair state (json-array xs)))
+    (if (string-equal op "code")
+      (begin
+        (let-ok body (visit state env (add depth 1) (list-get-or xs 3 (json-null))))
+        (ok (pair (field body 0) (json-array (list Json (json-string "code")
+          (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null)) (field body 1))))))
+    (if (string-equal op "splice")
+      (begin
+        (let-ok producer (visit state (copy-map (json-object env)) (lex-sub depth 1)
+          (list-get-or xs 3 (json-null))))
+        (let prefix (if (lex-equal depth 1) (list Json (field producer 1))
+          (list Json (json-string "splice") (list-get-or xs 1 (json-null))
+            (list-get-or xs 2 (json-null)) (field producer 1))))
+        (let args (after-fields xs 4))
+        (sequence (field producer 0) env depth prefix args))
+      (sequence state env depth (list Json) xs))))))
+
+;; Every evaluation and construction visit spends one tick before
+;; descending. No nested call, argument, export or phase resets it.
+(def visit () ((state (Pair U32 (List Json))) (env (Map Json)) (depth U32) (expr Json))
+    (Result (Pair (Pair U32 (List Json)) Json))
+  (begin
+    (let-ok tick (expect (if (is-zero (field state 0)) #f #t) "CMTT build budget exhausted"))
+    (let next (pair (lex-sub (field state 0) 1) (field state 1)))
+    (if (string-equal (json-kind expr) "string")
+      (if (is-zero depth)
+        (begin
+          (let key (atom expr))
+          (ok (pair next (map-get-or env key (json-string key)))))
+        (ok (pair next expr)))
+      (if (is-zero depth) (evaluate next env (items expr)) (construct next env depth (items expr))))))
+
+;; After the first phase, each root names a closed nullary generator.
+(def advance () ((state (Pair U32 (List Json))) (remaining U32) (roots Json))
+    (Result (Pair (List Json) (List Json)))
+  (if (is-zero remaining) (ok (pair (field state 1) (items roots)))
+    (begin
+      (let calls (list-map (items roots) (lambda ((id Json)) Json (json-array (list Json id)))))
+      (let-ok next (sequence state (map-empty Json) 0 (list Json) calls))
+      (advance (field next 0) (lex-sub remaining 1) (field next 1)))))
+
+(def generate-phases () ((depth U32) (exports (List Json)) (budget U32))
+    (Result (Pair (List Json) (List Json)))
+  (begin
+    (let-ok valid (expect (if (is-zero depth) #f (if (is-zero (list-len exports)) #f
+      (i64-le (u32-to-i64 depth) +128))) "invalid phase count or no exports"))
+    (let generators (list-map exports
+      (lambda ((entry Json)) Json (list-get-or (items entry) 4 (json-null)))))
+    (let-ok first (sequence (pair budget (list Json)) (map-empty Json) 0 (list Json) generators))
+    (advance (field first 0) (lex-sub depth 1) (field first 1))))

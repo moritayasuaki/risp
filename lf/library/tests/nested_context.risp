@@ -1,0 +1,121 @@
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "../contextual.risp" read-contextual contextual-bounded contextual-direct
+  stage-contextual contextual-residual)
+(import "../binary.risp" risp-path risp-output)
+(import "../tactic/syntax.risp" items head)
+(import "../tree.risp" replace-one)
+(import "std/test" expect)
+
+(def sample () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/nested_context.risp" name))
+
+(def run-answer () ((source String)) (Result Unit)
+  (begin
+    (let-ok answer (risp-output (list String (risp-path) "run" "-" "answer") source "could not run answer"))
+    (expect (string-equal (string-trim answer) "(word 42)") answer)))
+
+;; Both public entry points should specialize the same structured program.
+;; Reversed labels have different types so positional application would fail.
+(def test-nested-closures () () (Result Unit)
+  (begin
+    (let-ok example (read-contextual "lf/library/examples/nested-context.risp" "declarations"))
+    (let source (items example))
+    (let-ok checked (stage-contextual (json-array source)))
+    (let-ok code (contextual-bounded checked 256))
+    (let-ok direct (contextual-direct (json-array source)))
+    (let-ok same (expect (string-equal code direct) "replaying checked syntax changed the program"))
+    (let-ok core (expect (if (string-contains code "fold-u32") #f #t) "residual fold"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "advance" "(word 39)")
+      code "advance failed"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def three () () Datum
+  (quote (contextual (phases 3) (base)
+    (emit answer () U32
+      (glet x U32 39
+        (box () (Code () (Code () U32))
+          (box () (Code () U32)
+            (box () U32
+              (clo () U32 (lift U32
+                (add 1 (clo () U32 (lift U32
+                  (add 2 (clo () U32 (lift U32 x) ()))) ()))) ())))))))))
+
+(def test-three-boundaries () () (Result Unit)
+  (begin
+    (let-ok program (sample "three"))
+    (let-ok code (contextual-residual program))
+    (run-answer code)))
+
+(def composed () () Datum
+  (quote (contextual (phases 2) (base)
+    (emit answer () U32
+      (box () (Code () U32)
+        (contextual
+          (letbox sum (ctx-lam (G H) ((a G U32) (b H U32))
+            (box (G H) U32 (add (clo a (wk G)) (clo b (wk H))))))
+          (letbox first-value (box () U32 40))
+          (letbox second-value (box () U32 2))
+          (emit local (ctx-app sum ((G ()) (H ())) ((a first-value) (b second-value))))))))))
+
+(def test-polymorphic-generator () () (Result Unit)
+  (begin
+    (let-ok program (sample "composed"))
+    (let-ok checked (stage-contextual program))
+    (let-ok code (contextual-bounded checked 256))
+    (run-answer code)))
+
+(def sharing () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32
+      (glet unused (Code () U32) (lift U32 99)
+        (glet value (Code () U32) (lift U32 21)
+          (box () U32 (add (clo () U32 value ()) (clo () U32 value ())))))))))
+
+(def test-package-sharing () () (Result Unit)
+  (begin
+    (let-ok program (sample "sharing"))
+    (let-ok code (contextual-bounded program 50))
+    (let-ok forms (boot-read (string-concat code "")))
+    (let defs (list-filter forms (lambda ((term Json)) Bool (string-equal (head term) "def"))))
+    (let-ok count (expect (lex-equal (list-len defs) 3) "expected two helpers and one wrapper"))
+    (let-ok unused (expect (if (string-contains code "99") #f #t) "unreachable helper survived"))
+    (run-answer code)))
+
+(def missing () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit f () U32 (box () U32 (clo ((x U32)) U32 (box ((y U32)) U32 y) ()))))))
+
+(def duplicate () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit f () U32 (box () U32 (clo ((x U32)) U32 (box ((y U32)) U32 y) ((x 1) (x 2))))))))
+
+(def reject () ((program Json) (why String)) (Result Unit)
+  (match-result (contextual-bounded program 100)
+    (ok _ (err Unit "accepted invalid input"))
+    (err message (expect (string-contains message why) message))))
+
+(def test-check-closure-labels () () (Result Unit)
+  (begin
+    (let-ok first (sample "missing"))
+    (let-ok second (sample "duplicate"))
+    (let-ok incomplete (reject first "missing substitution"))
+    (reject second "duplicate binding")))
+
+(def simple () () Datum
+  (quote (contextual (phases 1) (base) (emit f () U32 (lift U32 42)))))
+
+(def test-check-envelopes () () (Result Unit)
+  (begin
+    (let-ok input (sample "simple"))
+    (let source (items input))
+    (let-ok forged (replace-one (json-array source) (json-string "f") (json-string "__cm-package-0")))
+    (let-ok reserved (reject forged "reserved"))
+    (let-ok injection (replace-one (json-array source) (json-string "42")
+      (json-string "\"first\" \"second\"")))
+    (let-ok safe (reject injection "invalid string token"))
+    (list-fold (list String "0" "129") (ok (unit))
+      (lambda ((prior (Result Unit)) (depth String)) (Result Unit)
+        (begin
+          (let-ok valid prior)
+          (let-ok bad (replace-one (json-array source) (json-string "1") (json-string depth)))
+          (reject bad "expected 1 to 128"))))))

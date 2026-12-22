@@ -1,0 +1,46 @@
+;; A data context G and a logical context H can be supplied independently.
+;; A step expects evidence from H before operating on data from G.
+(import "../contextual.risp" read-contextual contextual-direct)
+(import "../binary.risp" risp-path risp-output)
+(import "../tactic/syntax.risp" render)
+(import "std/test" expect)
+(export declarations client main)
+
+(def declarations () () Datum
+  (quote
+    (contextual (dependent u)
+      (letbox iterate
+        (ctx-lam (G H)
+          ((carrier G (Type u)) (start G (clo carrier (wk G)))
+           (law H Prop) (evidence H (clo law (wk H))))
+          (box (G H (step (Pi (h (clo law (wk H)))
+                           (Pi (n (clo carrier (wk G))) (clo carrier (wk G))))))
+            (clo carrier (wk G))
+            (apps step (clo evidence (wk H))
+              (apps step (clo evidence (wk H)) (clo start (wk G)))))))
+
+      (letbox domain (box ((A (Type u)) (x A)) (Type u) A))
+      (letbox initial (box ((A (Type u)) (x A)) A x))
+      (letbox identity-law (box ((P Prop)) Prop (Pi (p P) P)))
+      (letbox identity-proof (box ((P Prop)) (Pi (p P) P) (lam p p)))
+      (emit iterate-twice
+        (ctx-app iterate ((H ((P Prop))) (G ((A (Type u)) (x A))))
+          ((law identity-law) (carrier domain) (start initial) (evidence identity-proof)))))))
+
+;; This ordinary Risp client sees only the start value and the function.
+(def client () () Datum
+  (quote (def demo () () U32
+    ((inst iterate-twice U32) 40 (lambda ((n U32)) U32 (add n 1))))))
+
+(def main () () (Result Unit)
+  (begin
+    (let file "lf/library/examples/erased-context.risp")
+    (let-ok source (read-contextual (string-concat file "") "declarations"))
+    (let-ok code (contextual-direct source))
+    (let-ok caller (read-contextual file "client"))
+    (let-ok answer (risp-output (list String (risp-path) "run" "-" "demo")
+      (string-join (list String (string-concat code "") (render caller)) "\n")
+      "erased function did not run"))
+    (let-ok valid (expect (string-equal (string-trim answer) "(word 42)") (string-concat answer "")))
+    (print code)
+    (ok (print (string-trim answer)))))

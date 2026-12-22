@@ -1,0 +1,150 @@
+;; Typecheck and specialize a structured module without invoking native
+;; staging. The only child checks are of ordinary core definitions.
+(import "../../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../tactic/syntax.risp" items atom head tail render)
+(import "../data/terms.risp" join-args)
+(import "phase-check.risp" check-build check-stage-name)
+(import "phase-core.risp" check-templates definition forwarding phase-tokens after-fields)
+(import "phase-eval.risp" generate-phases package-name)
+(import "direct.risp" check-source)
+(import "std/test" expect)
+(export check-phases run-phases run-linked)
+
+;; At every intermediate phase the export must be a nullary package
+;; returning the package expected by the following phase.
+(def tower () ((depth U32) (inputs Json) (output Json)) Json
+  (begin
+    (let ty (json-array (list Json (json-string "Code") inputs output)))
+    (if (lex-equal depth 1) ty
+      (tower (lex-sub depth 1) (json-array (list Json)) ty))))
+
+(def check-export () ((depth U32) (entry Json)) (Result Unit)
+  (begin
+    (let xs (items entry))
+    (let-ok shape (expect (if (lex-equal (list-len xs) 5)
+      (string-equal (atom (list-get-or xs 0 (json-null))) "emit") #f)
+      "expected (emit name (inputs ...) result generator)"))
+    (let-ok name (check-stage-name (atom (list-get-or xs 1 (json-null)))))
+    (let expected (tower depth (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+    (check-build depth (list Json (json-object (map-empty Json))) (list-get-or xs 4 (json-null)) expected)))
+
+;; The caller may have already expanded contextual abstractions into
+;; private binders. Keep the evaluator and linker's namespaces separate.
+(def private-names () ((tree Json)) (Result Unit)
+  (if (string-equal (json-kind tree) "array")
+    (list-fold (items tree) (ok (unit))
+      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+        (begin (let-ok before prior) (private-names child))))
+    (begin
+      (let token (atom tree))
+      (list-fold (list String "__cm-package-" "__cm-check-" "__cm-arg-") (ok (unit))
+        (lambda ((prior (Result Unit)) (prefix String)) (Result Unit)
+          (begin
+            (let-ok before prior)
+            (expect (if (string-equal (list-get-or (string-split token prefix) 0 "") "") #f #t)
+              "reserved package name")))))))
+
+(def check-phases () ((program Json)) (Result U32)
+  (check-linked program (list Json)))
+
+(def check-linked () ((program Json) (imports (List Json))) (Result U32)
+  (begin
+    (let rows (items program))
+    (let-ok safe (phase-tokens (json-array rows)))
+    (let-ok names (private-names (json-array rows)))
+    (let-ok tag (expect (string-equal (atom (list-get-or rows 0 (json-null))) "staged")
+      "expected staged module"))
+    (let token (atom (list-get-or rows 1 (json-null))))
+    (let-ok unsigned (expect (if (string-contains token "+") #f #t) "invalid phase depth"))
+    (let-ok n (from-checked (parse-u32 token) "invalid phase depth"))
+    (let-ok finite (expect (if (is-zero n) #f (i64-le (u32-to-i64 n) +128))
+      "expected 1 to 128 build phases"))
+    (let-ok base (expect (string-equal (head (list-get-or rows 2 (json-null))) "base")
+      "expected base definitions"))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let-ok present (expect (if (is-zero (list-len exports)) #f #t) "expected at least one emit"))
+    (let-ok typed (list-fold (items (json-array exports)) (ok (unit))
+      (lambda ((prior (Result Unit)) (entry Json)) (Result Unit)
+        (begin (let-ok valid prior) (check-export n entry)))))
+    (let-ok aliases (private-names (json-array imports)))
+    (let-ok core (check-templates n (tail (list-get-or rows 2 (json-null))) exports imports))
+    (ok n)))
+
+;; Slots are the only occurrences of private package names. Mark reachable
+;; packages in one backward pass since every slot predates its containing
+;; package. Shared slots produce a single definition.
+(def mark () ((seen (Map Bool)) (term Json)) (Map Bool)
+  (if (string-equal (json-kind term) "array")
+    (list-fold (items term) seen (fn-val mark))
+    (begin
+      (let id (atom term))
+      (if (string-equal (list-get-or (string-split id "__cm-package-") 0 "") "")
+        (map-put seen id #t) seen))))
+
+(def reachable () ((packages (List Json)) (roots (List Json))) (List Json)
+  (begin
+    (let-mut seen (list-fold roots (map-empty Bool) (fn-val mark)))
+    (let-mut i (list-len packages))
+    (for-each ignored (list-map packages (lambda ((p Json)) Unit (unit)))
+      (begin
+        (assign-root i (lex-sub i 1))
+        (if (map-has seen (atom (package-name i)))
+          (begin
+            (let p (items (list-get-or packages i (json-null))))
+            (assign-root seen (mark seen (list-get-or p 2 (json-null))))
+            (unit))
+          (unit))))
+    (let-mut defs (list Json))
+    (for-each package packages
+      (begin
+        (drop (if (map-has seen (atom (package-name i)))
+          (begin
+            (let p (items package))
+            (let helper (definition (package-name i) (list-get-or p 0 (json-null))
+              (list-get-or p 1 (json-null)) (list-get-or p 2 (json-null))))
+            (assign-root defs (list-push defs helper))
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    defs))
+
+(def link () ((base (List Json)) (exports (List Json)) (packages (List Json)) (roots (List Json)))
+    (Result String)
+  (begin
+    (let helpers (reachable packages (items (json-array roots))))
+    (let-mut names (list Json (json-string "export")))
+    (for-each item (items (json-array base))
+      (begin
+        (let fields (items item))
+        (if (string-equal (atom (list-get-or fields 0 (json-null))) "def")
+          (begin
+            (assign-root names (list-push names (list-get-or fields 1 (json-null))))
+            (unit))
+          (unit))))
+    (let-mut defs (join-args base helpers))
+    (let-mut i 0)
+    (for-each entry exports
+      (begin
+        (let xs (items entry))
+        (let wrapper (forwarding (list-get-or xs 1 (json-null)) (list-get-or roots i (json-null))
+          (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+        (assign-root names (list-push names (list-get-or xs 1 (json-null))))
+        (assign-root defs (list-push defs wrapper))
+        (assign-root i (add i 1))
+        (unit)))
+    (let source (string-join (list-map (list-push defs (json-array names)) (fn-val render)) "\n"))
+    (let-ok valid (check-source (string-concat source "")))
+    (ok source)))
+
+(def run-phases () ((program Json) (budget U32)) (Result String)
+  (run-linked program budget (list Json)))
+
+(def run-linked () ((program Json) (budget U32) (imports (List Json))) (Result String)
+  (begin
+    (let rows (items program))
+    (let-ok depth (check-linked (json-array rows) (items (json-array imports))))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let-ok generated (generate-phases depth (items (json-array exports)) budget))
+    (let base (join-args imports (tail (list-get-or rows 2 (json-null)))))
+    (link base exports (field generated 0) (field generated 1))))

@@ -1,0 +1,172 @@
+;; Check every written runtime template before executing any build phase.
+;; A splice is an ordinary call for this pass, so actuals participate in
+;; the core checker's usual move, borrow and left-to-right evaluation rules.
+(import "../../../bootstrap/reader.risp" lex-sub lex-equal lex-valid-atom lex-tokens)
+(import "../tactic/syntax.risp" atom head items render)
+(import "direct.risp" check-source)
+(import "../data/terms.risp" join-args)
+(import "std/test" expect)
+(export check-templates definition forwarding phase-tokens after-fields)
+
+;; Core templates may contain string literals. Require the entire spelling
+;; to lex as a single token before rendering any hand-built tree.
+(def phase-tokens () ((tree Json)) (Result Unit)
+  (if (string-equal (json-kind tree) "array")
+    (list-fold (items tree) (ok (unit))
+      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+        (begin (let-ok checked prior) (phase-tokens child))))
+    (begin
+      (let token (atom tree))
+      (if (string-contains token "\"")
+        (begin
+          (let-ok words (lex-tokens (string-concat token "") ""))
+          (expect (if (lex-equal (list-len words) 1)
+            (string-equal (list-get-or words 0 "") token) #f) "invalid string token"))
+        (expect (lex-valid-atom token) "invalid syntax atom")))))
+
+(def definition () ((name Json) (params Json) (result Json) (body Json)) Json
+  (json-array (list Json (json-string "def") name (json-array (list Json)) params result body)))
+
+(def forwarding () ((name Json) (callee Json) (types Json) (result Json)) Json
+  (begin
+    (let-mut params (list Json))
+    (let-mut call (list Json callee))
+    (for-each ty (items types)
+      (begin
+        (let id (string-concat "__cm-arg-" (format-u32 (list-len params))))
+        (assign-root call (list-push call (json-string (string-concat id ""))))
+        (assign-root params (list-push params (json-array (list Json (json-string id) ty))))
+        (unit)))
+    (definition name (json-array params) result (json-array call))))
+
+(def fresh () ((n U32)) Json
+  (json-string (string-concat "__cm-check-" (format-u32 n))))
+
+(def after-fields () ((xs (List Json)) (n U32)) (List Json)
+  (begin
+    (let-mut i 0)
+    (let-mut args (list Json))
+    (for-each x xs
+      (begin
+        (assign-root args (if (i64-ge (u32-to-i64 i) (u32-to-i64 n)) (list-push args x) args))
+        (assign-root i (add i 1))
+        (unit)))
+    args))
+
+;; The first result accumulates definitions. The second is the rewritten
+;; term at depth zero. No build syntax is emitted into this check program.
+(def children () ((depth U32) (defs (List Json)) (prefix (List Json)) (nodes (List Json)))
+    (Pair (List Json) Json)
+  (begin
+    (let-mut written defs)
+    (let-mut fields prefix)
+    (for-each child nodes
+      (begin
+        (let next (collect depth written child))
+        (assign-root written (field next 0))
+        (if (is-zero depth)
+          (begin (assign-root fields (list-push fields (field next 1))) (unit))
+          (unit))))
+    (pair written (json-array fields))))
+
+;; Let the ordinary checker enforce its own list of reserved primitive
+;; names for build binders too. The placeholder signatures never run.
+(def with-binders () ((defs (List Json)) (names (List Json))) (List Json)
+  (if (is-zero (list-len names)) defs
+    (begin
+      (let params (list-map names (lambda ((name Json)) Json
+        (json-array (list Json name (json-string "Unit"))))))
+      (let decl (definition (fresh (list-len defs)) (json-array params) (json-string "Unit")
+        (json-array (list Json (json-string "unit")))))
+      (list-push defs decl))))
+
+;; A producer moves back one phase. It may itself contain more final
+;; templates, including ones nested under unselected branches.
+(def collect () ((depth U32) (defs (List Json)) (term Json)) (Pair (List Json) Json)
+  (if (string-equal (json-kind term) "string") (pair defs term)
+    (begin
+      (let xs (items term))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (if (string-equal op "quote") #t (string-equal op "symbol"))
+        (pair defs (json-array xs))
+      (if (string-equal op "splice")
+        (begin
+          (let producer (collect (add depth 1) defs (list-get-or xs 3 (json-null))))
+          (let written (field producer 0))
+          (let args (after-fields (items (json-array xs)) 4))
+          (if (is-zero depth)
+            (begin
+              (let n (list-len written))
+              ;; A self-call supplies a body of any result type. These
+              ;; signature stubs are only checked, never run or linked.
+              (let stub (forwarding (fresh n) (fresh n)
+                (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null))))
+              (children depth (list-push written stub) (list Json (fresh n)) args))
+            (children depth written (list Json) args)))
+      (if (if (is-zero depth) #f (string-equal op "code"))
+        (begin
+          (let nested (collect (lex-sub depth 1) defs (list-get-or xs 3 (json-null))))
+          (let written (field nested 0))
+          (if (lex-equal depth 1)
+            (begin
+              (let fn (definition (fresh (list-len written))
+                (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null)) (field nested 1)))
+              (pair (list-push written fn) (json-null)))
+            (begin
+              (let params (items (list-get-or xs 1 (json-null))))
+              (let names (list-map params (lambda ((p Json)) Json (list-get-or (items p) 0 (json-null)))))
+              (pair (with-binders written names) (json-null)))))
+        (begin
+          (let names (if (is-zero depth) (list Json)
+            (if (string-equal op "glet") (list Json (list-get-or xs 1 (json-null)))
+            (if (string-equal op "fold-u32")
+              (list Json (list-get-or (items (list-get-or xs 2 (json-null))) 0 (json-null)))
+              (list Json)))))
+          (children depth (with-binders defs names) (list Json) xs))))))))
+
+;; The ordinary checker also accepts some staging words as identifiers.
+;; Keep them reserved in templates and base items except in literal data.
+(def ordinary () ((term Json)) (Result Unit)
+  (if (string-equal (json-kind term) "string")
+    (begin
+      (let id (atom term))
+      (let word (string-join (list String " " (string-concat id "") " ") ""))
+      (let reserved (string-contains " staged base emit Code code splice lift glet fold-u32 " word))
+      (expect (if reserved #f #t) (string-concat "reserved stage keyword " id)))
+    (begin
+      (let xs (items term))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (if (string-equal op "quote") #t (string-equal op "symbol"))
+        (ok (unit))
+        (list-fold xs (ok (unit))
+          (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+            (begin (let-ok valid prior) (ordinary child))))))))
+
+;; Trusted runtime imports are supplied separately by the library.
+;; A generator can neither introduce an import nor call it at build time.
+(def check-templates () ((depth U32) (base (List Json)) (exports (List Json))
+    (imports (List Json))) (Result Unit)
+  (begin
+    (let-ok linked (list-fold (items (json-array imports)) (ok (unit))
+      (lambda ((prior (Result Unit)) (item Json)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (expect (string-equal (head item) "import") "expected a runtime import")))))
+    (let-ok safe (list-fold (items (json-array base)) (ok (unit))
+      (lambda ((prior (Result Unit)) (item Json)) (Result Unit)
+        (begin
+          (let-ok valid prior)
+          (let op (head item))
+          (expect (if (string-equal op "def") #t (string-equal op "view"))
+            "expected base def or view")))))
+    (let defs (list-fold exports (join-args imports base)
+      (lambda ((written (List Json)) (entry Json)) (List Json)
+        (begin
+          (let xs (items entry))
+          (let stub (forwarding (list-get-or xs 1 (json-null)) (list-get-or xs 1 (json-null))
+            (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+          (let checked (collect depth (list-push written stub) (list-get-or xs 4 (json-null))))
+          (field checked 0)))))
+    (let-ok tokens (phase-tokens (json-array defs)))
+    (let-ok names (ordinary (json-array defs)))
+    (check-source (string-join (list-map defs (fn-val render)) "\n"))))

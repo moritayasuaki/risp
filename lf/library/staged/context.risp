@@ -1,0 +1,127 @@
+;; Traversal of open code. The ordinary context changes only under a
+;; binder. A substitution's right sides all see the SAME caller context.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "../tactic/syntax.risp" atom items tail)
+(import "std/test" expect)
+(export bindings ground walk ordered-arguments)
+
+(def ground () ((ty Json)) (Result Unit)
+  (begin
+    (let t (atom ty))
+    (expect (if (string-equal t "U32") #t (if (string-equal t "Bool") #t (string-equal t "Datum")))
+      "expected U32, Bool or Datum")))
+
+;; Check the list itself too. A non-array is never an empty substitution.
+(def bindings () ((row Json)) (Result (Map Json))
+  (begin
+    (let-ok pairs (from-checked (json-as-array row) "expected a list of bindings"))
+    (list-fold pairs (ok (map-empty Json))
+      (lambda ((prior (Result (Map Json))) (entry Json)) (Result (Map Json))
+        (begin
+          (let-ok env prior)
+          (let fields (items entry))
+          (let name (atom (list-get-or fields 0 (json-null))))
+          (let-ok valid (expect (if (lex-equal (list-len fields) 2)
+            (lex-identifier (string-concat name "")) #f) "expected (name value)"))
+          (let-ok fresh (expect (if (map-has env name) #f #t)
+            (string-concat "duplicate binding " name)))
+          (ok (map-put env name (list-get-or fields 1 (json-null)))))))))
+
+;; Named substitutions are simultaneous. The same ordering is used by
+;; native splices and by dependent application in the universe checker.
+(def ordered-arguments () ((params Json) (sub Json)) (Result (List Json))
+  (begin
+    (let-ok args (bindings sub))
+    (let count (map-len args))
+    (let-ok actuals (list-fold (items params) (ok (list Json))
+      (lambda ((prior (Result (List Json))) (param Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let fields (items param))
+          (let key (atom (list-get-or fields 0 (json-null))))
+          (let-ok found (expect (map-has args key) (string-concat "missing substitution for " key)))
+          (ok (list-push acc (map-get-or args key (json-null))))))))
+    (let-ok exact (expect (lex-equal (list-len actuals) count) "extra substitution binding"))
+    (ok actuals)))
+
+(def arity () ((dep Bool) (op String) (n U32)) (Result Unit)
+  (if dep
+    (expect (if (string-equal op "apps") (i64-ge (u32-to-i64 n) +3)
+      (if (string-equal op "app") (lex-equal n 3)
+      (if (string-equal op "the") (lex-equal n 3) #f)))
+      (string-concat "unknown dependent operation or wrong arity " op))
+  (expect (if (string-equal op "add") (lex-equal n 3)
+    (if (string-equal op "if") (lex-equal n 4)
+    (if (string-equal op "is-zero") (lex-equal n 2)
+    (if (string-equal op "cons") (lex-equal n 3)
+    (if (string-equal op "empty") (lex-equal n 1) #f)))))
+    (string-concat "unknown contextual operation or wrong arity " op))))
+
+;; Visit only term positions. Binders, labels and types are metadata,
+;; never variable occurrences.
+(def walk () ((dep Bool) (ctx (List Json)) (expr Json)
+    (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (if (string-equal (json-kind expr) "string") (invoke visit (json-array ctx) expr)
+    (begin
+      (let outer (json-array ctx))
+      (let xs (items expr))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (let n (list-len xs))
+      (let sort (if dep (if (string-equal op "Type") #t (string-equal op "Sort")) #f))
+      (let closure (string-equal op "clo"))
+      (let sub (items (list-get-or xs 2 (json-null))))
+      (let wk (if closure (string-equal (atom (list-get-or sub 0 (json-null))) "wk") #f))
+      ;; Universe levels and abstract weakenings are metadata.
+      (if (if sort #t wk) (invoke visit outer (json-array xs))
+      (if (if dep (string-equal op "Pi") (string-equal op "let"))
+        (begin
+          (let binder (items (list-get-or xs 1 (json-null))))
+          (let-ok shape (expect (if (lex-equal n (if dep 3 4)) (lex-equal (list-len binder) 2) #f)
+            "expected a typed binder and body"))
+          (let-ok value (if dep (walk dep (items outer) (list-get-or binder 1 (json-null)) visit)
+            (begin
+              (let-ok typed (ground (list-get-or binder 1 (json-null))))
+              (walk dep (items outer) (list-get-or xs 2 (json-null)) visit))))
+          (let slot (list Json value))
+          (let binding (if dep (json-array (list Json (list-get-or binder 0 (json-null)) (list-get-or slot 0 (json-null)))) (list-get-or xs 1 (json-null))))
+          (let inside (list-push (items (json-array ctx)) binding))
+          ;; During a visit, context variables precede the visible binders.
+          ;; The expander has already verified their order and identities.
+          (let locals (list-filter (items (json-array inside))
+            (lambda ((b Json)) Bool (string-equal (json-kind b) "array"))))
+          (let-ok local (bindings (json-array locals)))
+          (let-ok body (walk dep (items (json-array inside))
+            (list-get-or xs (if dep 2 3) (json-null)) visit))
+          (let id (list-get-or inside (list-len ctx) (json-null)))
+          (invoke visit (json-array ctx) (json-array (if dep (list Json (list-get-or xs 0 (json-null)) id body)
+            (list Json (list-get-or xs 0 (json-null)) id (list-get-or slot 0 (json-null)) body)))))
+      (if (if dep (string-equal op "lam") #f)
+        (begin
+          (let-ok shape (expect (if (lex-equal n 3) (lex-identifier (atom (list-get-or xs 1 (json-null)))) #f)
+            "expected (lam name body)"))
+          ;; Lambda domains are inferred by replay, not given in this syntax.
+          (let entry (json-array (list Json (list-get-or xs 1 (json-null)) (json-string "inferred"))))
+          (let-ok body (walk dep (list-push (items outer) entry) (list-get-or xs 2 (json-null)) visit))
+          (invoke visit (json-array ctx) (json-array (list Json (list-get-or xs 0 (json-null)) (list-get-or xs 1 (json-null)) body))))
+      (if closure
+        (begin
+          (let-ok shape (expect (lex-equal n 3) "expected (clo name substitution)"))
+          (let-ok named (bindings (list-get-or xs 2 (json-null))))
+          (let-ok args (list-fold sub (ok (list Json))
+            (lambda ((prior (Result (List Json))) (entry Json)) (Result (List Json))
+              (begin
+                (let-ok acc prior)
+                (let fields (items entry))
+                (let-ok term (walk dep (items outer) (list-get-or fields 1 (json-null)) visit))
+                (ok (list-push acc (json-array (list Json (list-get-or fields 0 (json-null)) term))))))))
+          (invoke visit (json-array ctx) (json-array (list Json
+            (json-string "clo") (list-get-or xs 1 (json-null)) (json-array args)))))
+        (begin
+          (let-ok allowed (arity dep op n))
+          (let-ok terms (list-fold (tail (json-array xs)) (ok (list Json (list-get-or xs 0 (json-null))))
+            (lambda ((prior (Result (List Json))) (arg Json)) (Result (List Json))
+              (begin
+                (let-ok acc prior)
+                (let-ok term (walk dep (items outer) arg visit))
+                (ok (list-push acc term))))))
+          (invoke visit (json-array ctx) (json-array terms))))))))))

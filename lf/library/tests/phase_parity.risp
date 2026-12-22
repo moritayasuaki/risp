@@ -1,0 +1,237 @@
+(import "../../../bootstrap/reader.risp" boot-read lex-equal)
+(import "../contextual.risp" read-contextual contextual-direct stage-contextual)
+(import "../staged/direct.risp" check-source)
+(import "../binary.risp" risp-path risp-output)
+(import "../tactic/syntax.risp" render items head atom)
+(import "../tree.risp" replace-one)
+(import "std/test" expect)
+
+(def sample () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/phase_parity.risp" name))
+
+;; Native staging is the reference for these comparisons only. Require
+;; ordinary definitions and the same host interface, including base entries.
+(def compare-program () ((program Json) (call (List String))) (Result Unit)
+  (begin
+    (let code (items program))
+    (let native (render (json-array code)))
+    (let-ok direct (contextual-direct (json-array code)))
+    (let-ok forms (boot-read (string-concat direct "")))
+    (let-ok plain (list-fold forms (ok (unit))
+      (lambda ((prior (Result Unit)) (form Json)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (expect (if (string-equal (head form) "staged") #f #t) "still uses native staging")))))
+    (let-ok names (risp-output (list String (risp-path) "check" "-")
+      (string-concat native "") "native check failed"))
+    (let-ok public (risp-output (list String (risp-path) "check" "-")
+      (string-concat direct "") "direct check failed"))
+    (let-ok same (expect (string-equal names public)
+      (string-join (list String "expected" names "got" public) " ")))
+    (let-ok expected (risp-output (list-map call (lambda ((x String)) String x))
+      native "native execution failed"))
+    (let-ok actual (risp-output call direct "direct execution failed"))
+    (expect (string-equal expected actual)
+      (string-join (list String "expected" expected "got" actual) " "))))
+
+(def compare-run () ((program Json)) (Result Unit)
+  (compare-program program (list String (risp-path) "run" "-" "run")))
+
+(def both-reject () ((program Json)) (Result Unit)
+  (begin
+    (let code (items program))
+    (let-ok rejected (match-result (check-source (render (json-array code)))
+      (ok _ (err Unit "native accepted invalid program"))
+      (err _ (ok (unit)))))
+    (match-result (contextual-direct (json-array code))
+      (ok _ (err Unit "direct accepted invalid program"))
+      (err _ (ok (unit))))))
+
+;; Reuse all twelve modules from the kernel spec, as interpreter/tests/staged.rs
+;; does. Counts protect against tests passing after a markdown layout change.
+(def listings () ((kind String) (count U32) (accept Bool)) (Result Unit)
+  (begin
+    (let blocks (string-split (read-file "spec/risp-kernel-spec.md") "```lisp\n"))
+    (let prefix (string-join (list String ";; " kind " ") ""))
+    (let cases (list-filter blocks (lambda ((block String)) Bool
+      (string-equal (list-get-or (string-split block (string-concat prefix "")) 0 "-") ""))))
+    (let-ok all (expect (lex-equal (list-len cases) count) "missing kernel listings"))
+    (list-fold cases (ok (unit))
+      (lambda ((prior (Result Unit)) (block String)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (let title (list-get-or (string-split (string-concat block "") "\n") 0 ""))
+          (let-ok forms (boot-read (list-get-or (string-split block "\n```") 0 "")))
+          (let-ok one (expect (lex-equal (list-len forms) 1) "expected one module"))
+          (let program (list-get-or forms 0 (json-null)))
+          (match-result (if accept (compare-run program) (both-reject program))
+            (ok _ (ok (unit)))
+            (err reason (err Unit (string-join (list String title reason) "\n")))))))))
+
+(def test-accepted-listings () () (Result Unit) (listings "staged-accept" 6 #t))
+(def test-rejected-listings () () (Result Unit) (listings "staged-reject" 4 #f))
+(def test-phase-scope-listings () () (Result Unit) (listings "stage-scope-error" 2 #f))
+
+;; Pass a code value and a count to a generated generator. The count
+;; comes from a second slot in the same phase.
+(def higher-order () () Datum
+  (quote
+    (staged 2 (base (def run () () U32 (answer 39)))
+      (emit answer (U32) U32
+        (glet make (Code ((Code (U32) U32) U32) (Code (U32) U32))
+          (code ((prev (Code (U32) U32)) (n U32)) (Code (U32) U32)
+            (fold-u32 n (f (Code (U32) U32) prev)
+              (code ((x U32)) U32 (add 1 (splice (U32) U32 f x)))))
+          (code () (Code (U32) U32)
+            (splice ((Code (U32) U32) U32) (Code (U32) U32)
+              make (code ((x U32)) U32 x) (splice () U32 (lift U32 3)))))))))
+
+(def scalar-exports () () Datum
+  (quote
+    (staged 2
+      (base (def run () () (Pair Bool (Pair Symbol Unit))
+        (pair (yes) (pair (name) (nothing)))))
+      (emit yes () Bool (code () (Code () Bool) (lift Bool (is-zero (add 4294967295 1)))))
+      (emit name () Symbol
+        (glet word Symbol (symbol ok)
+          (code () (Code () Symbol)
+            (if (symbol-equal (splice () Symbol (lift Symbol word)) (symbol ok))
+              (lift Symbol (symbol match)) (lift Symbol (symbol mismatch))))))
+      (emit nothing () Unit (code () (Code () Unit) (lift Unit (unit)))))))
+
+(def test-generated-generator () () (Result Unit)
+  (begin (let-ok program (sample "higher-order")) (compare-run program)))
+
+(def test-scalar-exports () () (Result Unit)
+  (begin (let-ok program (sample "scalar-exports")) (compare-run program)))
+
+(def bump () () Datum
+  (quote
+    ((staged depth (base) (emit bump (U32) U32 body))
+     (Code (U32) U32)
+     (fold-u32 count (prev (Code (U32) U32) (code ((x U32)) U32 x))
+       (code ((x U32)) U32 (add 1 (splice (U32) U32 prev x)))))))
+
+;; Wrap the same generator in successive nullary quotations. Include the
+;; zero-step case and exercise wrapping arithmetic at the runtime boundary.
+(def check-depth () ((depth U32) (module Json) (ty Json) (body Json)) (Result Unit)
+  (begin
+    (let template (items module))
+    (let signature (items ty))
+    (let generator (items body))
+    (let-ok numbered (replace-one (json-array template) (json-string "depth") (json-string (format-u32 depth))))
+    (let-ok staged (replace-one numbered (json-string "body") (json-array generator)))
+    (let tree (items staged))
+    (let-ok all (list-fold (list U32 0 1 4 7) (ok (unit))
+      (lambda ((prior (Result Unit)) (n U32)) (Result Unit)
+        (begin
+          (let-ok prev prior)
+          (let-ok program (replace-one (json-array tree) (json-string "count") (json-string (format-u32 n))))
+          (compare-program program (list String (risp-path) "run" "-" "bump" "(word 4294967295)"))))))
+    (if (lex-equal depth 5) (ok (unit))
+      (check-depth (add depth 1) (json-array template)
+        (json-array (list Json (json-string "Code") (json-array (list Json)) (json-array signature)))
+        (json-array (list Json (json-string "code") (json-array (list Json)) (json-array signature)
+          (json-array generator)))))))
+
+(def test-depth-and-specialization () () (Result Unit)
+  (begin
+    (let-ok parts (sample "bump"))
+    (let row (items parts))
+    (check-depth 1 (list-get-or row 0 (json-null))
+      (list-get-or row 1 (json-null)) (list-get-or row 2 (json-null)))))
+
+(def dead-fold () () Datum
+  (quote (staged 2 (base)
+    (emit bad (Datum) (Pair Datum Datum)
+      (code () (Code (Datum) (Pair Datum Datum))
+        (fold-u32 0
+          (a (Code (Datum) (Pair Datum Datum))
+            (code ((x Datum)) (Pair Datum Datum) (pair x (quote ()))))
+          (code ((x Datum)) (Pair Datum Datum) (pair x x))))))))
+
+(def skipped-phase () () Datum
+  (quote (staged 2 (base)
+    (emit bad () U32
+      (glet k U32 9
+        (code () (Code () U32)
+          (code () U32 (splice () U32 (lift U32 k)))))))))
+
+(def open-intermediate () () Datum
+  (quote (staged 2 (base)
+    (emit bad () U32 (code ((ignored U32)) (Code () U32) (lift U32 1))))))
+
+(def wrong-intermediate () () Datum
+  (quote (staged 2 (base)
+    (emit bad () U32
+      (glet id (Code (U32) U32) (code ((x U32)) U32 x)
+        (code () (Code () U32) (lift U32 (splice (U32) U32 id #t))))))))
+
+(def dead-producer () () Datum
+  (quote (staged 2 (base)
+    (emit bad () U32
+      (code () (Code () U32)
+        (if #t (lift U32 1)
+          (lift U32 (splice () U32 (lift Bool #t)))))))))
+
+(def test-nested-rejections () () (Result Unit)
+  (list-fold (list String "dead-fold" "skipped-phase" "open-intermediate"
+      "wrong-intermediate" "dead-producer") (ok (unit))
+    (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (let-ok input (sample (string-concat name "")))
+        (match-result (both-reject input)
+          (ok _ (ok (unit)))
+          (err reason (err Unit (string-join (list String name reason) " "))))))))
+
+;; parse-u32 accepts an explicit plus sign. In source syntax this token
+;; denotes an I64, which is neither a phase depth nor a build scalar.
+(def unsigned () () Datum
+  (quote (staged 1 (base) (emit f () U32 (lift U32 42)))))
+
+(def test-build-numerals () () (Result Unit)
+  (begin
+    (let-ok valid (sample "unsigned"))
+    (let module (items valid))
+    (let-ok depth (replace-one (json-array module) (json-string "1") (json-string "+1")))
+    (let-ok value (replace-one (json-array module) (json-string "42") (json-string "+42")))
+    (let-ok rejected (both-reject depth))
+    (both-reject value)))
+
+;; The native reference needs the telescope helpers in its base. Only
+;; this comparison builds a native equivalent of the CMTT constructors.
+(def constructor-reference () () (Result Json)
+  (begin
+    (let file "lf/library/staged/constructors.risp")
+    (let-ok program (read-contextual (string-concat file "") "templates"))
+    (let-ok forms (boot-read (read-file file)))
+    (let base (list-fold forms (list Json (json-string "base"))
+      (lambda ((acc (List Json)) (form Json)) (List Json)
+        (begin
+          (let xs (items form))
+          (let name (atom (list-get-or xs 1 (json-null))))
+          (if (if (string-equal (atom (list-get-or xs 0 (json-null))) "def")
+                (if (string-equal name "templates") #f #t) #f)
+            (list-push acc (json-array xs)) acc)))))
+    (let-ok complete (replace-one program (json-array (list Json (json-string "base"))) (json-array base)))
+    (stage-contextual complete)))
+
+(def test-proof-constructors () () (Result Unit)
+  (begin
+    (let-ok constructors (constructor-reference))
+    (let-ok same (compare-program constructors
+      (list String (risp-path) "run" "-" "make-definition" "(symbol demo)"
+        "(datum (cons (cons (sym x) (cons (sym A) nil)) nil))" "(datum (sym A))" "(datum (sym x))")))
+    (let-ok fixture (read-contextual "lf/library/staged/fixtures.risp" "templates"))
+    (let-ok checked (stage-contextual fixture))
+    (compare-program checked
+      (list String (risp-path) "run" "-" "make-input" "(symbol module)" "(datum nil)"))))
+
+(def reserved () () Datum
+  (quote (staged 1 (base) (emit f () U32 (glet list-map U32 42 (lift U32 list-map))))))
+
+(def test-reserved-build-binder () () (Result Unit)
+  (begin
+    (let-ok program (sample "reserved"))
+    (both-reject program)))

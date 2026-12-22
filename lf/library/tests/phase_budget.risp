@@ -1,0 +1,120 @@
+(import "../contextual.risp" read-contextual contextual-bounded stage-contextual)
+(import "../binary.risp" risp-path risp-output)
+(import "../../../bootstrap/reader.risp" lex-sub)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/phase_budget.risp" name))
+
+(def reject () ((name String) (budget U32) (why String)) (Result Unit)
+  (begin
+    (let-ok module (input name))
+    (match-result (contextual-bounded module budget)
+      (ok _ (err Unit "accepted an invalid or over-budget generator"))
+      (err message (expect (string-contains message why) message)))))
+
+(def exhausted () ((name String) (budget U32)) (Result Unit)
+  (reject name budget "CMTT build budget exhausted"))
+
+(def answer () ((name String) (budget U32)) (Result Unit)
+  (begin
+    (let-ok module (input name))
+    (let-ok source (contextual-bounded module budget))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer") source
+      "could not run generated answer"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def boundary () ((name String) (required U32)) (Result Unit)
+  (begin
+    (let-ok short (exhausted (string-concat name "") (lex-sub required 1)))
+    (answer name required)))
+
+;; Each lift visits the operation and its argument. The second export
+;; starts with what the first one left, even if it never calls the first.
+(def outputs () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit unused () U32 (lift U32 0))
+    (emit answer () U32 (lift U32 42)))))
+
+(def test-budget-across-exports () () (Result Unit)
+  (begin
+    (let-ok empty (exhausted "outputs" 0))
+    (boundary "outputs" 4)))
+
+;; Five visits to construct the outer package, one to call it and two
+;; to evaluate the inner lift. Resetting the budget would accept seven.
+(def two-builds () () Datum
+  (quote (contextual (phases 2) (base)
+    (emit answer () U32 (box () (Code () U32) (lift U32 42))))))
+
+(def test-budget-across-phases () () (Result Unit)
+  (boundary "two-builds" 8))
+
+;; One lift and three visits per fold for the fold, count and initializer.
+;; Each inner step consumes another three visits for (add y 1).
+(def nested () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32
+      (lift U32 (fold-u32 2 (x U32 36)
+        (fold-u32 3 (y U32 x) (add y 1))))))))
+
+(def test-budget-across-folds () () (Result Unit)
+  (boundary "nested" 28))
+
+(def maximum () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (lift U32 (fold-u32 4294967295 (n U32 42) n))))))
+
+(def test-static-check-never-runs-a-fold () () (Result Unit)
+  (begin
+    (let-ok program (input "maximum"))
+    (let-ok valid (stage-contextual program))
+    (exhausted "maximum" 64)))
+
+;; Preparing the next phase executes an immediate producer even under
+;; its future conditional. An additional box defers that producer until
+;; the inner box is constructed, so the unselected branch spends no fold.
+(def eager () () Datum
+  (quote (contextual (phases 2) (base)
+    (emit answer () U32
+      (box () (Code () U32)
+        (if #t (lift U32 42)
+          (lift U32 (clo () U32 (lift U32 (fold-u32 4096 (n U32 0) n)) ()))))))))
+
+(def deferred () () Datum
+  (quote (contextual (phases 2) (base)
+    (emit answer () U32
+      (box () (Code () U32)
+        (if #t (lift U32 42)
+          (box () U32 (clo () U32 (lift U32 (fold-u32 4096 (n U32 0) n)) ()))))))))
+
+(def test-producer-timing () () (Result Unit)
+  (begin
+    (let-ok early (exhausted "eager" 64))
+    (answer "deferred" 64)))
+
+;; Even with zero fuel, static errors in unselected code must be reported
+;; before generation. Ordinary functions are available only at runtime.
+(def discarded () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (if #t (lift U32 42) (box () U32 #f))))))
+
+(def self-reference () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (glet loop (Code () U32) loop loop)))))
+
+(def call-base () () Datum
+  (quote (contextual (phases 1) (base (def get () () U32 42))
+    (emit answer () U32 (lift U32 (get))))))
+
+(def effect () () Datum
+  (quote (contextual (phases 1) (base)
+    (emit answer () U32 (if #t (lift U32 42)
+      (glet side Unit (print 1) (lift U32 1)))))))
+
+(def test-checks-precede-evaluation () () (Result Unit)
+  (begin
+    (let-ok body (reject "discarded" 0 "expected U32"))
+    (let-ok cycle (reject "self-reference" 0 "unbound build variable loop"))
+    (let-ok call (reject "call-base" 0 "unsupported build operation get"))
+    (reject "effect" 0 "unsupported build operation print")))

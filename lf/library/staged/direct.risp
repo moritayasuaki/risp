@@ -1,0 +1,109 @@
+;; A common traversal for ordinary definitions and native code packages.
+;; Direct calls use only earlier boxes. The original formal order determines
+;; evaluation order, including when substitution labels are permuted.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "../binary.risp" risp-path)
+(import "../tree.risp" validate-tree)
+(import "../tactic/syntax.risp" items atom head render copy-map)
+(import "../data/terms.risp" join-args)
+(import "context.risp" bindings ground walk ordered-arguments)
+(import "std/test" expect)
+(export types lower-box check-source direct-source)
+
+(def types () ((params Json)) Json
+  (json-array (list-map (items params)
+    (lambda ((entry Json)) Json
+      (list-get-or (items entry) 1 (json-null))))))
+
+(def helper () ((name String)) Json (json-string (string-concat "__cm-d-" name)))
+
+(def closure () ((modal (Map Json)) (xs (List Json)) (direct Bool)) (Result Json)
+  (begin
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let-ok known (expect (map-has modal name) (string-concat "unknown box " name)))
+    (let signature (items (map-get-or modal name (json-null))))
+    (let-ok actuals (ordered-arguments (list-get-or signature 1 (json-null)) (list-get-or xs 2 (json-null))))
+    (let prefix (if direct (list Json (helper name))
+      (list Json (json-string "splice") (types (list-get-or signature 1 (json-null))) (list-get-or signature 2 (json-null)) (list-get-or xs 1 (json-null)))))
+    (ok (json-array (join-args prefix actuals)))))
+
+(def lower () ((modal (Map Json)) (expr Json) (direct Bool)) (Result Json)
+  (begin
+    (let raw (json-as-array expr))
+    (let xs (field raw 1))
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal op "clo") (closure modal xs direct)
+      (if (string-equal op "let")
+        (begin
+          (let binder (items (list-get-or xs 1 (json-null))))
+          (let stmt (json-array (list Json (json-string "let")
+            (list-get-or binder 0 (json-null)) (list-get-or binder 1 (json-null)) (list-get-or xs 2 (json-null)))))
+          (ok (json-array (list Json (json-string "begin") stmt (list-get-or xs 3 (json-null))))))
+        (if (string-equal op "empty")
+          (ok (json-array (list Json (json-string "quote") (json-array (list Json)))))
+          (ok expr))))))
+
+(def lower-box () ((modal (Map Json)) (box (List Json)) (direct Bool)) (Result Json)
+  (begin
+    (let-ok shape (expect (if (lex-equal (list-len box) 4)
+      (string-equal (atom (list-get-or box 0 (json-null))) "box") #f) "expected a concrete box"))
+    (let-ok names (bindings (list-get-or box 1 (json-null))))
+    (let-ok params (list-fold (items (types (list-get-or box 1 (json-null)))) (ok (unit))
+      (lambda ((prior (Result Unit)) (ty Json)) (Result Unit)
+        (begin (let-ok known prior) (ground ty)))))
+    (let-ok output (ground (list-get-or box 2 (json-null))))
+    (let earlier (json-object modal))
+    (walk #f (items (list-get-or box 1 (json-null))) (list-get-or box 3 (json-null))
+      (lambda ((ctx Json) (expr Json)) (Result Json) (lower (copy-map earlier) expr direct)))))
+
+;; Require both a positive JSON verdict and a successful exit status.
+(def check-source () ((source String)) (Result Unit)
+  (begin
+    (let-ok child (try-pipeline-bytes
+      (list (List String) (list String (risp-path) "check" "--json" "-"))
+      (bytes-from-utf8 source)))
+    (let-ok text (bytes-to-utf8 (field child 1)))
+    (let-ok report (json-parse text))
+    (let-ok flag (from-checked (json-get report "ok") "missing checker verdict"))
+    (let-ok valid (from-checked (json-as-bool flag) "invalid checker verdict"))
+    (if valid
+      (expect (is-zero (list-get-or (field child 0) 0 1)) "Risp checker failed")
+      (begin
+        (let-ok why (from-checked (json-get report "message") "contextual code rejected"))
+        (err Unit (string-concat "Risp rejected contextual code, " (atom why)))))))
+
+;; Render once, after validation. Keep every definition for checking,
+;; including unreachable ones. Export only the final declaration.
+(def direct-source () ((rows (List Json))) (Result String)
+  (begin
+    (let count (list-len rows))
+    (let-ok present (expect (if (is-zero count) #f #t) "expected a contextual emit"))
+    (let-ok valid (validate-tree (json-array rows)))
+    (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json)))
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok state prior)
+          (let modal (field state 0))
+          (let row (items decl))
+          (let last (lex-equal (add 1 (map-len modal)) count))
+          (let-ok form (expect (if (lex-equal (list-len row) 3)
+            (string-equal (atom (list-get-or row 0 (json-null))) (if last "emit" "letbox")) #f)
+            "expected letbox declarations followed by one emit"))
+          (let name (atom (list-get-or row 1 (json-null))))
+          (let-ok fresh (expect (if (map-has modal name) #f (lex-identifier (string-concat name "")))
+            "duplicate or malformed box name"))
+          (let box (items (list-get-or row 2 (json-null))))
+          (let-ok body (lower-box (copy-map (json-object modal)) (items (json-array box)) #t))
+          (let id (if last (list-get-or row 1 (json-null)) (helper (string-concat name ""))))
+          (let fn (json-array (list Json (json-string "def") id (json-array (list Json))
+            (list-get-or box 1 (json-null)) (list-get-or box 2 (json-null)) body)))
+          (let defs (list-push (field state 1) fn))
+          ;; A single definition is already public. Keeping it a core
+          ;; module also lets clients append an inline LF contract.
+          (let forms (if (if last (if (lex-equal count 1) #f #t) #f)
+            (list-push defs (json-array (list Json (json-string "export") (list-get-or row 1 (json-null))))) defs))
+          (ok (pair (map-put modal name (list-get-or row 2 (json-null))) forms))))))
+    (let source (string-join (list-map (field done 1) (fn-val render)) "\n"))
+    (let-ok checked (check-source (string-concat source "")))
+    (ok source)))

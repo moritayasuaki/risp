@@ -1,21 +1,29 @@
 ;; Run only trusted Risp programs here. Check their declarations with the
 ;; same proof library as imported declarations.
 (import "binary.risp" risp-path risp-output)
-(import "staged/code.risp" literal tree-code)
-(import "staged/datum.risp" foundation-source module-source)
+(import "staged/bundle.risp" bundle-template bundle-source)
+(import "staged/datum.risp" foundation-source module-source read-program)
+(import "staged/code.risp" literal string-expr)
+(import "staged/executable.risp" cmtt-link)
 (export stage-foundation stage-theorems stage-definitions stage-inductives stage-datatypes
         stage-universes stage-signature library-template stage-library)
 
-;; A staged program cannot import ordinary definitions. Specialize the
-;; constructors first, then pass them to the imported module. Its main
-;; entry point is never run. Both the residual and client stay in memory.
+;; Only the fixed telescope operations are visible to the generated
+;; constructors. Import the client's declaration producer separately.
+(def constructors () () (Result String)
+  (begin
+    (let file "lf/library/staged/constructors.risp")
+    (let-ok program (read-program (string-concat file "") "templates"))
+    (let runtime (json-array (list Json (json-string "import") (string-expr file)
+      (json-string "abstract-all") (json-string "bind-all"))))
+    (cmtt-link program (list Json runtime))))
+
 (def collect () ((path String) (producer String) (result String) (call String)) (Result String)
   (begin
-    (let-ok constructors (risp-output (list String (risp-path) "residual"
-      "lf/library/staged/constructors.risp") "" "could not stage proof constructors"))
+    (let-ok module (constructors))
     (let program (string-join (list String
-      "(import" (json-stringify (json-string (string-concat path ""))) producer ")" constructors
-      "(def collect () ()" result call ")") " "))
+      "(import" (literal (string-concat path "")) producer ")" module
+      "(def collect () ()" result call ") (export collect)") " "))
     (risp-output (list String (risp-path) "run" "-" "collect")
       program (string-concat "could not load proofs from " path))))
 
@@ -60,28 +68,9 @@
 (def stage-signature () ((path String)) (Result (Pair String Json))
   (stage-module path "declarations" "(declarations (fn-val make-rule))" "signature"))
 
-;; Each splice captures one complete named block, in dependency order.
+;; Inspection and specialization both start from the same CMTT tree.
 (def library-template () ((files (List (Pair String Json)))) (Result String)
-  (begin
-    (let-ok fragments (list-fold files (ok (list String))
-      (lambda ((prev (Result (List String))) (file (Pair String Json))) (Result (List String))
-        (begin
-          (let-ok acc prev)
-          (let-ok block (tree-code (field file 1)))
-          (ok (list-push acc (string-join (list String
-            "(splice () (Pair String Json) (code () (Pair String Json) (pair"
-            (literal (field file 0)) block ")))") " ")))))))
-    (ok (string-join (list String
-      "(staged 1 (base) (emit proofs () (List (Pair String Json))"
-      "(code () (List (Pair String Json)) (list (Pair String Json)"
-      (string-join fragments "\n") "))))") "\n"))))
+  (bundle-template files))
 
-;; Only ordinary definitions can be imported. Specialize in memory and
-;; export the public function, leaving stage helpers private. This packs
-;; sources for import. It confers no authority on their declarations.
 (def stage-library () ((files (List (Pair String Json)))) (Result String)
-  (begin
-    (let-ok template (library-template files))
-    (let-ok module (risp-output (list String (risp-path) "residual" "-")
-      template "could not stage the proof library"))
-    (ok (string-concat "(export proofs)\n" module))))
+  (bundle-source files))

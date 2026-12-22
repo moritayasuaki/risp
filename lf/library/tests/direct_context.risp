@@ -1,0 +1,163 @@
+(import "../contextual.risp" read-contextual contextual-direct contextual-residual map-contextual-direct)
+(import "../examples/contextual.risp" fold-add)
+(import "../staged/direct.risp" direct-source)
+(import "../tactic/syntax.risp" items render head)
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../tree.risp" replace-one)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/direct_context.risp" name))
+
+;; Compare the native bounded fold from Kernel section 14 with three applications
+;; of an open-code transformer. Only the comparison uses native staging.
+(def native-three () () Datum
+  (quote (staged 1 (base)
+    (emit plus-three (U32) U32
+      (fold-u32 3
+        (prev (Code (U32) U32) (code ((x U32)) U32 x))
+        (code ((x U32)) U32 (add 1 (splice (U32) U32 prev x))))))))
+
+(def contextual-three () () Datum
+  (quote (contextual
+    (letbox seed (box ((x U32)) U32 x))
+    (letbox advance (ctx-lam G ((prev U32))
+      (box (G) U32 (add 1 (clo prev (wk G))))))
+    (letbox one (ctx-app advance ((x U32)) ((prev seed))))
+    (letbox two (ctx-app advance ((x U32)) ((prev one))))
+    (emit plus-three (ctx-app advance ((x U32)) ((prev two)))))))
+
+(def evaluate () ((program String) (word String)) (Result String)
+  (risp-output (list String (risp-path) "run" "-" "plus-three" word)
+    program "cannot run plus-three"))
+
+(def test-specialize-three () () (Result Unit)
+  (begin
+    (let-ok native (input "native-three"))
+    (let reference (render native))
+    (let-ok source (input "contextual-three"))
+    (let tree (items source))
+    (let-ok direct (contextual-direct (json-array tree)))
+    (let-ok staged (contextual-residual (json-array tree)))
+    (list-fold (list String "(word 0)" "(word 39)" "(word 4294967295)") (ok (unit))
+      (lambda ((prior (Result Unit)) (word String)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (let-ok expected (evaluate (string-concat reference "") (string-concat word "")))
+          (let-ok ordinary (evaluate (string-concat direct "") (string-concat word "")))
+          (let-ok lowered (evaluate (string-concat staged "") word))
+          (let-ok first (expect (string-equal ordinary expected) "direct lowering disagrees with fold"))
+          (expect (string-equal lowered expected) "staged lowering disagrees with fold"))))))
+
+;; Move a variable-length fold to an ordinary Risp generator. The only
+;; operation it emits is the application of an open box to the previous
+;; term. No native stage primitive participates in direct generation.
+(def repeat-template () () Datum
+  (quote (contextual
+    (letbox step (box ((x U32)) U32 (add 1 x)))
+    (emit plus-n (box ((start U32)) U32 hole)))))
+
+(def applications () ((n U32) (term Json)) Json
+  (if (is-zero n) term
+    (begin
+      (let argument (json-array (list Json (json-string "x") term)))
+      (let call (json-array (list Json (json-string "clo") (json-string "step")
+        (json-array (list Json argument)))))
+      (applications (add n 4294967295) call))))
+
+(def test-variable-length-fold () () (Result Unit)
+  (begin
+    (let-ok seed (input "repeat-template"))
+    (let template (items seed))
+    (list-fold (list U32 0 3 9) (ok (unit))
+      (lambda ((prior (Result Unit)) (n U32)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (let-ok source (replace-one (json-array template) (json-string "hole")
+            (applications n (json-string "start"))))
+          (let-ok direct (contextual-direct source))
+          (let-ok result (risp-output (list String (risp-path) "run" "-" "plus-n" "(word 39)")
+            direct "could not run generated plus-n"))
+          (expect (string-equal (string-trim result)
+            (string-join (list String "(word " (format-u32 (add 39 n)) ")") "")) result))))))
+
+(def test-public-interface () () (Result Unit)
+  (begin
+    (let-ok source (input "contextual-three"))
+    (let-ok direct (contextual-direct source))
+    (let-ok plain (expect (if (string-contains direct "(staged ") #f #t)
+      "direct program still uses staging"))
+    (let-ok names (risp-output (list String (risp-path) "check" "-")
+      direct "could not check direct code"))
+    (expect (string-equal (string-trim names) "Ready (plus-three)") names)))
+
+(def test-direct-substitution () () (Result Unit)
+  (list-fold (list String "swap" "hygiene" "closed" "inspected") (ok (unit))
+    (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (let-ok source (read-contextual "lf/library/tests/contextual.risp" name))
+        (let-ok direct (contextual-direct source))
+        (let-ok result (risp-output (list String (risp-path) "run" "-" "answer")
+          direct "could not run answer"))
+        (expect (string-equal (string-trim result) "(word 42)") result)))))
+
+(def test-direct-rejections () () (Result Unit)
+  (list-fold (list String "wrong" "unused" "unused-branch" "move-twice"
+      "recursive" "escape" "bare" "effect" "missing" "extra" "repeated") (ok (unit))
+    (lambda ((prior (Result Unit)) (name String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (let-ok source (read-contextual "lf/library/tests/contextual.risp" (string-concat name "")))
+        (let fields (items source))
+        (let-ok baseline (match-result (contextual-residual (json-array fields))
+          (ok _ (err Unit (string-concat "phase checker accepted " name)))
+          (err _ (ok (unit)))))
+        (match-result (contextual-direct (json-array fields))
+          (ok _ (err Unit (string-concat "direct accepted " name)))
+          (err _ (ok (unit))))))))
+
+(def test-untrusted-token () () (Result Unit)
+  (begin
+    (let box (json-array (list Json (json-string "box") (json-array (list Json))
+      (json-string "U32") (json-string "0) (print 1"))))
+    (let row (json-array (list Json (json-string "emit") (json-string "f") box)))
+    (match-result (direct-source (list Json row))
+      (ok _ (err Unit "accepted text as a token"))
+      (err message (expect (string-contains message "invalid syntax atom") message)))))
+
+;; Use the repository's existing contract unchanged. In particular, check
+;; that the same public name and replay budget work after replacing lift.
+(def inc () () Datum
+  (quote (contextual (emit inc (box ((x U32)) U32 (add x 1))))))
+
+(def test-generated-inc-contract () () (Result Unit)
+  (begin
+    (let file "examples/generated-inc.risp")
+    (let-ok reference (risp-output (list String (risp-path) "check" (string-concat file ""))
+      "" "native increment rejected"))
+    (let-ok forms (boot-read (read-file file)))
+    (let-ok found (expect (string-equal (head (list-get-or forms 1 (json-null))) "lf")
+      "example missing the increment proof"))
+    (let-ok program (input "inc"))
+    (let-ok code (contextual-direct program))
+    (let-ok result (risp-output (list String (risp-path) "check" "-")
+      (string-join (list String code (render (list-get-or forms 1 (json-null)))) "\n")
+      "increment contract failed for direct CMTT output"))
+    (expect (string-equal result reference) "increment public interface changed")))
+
+(def test-direct-transform () () (Result Unit)
+  (begin
+    (let-ok source (read-contextual "lf/library/examples/contextual.risp" "declarations"))
+    (let fields (items source))
+    (let-ok folded (map-contextual-direct (json-array fields) (fn-val fold-add)))
+    (let-ok code (contextual-direct folded))
+    (let-ok constant (expect (string-contains code "(let delta U32 2)") "static add was not folded"))
+    (let-ok answer (risp-output (list String (risp-path) "run" "-" "advance-twice" "(word 38)")
+      code "direct traversal failed"))
+    (let-ok value (expect (string-equal (string-trim answer) "(word 42)") answer))
+    (match-result (map-contextual-direct (json-array fields)
+      (lambda ((ctx Json) (expr Json)) (Result Json) (ok (json-string "free-name"))))
+      (ok _ (err Unit "a direct visitor escaped lexical scope"))
+      (err msg (expect (string-contains msg "free-name") msg)))))

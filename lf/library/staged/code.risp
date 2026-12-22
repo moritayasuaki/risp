@@ -1,31 +1,53 @@
-;; Shared by proof bundles and staged rewrite plans. Construct syntax with
-;; Risp expressions, preserving array structure and escaping each leaf.
-(export literal tree-code)
+;; Structured Risp expressions for proof bundles and CMTT rewrite plans.
+(import "../../../bootstrap/reader.risp" lex-equal lex-between)
+(import "../tactic/syntax.risp" render)
+(export literal string-expr tree-expr tree-code)
 
-;; JSON and Risp share the escapes for quotes, slashes, tabs and newlines.
-;; For other controls JSON's escape grammar differs. Emit only hex digits
-;; and invert the two total round trips on this known UTF-8 string.
+(def escape-char () ((c String)) String
+  (if (string-equal c "\"") "\\\""
+    (if (string-equal c "\\") "\\\\"
+      (begin
+        (let bytes (bytes-to-list (bytes-from-utf8 (string-concat c ""))))
+        (let first (list-get-or bytes 0 255))
+        (let second (list-get-or bytes 1 255))
+        (let control (if (lex-equal first 194) (lex-between second 128 159)
+          (if (lex-equal first 127) #t (lex-between first 0 31))))
+        (if control
+          (begin
+            (let raw (bytes-from-list (list U32 (if (lex-equal first 194) second first))))
+            (string-join (list String "\\u{" (bytes-to-hex (field (field raw 1) 0)) "}") ""))
+          c)))))
+
+;; JSON and Risp share the common escapes. Risp uses Unicode scalar
+;; escapes for other controls, including the two-byte C1 range.
 (def literal () ((text String)) String
   (begin
     (let controls (regex-test "[\u{0}-\u{8}\u{b}\u{c}\u{e}-\u{1f}\u{7f}-\u{9f}]" text))
     (if (field (field controls 1) 0)
-      (string-join (list String
-        "(begin (let raw (bytes-from-hex \"" (bytes-to-hex (bytes-from-utf8 text)) "\"))"
-        " (let decoded (bytes-to-utf8 (field (field raw 1) 0)))"
-        " (field (field decoded 1) 0))") "")
+      (string-join (list String "\""
+        (string-join (list-map (string-split text "") (fn-val escape-char)) "") "\"") "")
       (json-stringify (json-string text)))))
 
-(def tree-code () ((node Json)) (Result String)
+(def string-expr () ((text String)) Json (json-string (literal text)))
+
+;; Each syntax leaf is data in a string literal. Keep arrays as constructor
+;; applications throughout checking and specialization.
+(def tree-expr () ((node Json)) (Result Json)
   (if (string-equal (json-kind node) "array")
     (begin
       (let fields (json-as-array node))
-      (let-ok parts (list-fold (field fields 1) (ok (list String))
-        (lambda ((prev (Result (List String))) (child Json)) (Result (List String))
+      (let prefix (list Json (json-string "list") (json-string "Json")))
+      (let-ok parts (list-fold (field fields 1) (ok prefix)
+        (lambda ((prev (Result (List Json))) (child Json)) (Result (List Json))
           (begin
             (let-ok acc prev)
-            (let-ok part (tree-code child))
+            (let-ok part (tree-expr child))
             (ok (list-push acc part))))))
-      (ok (string-join (list String "(json-array (list Json" (string-join parts " ") "))") " ")))
+      (ok (json-array (list Json (json-string "json-array") (json-array parts)))))
     (begin
       (let-ok text (from-checked (json-as-string node) "expected a syntax token or array"))
-      (ok (string-join (list String "(json-string" (literal text) ")") " ")))))
+      (ok (json-array (list Json (json-string "json-string") (string-expr text)))))))
+
+;; Retain the former source inspection API.
+(def tree-code () ((node Json)) (Result String)
+  (begin (let-ok expr (tree-expr node)) (ok (render expr))))

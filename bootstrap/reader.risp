@@ -25,7 +25,14 @@
   (if (lex-equal b 45) #t
     (if (lex-digit b) #t (lex-identifier-start b))))
 
+;; Kernel section 2 also admits these three conversion primitives as identifiers.
 (def lex-identifier () ((text String)) Bool
+  (if (string-equal text "bool->datum") #t
+  (if (string-equal text "u32->datum") #t
+  (if (string-equal text "symbol->datum") #t
+    (lex-ordinary-name text)))))
+
+(def lex-ordinary-name () ((text String)) Bool
   (begin
     (let-mut first #t)
     (let-mut valid #t)

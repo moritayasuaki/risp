@@ -1,0 +1,82 @@
+;; A box [x : A, y : B x] C x y becomes a closed Pi telescope and a
+;; lambda for each slot. The Risp universe checker opens each codomain
+;; with the checked actual before checking the next argument.
+(import "../tactic/syntax.risp" items atom head copy-map)
+(import "../data/terms.risp" pis lams apps join-args)
+(import "../universe/library.risp" replay-universes)
+(import "context.risp" walk ordered-arguments)
+(import "erasure.risp" erase-proof)
+(import "std/test" expect)
+(export dependent-stage dependent-runtime)
+
+;; Only clo can refer to these declarations. The source language reserves
+;; the __cm namespace, including in level and local binder positions.
+(def private-id () ((name String)) Json (json-string (string-concat "__cm-b-" name)))
+
+(def expand-closure () ((modal (Map Json)) (levels (List Json)) (term Json)) (Result Json)
+  (begin
+    (let raw (json-as-array term))
+    (let xs (field raw 1))
+    (if (string-equal (atom (list-get-or xs 0 (json-null))) "clo")
+      (begin
+        (let name (atom (list-get-or xs 1 (json-null))))
+        (let-ok found (expect (map-has modal name) (string-concat "unknown box " name)))
+        (let-ok actuals (ordered-arguments (map-get-or modal name (json-null)) (list-get-or xs 2 (json-null))))
+        (let id (private-id name))
+        (let f (if (is-zero (list-len levels)) id
+          (json-array (join-args (list Json (json-string "inst") id) levels))))
+        (ok (apps f actuals)))
+      (ok term))))
+
+;; Traverse types, including the domains of later binders, as well as
+;; terms. Wrapping first lets the same binder-aware traversal do both.
+(def declaration () ((modal (Map Json)) (levels (List Json)) (row (List Json))) (Result Json)
+  (begin
+    (let box (items (list-get-or row 2 (json-null))))
+    (let params (items (list-get-or box 1 (json-null))))
+    (let binders (list-map (items (json-array params))
+      (lambda ((b Json)) (Pair String Json)
+        (begin
+          (let fields (items b))
+          (pair (atom (list-get-or fields 0 (json-null))) (list-get-or fields 1 (json-null)))))))
+    (let statement (pis binders (list-get-or box 2 (json-null))))
+    (let proof (lams (list-map params (fn-val head)) (list-get-or box 3 (json-null))))
+    (let scope (json-object modal))
+    (let vars (json-array levels))
+    (let expand (lambda ((ctx Json) (expr Json)) (Result Json)
+      (expand-closure (copy-map scope) (items vars) expr)))
+    (let-ok ty (walk #t (list Json) statement expand))
+    (let-ok body (walk #t (list Json) proof expand))
+    (let id (if (string-equal (atom (list-get-or row 0 (json-null))) "emit") (list-get-or row 1 (json-null))
+      (private-id (atom (list-get-or row 1 (json-null))))))
+    (let telescope (json-array (join-args (list Json (json-string "levels")) levels)))
+    (ok (json-array (list Json (json-string "theorem") id telescope ty body)))))
+
+(def dependent-terms () ((levels (List Json)) (rows (List Json))) (Result (List Json))
+  (begin
+    (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json (json-string "universes"))))
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok state prior)
+          (let row (items decl))
+          (let modal (field state 0))
+          (let-ok expanded (declaration (copy-map (json-object modal)) (items (json-array levels))
+            (items (json-array row))))
+          (let box (items (list-get-or row 2 (json-null))))
+          (let next (map-put modal (atom (list-get-or row 1 (json-null))) (list-get-or box 1 (json-null))))
+          (ok (pair next (list-push (field state 1) expanded)))))))
+    (ok (field done 1))))
+
+;; Both exits replay the entire module. Runtime extraction needs the
+;; normal forms from that same replay, even for a proof-only result.
+(def dependent-stage () ((levels (List Json)) (rows (List Json))) (Result Json)
+  (begin
+    (let-ok block (dependent-terms levels rows))
+    (let-ok valid (replay-universes (json-array block)))
+    (ok (json-array block))))
+
+(def dependent-runtime () ((levels (List Json)) (rows (List Json))) (Result String)
+  (begin
+    (let-ok block (dependent-terms levels rows))
+    (erase-proof (json-array block))))

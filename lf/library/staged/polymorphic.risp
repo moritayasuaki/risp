@@ -1,0 +1,236 @@
+;; A context abstraction checks once over opaque prefixes. Each parameter
+;; denotes an open box over exactly one prefix. Its weakening must agree.
+(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "../tactic/syntax.risp" atom items head tail copy-map)
+(import "../data/terms.risp" join-args)
+(import "../tree.risp" same-node)
+(import "context.risp" bindings walk)
+(import "std/test" expect)
+(export expand-contexts)
+
+(def internal () ((name String)) Json (json-string (string-concat "__cm-f-" name)))
+(def slot () ((name String)) Json (json-string (string-concat "__cm-p-" name)))
+(def bind () ((id Json) (value Json)) Json (json-array (list Json id value)))
+(def call-box () ((name Json) (args (List Json))) Json
+  (json-array (list Json (json-string "clo") name (json-array args))))
+
+(def identity-args () ((params Json)) (List Json)
+  (list-map (items params)
+    (lambda ((b Json)) Json
+      (begin
+        (let name (head b))
+        (bind (json-string (string-concat name "")) (json-string name))))))
+
+;; Only term positions may mention (clo p (wk G)). In particular a
+;; malformed binder must never turn into a private name and capture a
+;; reference to a later parameter. Reuse the binder-aware code traversal.
+(def replace-wk () ((dep Bool) (node Json) (values (Map Json))) (Result Json)
+  (walk dep (list Json) node
+    (lambda ((ctx Json) (term Json)) (Result Json)
+      (begin
+        (let raw (json-as-array term))
+        (let xs (field raw 1))
+        (let sub (items (list-get-or xs 2 (json-null))))
+        (let use (if (string-equal (atom (list-get-or xs 0 (json-null))) "clo")
+          (string-equal (atom (list-get-or sub 0 (json-null))) "wk") #f))
+        (if use
+          (begin
+            (let id (atom (list-get-or xs 1 (json-null))))
+            (let-ok known (expect (map-has values id) (string-concat "unknown contextual parameter " id)))
+            (let entry (items (map-get-or values id (json-null))))
+            (let-ok shape (expect (if (lex-equal (list-len xs) 3)
+              (if (lex-equal (list-len sub) 2)
+                (same-node (list-get-or entry 0 (json-null)) (list-get-or sub 1 (json-null))) #f) #f)
+              "incorrect context in weakening"))
+            (ok (list-get-or entry 1 (json-null))))
+          (ok term))))))
+
+(def domains () ((dep Bool) (params (List Json)) (values (Map Json))) (Result (List Json))
+  (begin
+    (let-ok valid (bindings (json-array params)))
+    (list-fold params (ok (list Json))
+      (lambda ((prior (Result (List Json))) (entry Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let fields (items entry))
+          (let-ok ty (replace-wk dep (list-get-or fields 1 (json-null)) (copy-map (json-object values))))
+          (ok (list-push acc (bind (list-get-or fields 0 (json-null)) ty))))))))
+
+;; Keep the original head to distinguish the single-prefix shorthand
+;; (ctx-lam G ((p A)) ...) from (ctx-lam (G H) ((p G A)) ...).
+(def prefix-names () ((spec Json)) (List Json)
+  (if (string-equal (json-kind spec) "string") (list Json spec) (items spec)))
+
+;; Normalize formals to (label prefix type). Strip the abstract names
+;; from the boxed telescope only after checking their order and arity.
+(def schema-of () ((schema (List Json))) (Result Json)
+  (begin
+    (let-ok arity (expect (lex-equal (list-len schema) 4) "expected (ctx-lam contexts parameters box)"))
+    (let names (prefix-names (list-get-or schema 1 (json-null))))
+    (let-ok some (expect (if (is-zero (list-len names)) #f #t) "expected abstract context names"))
+    (let-ok groups (bindings (json-array (list-map (items (json-array names))
+      (lambda ((name Json)) Json (bind name (json-null)))))))
+    (let short (string-equal (json-kind (list-get-or schema 1 (json-null))) "string"))
+    (let first (list-get-or names 0 (json-null)))
+    (let-ok entries (from-checked (json-as-array (list-get-or schema 2 (json-null)))
+      "expected contextual parameters"))
+    (let-ok formals (list-fold entries (ok (list Json))
+      (lambda ((prior (Result (List Json))) (entry Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let fields (items entry))
+          (let-ok shape (expect (lex-equal (list-len fields) (if short 2 3))
+            "wrong number of fields in contextual parameter"))
+          (let group (if short (atom first) (atom (list-get-or fields 1 (json-null)))))
+          (let-ok known (expect (map-has groups group) (string-concat "unknown context " group)))
+          (let ty (list-get-or fields (if short 1 2) (json-null)))
+          (ok (list-push acc (json-array (list Json
+            (list-get-or fields 0 (json-null)) (json-string group) ty))))))))
+    (let box (items (list-get-or schema 3 (json-null))))
+    (let-ok shape (expect (if (lex-equal (list-len box) 4)
+      (string-equal (atom (list-get-or box 0 (json-null))) "box") #f) "expected a box under ctx-lam"))
+    (let-ok suffix (list-fold names (ok (items (list-get-or box 1 (json-null))))
+      (lambda ((prior (Result (List Json))) (name Json)) (Result (List Json))
+        (begin
+          (let-ok rest prior)
+          (let-ok ordered (expect (same-node name (list-get-or rest 0 (json-null)))
+            "expected abstract context prefix"))
+          (ok (tail (json-array rest)))))))
+    (let body (json-array (list Json (json-string "box") (json-array suffix)
+      (list-get-or box 2 (json-null)) (list-get-or box 3 (json-null)))))
+    (ok (json-array (list Json (json-string "ctx-lam") (list-get-or schema 1 (json-null))
+      (json-array formals) body)))))
+
+;; Turn the schema into an ordinary box under a fresh telescope of formal
+;; values. No names from any concrete context are in scope here.
+(def abstract-box () ((dep Bool) (schema (List Json))) (Result Json)
+  (begin
+    (let box (items (list-get-or schema 3 (json-null))))
+    ;; Each parameter maps to its prefix and its replacement expression.
+    (let-ok names (bindings (json-array (list-map (items (list-get-or schema 2 (json-null)))
+      (lambda ((entry Json)) Json
+        (begin
+          (let fields (items entry))
+          (let marker (slot (atom (list-get-or fields 0 (json-null)))))
+          (bind (list-get-or fields 0 (json-null)) (bind (list-get-or fields 1 (json-null)) marker))))))))
+    (let hidden (list-map (items (list-get-or schema 2 (json-null)))
+      (lambda ((entry Json)) Json
+        (begin
+          (let fields (items entry))
+          (bind (slot (atom (list-get-or fields 0 (json-null)))) (list-get-or fields 2 (json-null)))))))
+    (let params-all (join-args hidden (items (list-get-or box 1 (json-null)))))
+    (let-ok telescope (domains dep params-all (copy-map (json-object names))))
+    (let-ok result (replace-wk dep (list-get-or box 2 (json-null)) (copy-map (json-object names))))
+    (let-ok body (replace-wk dep (list-get-or box 3 (json-null)) names))
+    (ok (json-array (list Json (json-string "box") (json-array telescope) result body)))))
+
+;; Check the domain of the context substitution, including any unused
+;; prefix. Concatenation follows declaration order, not argument order.
+(def instantiate-prefixes () ((spec Json) (args Json)) (Result (Pair (Map Json) (List Json)))
+  (begin
+    (let single (json-as-string spec))
+    (let names (prefix-names spec))
+    (let-ok groups (if (field single 0)
+      (ok (map-put (map-empty Json) (field single 1) args)) (bindings args)))
+    (let-ok count (expect (lex-equal (list-len names) (map-len groups))
+      "wrong number of context arguments"))
+    (let source (copy-map (json-object groups)))
+    (let-ok prefix (list-fold names (ok (list Json))
+      (lambda ((prior (Result (List Json))) (name Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let key (atom name))
+          (let-ok known (expect (map-has source key) (string-concat "missing context " key)))
+          (let entries (json-as-array (map-get-or source key (json-null))))
+          (let-ok params (from-checked entries "expected a list of context bindings"))
+          (ok (join-args acc params))))))
+    (let-ok disjoint (bindings (json-array prefix)))
+    (ok (pair groups prefix))))
+
+;; Each actual receives the identity substitution for its own prefix only.
+;; Its result is checked by application to the corresponding formal slot.
+(def instance () ((dep Bool) (spec (List Json)) (env (Map Json))) (Result Json)
+  (begin
+    (let name (atom (list-get-or spec 1 (json-null))))
+    (let schema (items (map-get-or env name (json-null))))
+    (let-ok known (expect (if (lex-equal (list-len spec) 4)
+      (string-equal (atom (list-get-or schema 0 (json-null))) "ctx-lam") #f)
+      "expected a prior context abstraction"))
+    (let-ok contexts (instantiate-prefixes (list-get-or schema 1 (json-null))
+      (list-get-or spec 2 (json-null))))
+    (let groups (field contexts 0))
+    (let-ok args (bindings (list-get-or spec 3 (json-null))))
+    (let formals (items (list-get-or schema 2 (json-null))))
+    (let-ok arity (expect (lex-equal (map-len args) (list-len formals))
+      "wrong number of contextual arguments"))
+    (let-ok values (list-fold (items (json-array formals)) (ok (map-empty Json))
+      (lambda ((prior (Result (Map Json))) (formal Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (let fields (items formal))
+          (let key (atom (list-get-or fields 0 (json-null))))
+          (let group (atom (list-get-or fields 1 (json-null))))
+          (let prefix (items (map-get-or groups group (json-null))))
+          (let id (atom (map-get-or args key (json-null))))
+          (let target (items (map-get-or env id (json-null))))
+          (let-ok found (expect (string-equal (atom (list-get-or target 0 (json-null))) "box")
+            (string-concat "expected a prior box for parameter " key)))
+          (let-ok same (expect (same-node (list-get-or target 1 (json-null)) (json-array prefix))
+            (string-concat "context mismatch for box " id)))
+          (let actual (call-box (json-string id) (identity-args (json-array prefix))))
+          (ok (map-put acc key (bind (json-string group) actual)))))))
+    (let bindings-for-call (copy-map (json-object values)))
+    (let actuals (list-map formals
+      (lambda ((formal Json)) Json
+        (begin
+          (let key (head formal))
+          (let binding (items (map-get-or bindings-for-call key (json-null))))
+          (bind (slot key) (list-get-or binding 1 (json-null)))))))
+    (let box (items (list-get-or schema 3 (json-null))))
+    (let rest (items (list-get-or box 1 (json-null))))
+    (let call (call-box (internal name) (join-args actuals (identity-args (json-array rest)))))
+    (let-ok suffix (domains dep rest (copy-map (json-object values))))
+    (let-ok ty (replace-wk dep (list-get-or box 2 (json-null)) values))
+    (let params (json-array (join-args (field contexts 1) suffix)))
+    (ok (json-array (list Json (json-string "box") params ty call)))))
+
+;; Keep the source namespace separate from generated helpers. All schemas
+;; remain in the checked module, including ones with no instantiations.
+(def expand-contexts () ((dep Bool) (rows (List Json))) (Result (List Json))
+  (begin
+    (let count (list-len rows))
+    (let-ok nonempty (expect (if (is-zero count) #f #t) "expected a contextual emit"))
+    (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json)))
+      (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
+          (Result (Pair (Map Json) (List Json)))
+        (begin
+          (let-ok state prior)
+          (let env (field state 0))
+          (let row (items decl))
+          (let last (lex-equal (add (map-len env) 1) count))
+          (let name (atom (list-get-or row 1 (json-null))))
+          (let-ok valid (expect (if (lex-equal (list-len row) 3)
+            (string-equal (atom (list-get-or row 0 (json-null))) (if last "emit" "letbox")) #f)
+            "expected letbox declarations followed by one emit"))
+          (let-ok id (expect (lex-identifier (string-concat name "")) "expected a code name"))
+          (let-ok fresh (expect (if (map-has env name) #f #t) (string-concat "duplicate box " name)))
+          (let tag (head (list-get-or row 2 (json-null))))
+          (let generic (string-equal tag "ctx-lam"))
+          (let-ok concrete (expect (if last (if generic #f #t) #t) "cannot emit a context abstraction"))
+          (let-ok parsed (if generic (schema-of (items (list-get-or row 2 (json-null))))
+            (ok (list-get-or row 2 (json-null)))))
+          (let schema (items parsed))
+          (let-ok value (if generic (abstract-box dep (items (json-array schema)))
+            (if (string-equal tag "ctx-app")
+              (instance dep (items (json-array schema)) (copy-map (json-object env)))
+              (ok (list-get-or row 2 (json-null))))))
+          (let box (items value))
+          (let-ok shape (expect (if (lex-equal (list-len box) 4)
+            (string-equal (atom (list-get-or box 0 (json-null))) "box") #f)
+            "expected (box context type body)"))
+          (let-ok vars (bindings (list-get-or box 1 (json-null))))
+          (let entry (if generic (json-array schema) (json-array box)))
+          (let label (if generic (internal (string-concat name "")) (list-get-or row 1 (json-null))))
+          (let next (json-array (list Json (list-get-or row 0 (json-null)) label (json-array box))))
+          (ok (pair (map-put env name entry) (list-push (field state 1) next)))))))
+    (ok (field done 1))))

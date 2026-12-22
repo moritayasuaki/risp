@@ -1,0 +1,204 @@
+(import "../contextual.risp" read-contextual stage-contextual contextual-residual map-contextual)
+(import "../universe/library.risp" universe-source replay-universes)
+(import "../tactic/syntax.risp" atom items)
+(import "../binary.risp" risp-path risp-output)
+(import "std/test" expect)
+
+(def input () ((name String)) (Result Json)
+  (read-contextual "lf/library/tests/multiple_contexts.risp" name))
+
+(def reject () ((name String) (why String)) (Result Unit)
+  (begin
+    (let-ok program (input (string-concat name "")))
+    (match-result (stage-contextual program)
+      (ok _ (err Unit (string-concat "accepted " name)))
+      (err message (expect (string-contains message why) message)))))
+
+;; Prefix and argument labels are supplied out of order. The result must
+;; still accept the L variables, then M, then R (empty), then the suffix.
+(def choose () () Datum
+  (quote (contextual
+    (letbox select-input
+      (ctx-lam (L M R) ((first L U32) (enabled M Bool) (fallback R U32))
+        (box (L M R (delta U32)) U32
+          (let (v U32) (if (clo enabled (wk M)) (clo first (wk L)) (clo fallback (wk R)))
+            (add v delta)))))
+    (letbox number (box ((n U32)) U32 n))
+    (letbox flag (box ((b Bool)) Bool b))
+    (letbox fixed (box () U32 12))
+    (emit answer (ctx-app select-input ((M ((b Bool))) (R ()) (L ((n U32))))
+      ((fallback fixed) (first number) (enabled flag)))))))
+
+(def test-prefix-order-and-suffix () () (Result Unit)
+  (begin
+    (let-ok program (input "choose"))
+    (let-ok code (contextual-residual program))
+    (let-ok yes (risp-output (list String (risp-path) "run" "-" "answer"
+      "(word 40)" "(boolean #t)" "(word 2)") (string-concat code "") "cannot run true branch"))
+    (let-ok no (risp-output (list String (risp-path) "run" "-" "answer"
+      "(word 40)" "(boolean #f)" "(word 2)") code "cannot run false branch"))
+    (let-ok left (expect (string-equal (string-trim yes) "(word 42)") yes))
+    (expect (string-equal (string-trim no) "(word 14)") no)))
+
+(def observe () ((ctx Json) (expr Json)) (Result Json)
+  (begin
+    (let token (json-as-string expr))
+    (if (string-equal (field token 1) "v")
+      (begin
+        (let scope (items ctx))
+        (let-ok left (expect (string-equal (atom (list-get-or scope 0 (json-null))) "L") "lost L"))
+        (let-ok mid (expect (string-equal (atom (list-get-or scope 1 (json-null))) "M") "lost M"))
+        (let-ok right (expect (string-equal (atom (list-get-or scope 2 (json-null))) "R") "lost R"))
+        (ok (json-string "delta")))
+      (ok expr))))
+
+(def test-visit-under-three-prefixes () () (Result Unit)
+  (begin
+    (let-ok program (input "choose"))
+    (let-ok mapped (map-contextual program (fn-val observe)))
+    (let-ok code (contextual-residual mapped))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer"
+      "(word 40)" "(boolean #t)" "(word 2)") code "cannot run mapped box"))
+    (expect (string-equal (string-trim result) "(word 4)") result)))
+
+;; The point and its carrier both depend on G. The target type comes
+;; from H, and the concrete suffix joins them in a function type.
+(def application () () Datum
+  (quote (contextual (dependent u v)
+    (letbox apply-at
+      (ctx-lam (G H) ((domain G (Type u)) (point G (clo domain (wk G))) (codomain H (Type v)))
+        (box (G H (f (Pi (a (clo domain (wk G))) (clo codomain (wk H)))))
+          (clo codomain (wk H)) (app f (clo point (wk G))))))
+    (letbox domain-of (box ((A (Type u)) (x A)) (Type u) A))
+    (letbox argument (box ((A (Type u)) (x A)) A x))
+    (letbox codomain-of (box ((B (Type v))) (Type v) B))
+    (emit specialize (ctx-app apply-at ((H ((B (Type v)))) (G ((A (Type u)) (x A))))
+      ((point argument) (domain domain-of) (codomain codomain-of)))))))
+
+(def client () () Datum
+  (quote (universes
+    (theorem check-instance (levels u v)
+      (Pi (A (Type u)) (Pi (x A) (Pi (B (Type v)) (Pi (f (Pi (t A) B)) B))))
+      (inst specialize u v)))))
+
+(def test-dependent-multiple-prefixes () () (Result Unit)
+  (begin
+    (let-ok program (input "application"))
+    (let-ok block (stage-contextual program))
+    (let-ok use (input "client"))
+    (let-ok checked (universe-source (list (Pair String Json)
+      (pair "multi" block) (pair "client" use))))
+    (replay-universes checked)))
+
+;; Disjoint ownership allows two calls that each consume a different
+;; input. A merged substitution would erroneously move both twice.
+(def disjoint () () Datum
+  (quote (contextual
+    (letbox sum (ctx-lam (G H) ((a G U32) (b H U32))
+      (box (G H) U32 (add (clo a (wk G)) (clo b (wk H))))))
+    (letbox left (box ((x Datum)) U32 20))
+    (letbox right (box ((y Datum)) U32 22))
+    (letbox both (ctx-app sum ((G ((x Datum))) (H ((y Datum)))) ((a left) (b right))))
+    (emit answer (box () U32 (clo both ((y (empty)) (x (empty)))))))))
+
+(def duplicate-move () () Datum
+  (quote (contextual
+    (letbox sum (ctx-lam (G H) ((a G U32) (b G U32))
+      (box (G H) U32 (add (clo a (wk G)) (clo b (wk G))))))
+    (letbox left (box ((x Datum)) U32 21))
+    (emit unsafe (ctx-app sum ((G ((x Datum))) (H ())) ((a left) (b left)))))))
+
+(def test-affine-prefix-separation () () (Result Unit)
+  (begin
+    (let-ok program (input "disjoint"))
+    (let-ok code (contextual-residual program))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer") code "cannot run answer"))
+    (let-ok valid (expect (string-equal (string-trim result) "(word 42)") result))
+    (reject "duplicate-move" "possibly moved place")))
+
+(def wrong-wk () () Datum
+  (quote (contextual
+    (letbox bad (ctx-lam (G H) ((p G U32)) (box (G H) U32 (clo p (wk H)))))
+    (emit okay (box () U32 42)))))
+
+(def wrong-domain () () Datum
+  (quote (contextual (dependent)
+    (letbox bad (ctx-lam (G H) ((ty G (Type 0)))
+      (box (G H (x (clo ty (wk H)))) (clo ty (wk G)) x)))
+    (emit okay (box () (Type 0) Prop)))))
+
+(def unknown-prefix () () Datum
+  (quote (contextual
+    (letbox bad (ctx-lam (G H) ((p K U32)) (box (G H) U32 0)))
+    (emit okay (box () U32 42)))))
+
+(def repeated-prefix () () Datum
+  (quote (contextual
+    (letbox bad (ctx-lam (G G) () (box (G G) U32 0)))
+    (emit okay (box () U32 42)))))
+
+(def ambiguous-formal () () Datum
+  (quote (contextual
+    (letbox bad (ctx-lam (G H) ((p G U32) (p H Bool)) (box (G H) U32 0)))
+    (emit okay (box () U32 42)))))
+
+(def swapped-prefix () () Datum
+  (quote (contextual
+    (letbox bad (ctx-lam (G H) () (box (H G) U32 0)))
+    (emit okay (box () U32 42)))))
+
+(def test-validate-unused-templates () () (Result Unit)
+  (begin
+    (let-ok wk (reject "wrong-wk" "incorrect context in weakening"))
+    (let-ok binder (reject "wrong-domain" "incorrect context in weakening"))
+    (let-ok known (reject "unknown-prefix" "unknown context K"))
+    (let-ok fresh (reject "repeated-prefix" "duplicate binding G"))
+    (let-ok once (reject "ambiguous-formal" "duplicate binding p"))
+    (reject "swapped-prefix" "expected abstract context prefix")))
+
+(def wrong-group () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) ((arg G U32)) (box (G H) U32 (clo arg (wk G)))))
+    (letbox y-value (box ((y U32)) U32 y))
+    (emit bad (ctx-app k ((G ((x U32))) (H ((y U32)))) ((arg y-value)))))))
+
+(def forward-argument () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) ((arg G U32)) (box (G H) U32 0)))
+    (letbox bad (ctx-app k ((G ()) (H ())) ((arg later))))
+    (emit later (box () U32 42)))))
+
+(def unknown-actual () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) () (box (G H) U32 0)))
+    (emit bad (ctx-app k ((G ()) (K ())) ())))))
+
+(def missing-actual () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) () (box (G H) U32 0)))
+    (emit bad (ctx-app k ((G ())) ())))))
+
+(def malformed-actual () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) () (box (G H) U32 0)))
+    (emit bad (ctx-app k ((H bogus) (G ())) ())))))
+
+(def duplicate-actual () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) () (box (G H) U32 0)))
+    (emit bad (ctx-app k ((H ()) (H ())) ())))))
+
+(def colliding-binders () () Datum
+  (quote (contextual
+    (letbox k (ctx-lam (G H) () (box (G H) U32 0)))
+    (emit bad (ctx-app k ((G ((x U32))) (H ((x U32)))) ())))))
+
+(def test-context-application-scope () () (Result Unit)
+  (begin
+    (let-ok labels (reject "wrong-group" "context mismatch for box y-value"))
+    (let-ok scope (reject "forward-argument" "expected a prior box"))
+    (let-ok missing (reject "unknown-actual" "missing context H"))
+    (let-ok arity (reject "missing-actual" "wrong number of context arguments"))
+    (let-ok structure (reject "malformed-actual" "expected a list of context bindings"))
+    (let-ok repeated (reject "duplicate-actual" "duplicate binding H"))
+    (reject "colliding-binders" "duplicate binding x")))

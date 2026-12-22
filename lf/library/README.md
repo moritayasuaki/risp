@@ -4,6 +4,8 @@ The library gives you constructive logic and equality over abstract sorts. Write
 
 To quantify over types at different levels or define [universe-polymorphic datatypes](#universe-polymorphic-datatypes), use the [universe hierarchy and polymorphism](#universe-hierarchy-and-polymorphism) mode. Its dependent type checker is written in Risp.
 
+Use [contextual staging](#contextual-staging) to compose open code. It supports [dependent contextual types](#dependent-contextual-types), [multiple abstract contexts](#multiple-abstract-contexts), [nested phases with terminating generators](#nested-phases-and-termination) and [runtime proof erasure](#runtime-proof-erasure).
+
 For native LF proofs that compute universe levels, project fields or reduce folds, see [proof-producing staged rewriting](#proof-producing-staged-rewriting).
 
 [Quotients and classical reasoning](#quotients-and-classical-reasoning) and [extensionality and choice](#extensionality-and-classical-choice) are independent proof libraries. Their lemmas expose the required hypotheses explicitly.
@@ -44,9 +46,17 @@ Add the following forms in the same file, then run `target/debug/risp my-proof.r
     (ok (print "Proof checked"))))
 ```
 
-Each `invoke` supplies a theorem name, an ordered list of binders, the goal and the tactic steps. The [staged constructor](staged/constructors.risp) uses `code` and `splice` to wrap the goal in `Pi` binders and the steps in `by`. To reuse earlier proofs, import their `theorems` function under an alias and append a declaration with `list-push`, as in [the identity example](tests/inline.risp).
+Each `invoke` supplies a theorem name, an ordered list of binders, the goal and the tactic steps. The [CMTT constructor](staged/constructors.risp) uses a `box` and a named substitution with `clo` to wrap the goal in `Pi` binders and the steps in `by`. To reuse earlier proofs, import their `theorems` function under an alias and append a declaration with `list-push`, as in [the identity example](tests/inline.risp).
 
-[stage-theorems](stage.risp) specializes the constructor with `risp residual`, imports the client and calls `theorems` with that constructor. Only load trusted Risp programs. Running `risp check` on the Risp file alone checks the program's types. Run its `main` to verify the proofs.
+[stage-theorems](stage.risp) specializes the constructor with the [CMTT evaluator](staged/executable.risp), imports the client and calls `theorems` with that constructor. Only load trusted Risp programs. Running `risp check` on the Risp file alone checks the program's types. Run its `main` to verify the proofs.
+
+### How CMTT generates proof code
+
+The public `stage-*` functions and the `stage-rw` tactic use [executable CMTT](staged/executable.risp). The library checks typed boxes and evaluates their generators in Risp. It passes ordinary definitions to the existing Risp binary for checking and execution. Native staging is used only as a reference in the [phase comparisons](tests/phase_parity.risp) and [direct code comparisons](tests/direct_context.risp). Native LF remains the verifier for LF proofs.
+
+The constructor and fixture modules export a `templates` function returning quoted CMTT data. The [loader](stage.risp) supplies a fixed import of the ordinary binder functions. Only the generated runtime code can call those functions. CMTT checks that import in every template, including unused branches. The [constructor tests](tests/cmtt_proofs.risp) compare the declaration trees before tactic expansion and check the scope of runtime imports.
+
+Run the proof scripts from the checkout root with `RISP` pointing to the existing binary. Generation takes place in memory. The [generator budget](#nested-phases-and-termination) applies to evaluation of CMTT syntax. Client functions that produce declarations and ordinary runtime helpers remain trusted Risp code.
 
 ### How the library represents declarations
 
@@ -67,9 +77,9 @@ Modules with explicit proof terms accept a `define` function. For example, [core
   (quote hp))
 ```
 
-The [staged constructor](staged/constructors.risp) wraps the goal in a `Pi` and the body in a `lam` for each binder, starting with the innermost. The result above has type `(Pi (p Prop) (Pi (hp (Holds p)) (Holds p)))` and proof `(lam p (lam hp hp))`. Remaining binders can stay in the goal when the proof term is a partially applied function. See `iff-forward` and `via` in [logic.risp](logic.risp).
+The [CMTT constructor](staged/constructors.risp) wraps the goal in a `Pi` and the body in a `lam` for each binder, starting with the innermost. The result above has type `(Pi (p Prop) (Pi (hp (Holds p)) (Holds p)))` and proof `(lam p (lam hp hp))`. Remaining binders can stay in the goal when the proof term is a partially applied function. See `iff-forward` and `via` in [logic.risp](logic.risp).
 
-[stage-foundation](stage.risp) uses `risp residual` to specialize this constructor, then passes it to the imported `foundation` function. It returns the ordered modules and a separate list of rule blocks for strict checking. Staging constructs terms. The native LF checker verifies them. To verify and inspect just the default foundation, pass an empty list of user modules.
+[stage-foundation](stage.risp) passes the CMTT-generated definition constructor to the imported `foundation` function. It returns the ordered modules and a separate list of rule blocks for strict checking. Staging constructs terms. The native LF checker verifies them. To verify and inspect just the default foundation, pass an empty list of user modules.
 
 ```sh
 target/debug/risp - <<'RISP'
@@ -165,7 +175,7 @@ target/debug/risp lf/library/examples/imports.risp
 target/debug/risp test lf/library/tests/imports.risp
 ```
 
-To package a list of named blocks, call `(stage-library files)` from [stage.risp](stage.risp). It returns an ordinary Risp module as text. Its exported `proofs` function reconstructs the trees with Risp constructors and returns a `(List (Pair String Json))`. The consumer needs no access to the original files. To inspect the staged program before specialization, call `(library-template files)` and unwrap its `Result String`. Bundling grants no rules and performs no proof verification.
+To package a list of named blocks, call `(stage-library files)` from [stage.risp](stage.risp). It returns an ordinary Risp module as text. Its exported `proofs` function reconstructs the trees with Risp constructors and returns a `(List (Pair String Json))`. The consumer needs no access to the original files. To inspect the [CMTT program](staged/bundle.risp) before specialization, call `(library-template files)` and unwrap its `Result String`. It shows a `contextual` module with one box per block. The output of `stage-library` is self-contained and exports only `proofs`. Bundling grants no rules and performs no proof verification.
 
 The [bundle example](examples/bundle.risp) prints such a module. Save it in a fresh directory and import it into a second client. The client can append its own declarations before calling `proof-audit`.
 
@@ -187,7 +197,7 @@ For the full library suite run `target/debug/risp test lf/library/tests`. [PathW
 
 ### Writing test inputs
 
-For proofs that other modules should reuse, use the loaders above. To test the checker itself, including malformed declarations, define a zero-argument function returning quoted `Datum` in the test module. The [test helpers](tests/fixtures.risp) import that function by name and run a [staged constructor](staged/fixtures.risp) with the selected Risp binary.
+For proofs that other modules should reuse, use the loaders above. To test the checker itself, including malformed declarations, define a zero-argument function returning quoted `Datum` in the test module. The [test helpers](tests/fixtures.risp) import that function by name and run a [CMTT constructor](staged/fixtures.risp) with the selected Risp binary.
 
 - `stage-native-input` and `stage-universes-input` wrap a list of declarations in the corresponding block and return it as a `Result Json`. See the [reflexivity tests](tests/phase1.risp) and [universe tests](tests/phase7.risp).
 - `stage-input` returns one expression as a `Result Json`. Use `stage-terms` for a list of trees or `stage-table` for named trees. The [rewrite tests](tests/staged_engine.risp) pass these trees directly to the tactic engine. A staged rewrite plan constructs each equation type with Risp constructors and takes a `Json` goal.
@@ -455,7 +465,7 @@ The theorem concerns the Risp LF model. Checking it requires no Rust source, ext
 
 Import `check-standard` from [proof.risp](proof.risp) to load Booleans, quantifiers and finite lists. For strict checking, pass `#t` for `standard` in `proof-source` or `proof-audit`. The smaller signature leaves those names available for your own definitions.
 
-Each standard module exports `declarations`. For instance, [the option module](std/option.risp) gives the datatype as quoted Risp data, uses `define` for `Option-map` and uses `theorem` for its identity proof. The [staged constructors](staged/constructors.risp) build the binders and proof terms from these arguments. The checker verifies the resulting declarations in order.
+Each standard module exports `declarations`. For instance, [the option module](std/option.risp) gives the datatype as quoted Risp data, uses `define` for `Option-map` and uses `theorem` for its identity proof. The [CMTT constructors](staged/constructors.risp) build the binders and proof terms from these arguments. The checker verifies the resulting declarations in order.
 
 You can also extend a module before staging. The [module tests](tests/staged_modules.risp) import `declarations` from `std/option.risp` under the name `option`, append a proof with `list-push`, and stage the result with `stage-inductives`. The proof takes excluded middle as a local hypothesis. Run it with `target/debug/risp test lf/library/tests/staged_modules.risp`.
 
@@ -766,7 +776,9 @@ The [universe example](examples/staged-rewrite.risp) reduces the universe of a d
 
 Selectors combine in order. After a successful match the rewriter restarts, so projecting a field can expose a constructor for a fold. It rejects a tactic that makes no progress, repeated goals and runs longer than 48 rewrites. Symbolic expressions without a matching computation equation remain in the goal.
 
-The [generator](staged/generate.risp) uses the interpreter's `residual` command to link the [rewrite runtime](staged/runtime.risp) and the existing [equality matcher](tactic/rewrite.risp). It composes a typed `code` template with `splice` for each selected equation. The same executable runs the staged module from stdin, with the goal supplied separately as data. The resulting applications of `eq-subst-rev` transport the final proof back through each step. This works in memory without compiling a binary.
+The [generator](staged/generate.risp) builds a CMTT box for each distinct selected equation. Each box uses `clo` to pass the goal to its predecessor. The [rewrite runtime](staged/runtime.risp) uses the existing [equality matcher](tactic/rewrite.risp) and keeps the first successful match in selection order. Applications of `eq-subst-rev` transport the final proof back through each step.
+
+`stage-source` returns ordinary Risp source exporting `rewrite`. It imports `stage-run` and `stage-attempt` from `lf/library/staged/runtime.risp`, so run it from the checkout root. The goal is a separate runtime argument. The [engine test](tests/staged_engine.risp) executes a single generated plan on two different goals.
 
 [The Phase 9 client](tests/phase9.risp) checks these two examples separately to stay within the native checker's per-file conversion budget. It passes the output of `proof-source` back to native LF without the tactic engine and checks that altering the evidence fails.
 
@@ -777,6 +789,190 @@ target/debug/risp test lf/library/tests/phase9.risp
 ```
 
 **Scope and trust.** These proofs use the existing LF foundations for equality and datatypes. The universe arithmetic adds only definitions and proved equations. The staged program has no authority to add a conversion rule or admit a theorem. This tactic proves propositional rewrites of level expressions and datatype operations in native LF. Native definitional equality is unchanged. The separate `(universes ...)` language and its datatype declarations still use the Risp checker described above.
+
+## Contextual staging
+
+Use [contextual.risp](contextual.risp) to compose code that still needs variables from its caller. A box of type `[Ψ]A` contains a term of type `A` whose ordinary variables must come from the typed context `Ψ`. For example, `offset` below needs two words. Its caller supplies one from its own context and computes the other locally.
+
+```scheme
+(import "../contextual.risp" read-contextual contextual-residual)
+
+(def declarations () () Datum
+  (quote
+    (contextual
+      (letbox offset (box ((x U32) (step U32)) U32 (add x step)))
+      (emit advance
+        (box ((start U32)) U32
+          (let (delta U32) (add 1 1)
+            (clo offset ((step delta) (x start)))))))))
+```
+
+The syntax follows the distinction between ordinary variables and modal variables in [Nanevski, Pfenning and Pientka’s Contextual Modal Type Theory, §4.1](https://www.cs.cmu.edu/~fp/papers/tocl07.pdf#page=14). Each `letbox` binds a code fragment for the rest of this module. Each `box` starts a fresh ordinary context. A box can use earlier fragments only through `clo`. One final `emit` names the public function.
+
+- `(clo offset ((step delta) (x start)))` supplies a simultaneous substitution. Both right sides are scoped in the caller. Their labels must cover the formal context exactly once, including unused parameters. A closed fragment takes `()`.
+- Risp orders the arguments by the declaration of `offset` and passes them by value. The [phase checker](staged/phase-check.risp) checks the resulting `glet`, `code` and `splice`. Reusing a box is legal. Passing the same owned `Datum` twice can cause a move error even when the callee ignores it.
+- In this single-phase syntax, executable types are `U32`, `Bool` and `Datum`. Terms include variables, words, booleans, `add`, `is-zero`, `if`, `cons`, `(empty)` for the empty datum, `(let (x T) value body)` and `clo`. A local binder must be fresh in its scope. The initializer is outside that scope.
+
+The [runnable example](examples/contextual.risp) folds the addition of two literals and composes the open fragment twice. The call with 38 prints `(word 42)`. From the checkout root, set `RISP` to an existing interpreter if it is outside this checkout.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" lf/library/examples/contextual.risp
+"$RISP" test lf/library/tests/contextual.risp
+```
+
+| Function | Result |
+| --- | --- |
+| `read-contextual file producer` | Runs a trusted zero-argument Risp function and decodes its `Datum` as an unchecked syntax tree. |
+| `stage-contextual program` | Checks all templates and returns a `staged N` tree without executing generators, or a replayable `universes` block for dependent proofs. |
+| `map-contextual program visit` | Checks the input, visits terms bottom up with their ordinary context, and rechecks the transformed module with the original box interfaces. |
+| `contextual-residual program` | Evaluates generators in Risp or extracts a checked dependent computation. Returns ordinary Risp source. |
+| `contextual-direct program` | Lowers simple boxes directly. Uses the phase evaluator for explicit phases and the proof extractor for dependent boxes. |
+| `contextual-bounded program budget` | Checks and evaluates an executable module with one shared generator budget. |
+| `map-contextual-direct program visit` | Like `map-contextual`, using direct checks for executable boxes and replay for dependent boxes. |
+
+A visitor takes the context and a term as two `Json` trees and returns `(Result Json)`. It sees the extended context under a binder, including in nested substitutions. The [traversal](staged/context.risp) is inspired by computation over open syntax in [Hu and Pientka’s DeLaM](https://hustmphrrr.github.io/asset/papers/popl25.pdf). Producers and visitors run as ordinary trusted Risp programs. Rechecking enforces the declared interfaces and scope, plus ownership for executable code. A visitor can still change what the code computes.
+
+### Dependent contextual types
+
+Start a module with `(contextual (dependent u v) ...)` to bind symbolic universe levels for every box. Use `(dependent)` for a module with no level parameters. Each binder may depend on earlier entries in the context. The result type can mention all of them. For example, `keep` expects a proof of `P x`. Its caller must supply evidence at the chosen index.
+
+```scheme
+(quote
+  (contextual (dependent u)
+    (letbox keep
+      (box ((A (Type u)) (P (Pi (t A) Prop)) (x A) (p (app P x)))
+        (app P x) p))
+    (emit use-keep
+      (box ((T (Type u)) (Q (Pi (s T) Prop)) (y T) (h (app Q y)))
+        (app Q y)
+        (clo keep ((p h) (P Q) (x y) (A T)))))))
+```
+
+The [dependent elaborator](staged/dependent.risp) wraps the context in `Pi` binders and the body in lambdas. It orders the named arguments by the formal context, so the checker first substitutes `T`, `Q` and `y` and then checks `h` against `Q y`. Even if `z` also has type `T`, a proof of `Q z` will fail unless the two types are definitionally equal. The [dependent tests](tests/dependent_context.risp) also use closures in parameter types and the result type.
+
+Dependent terms support variables, `Prop`, `Type`, `Sort`, `Pi`, `lam`, `app`, `apps`, `the` and `clo`. The result of `stage-contextual` is a structured `universes` block. Pass it to [replay-universes](universe/library.risp) or import it as a named module with `universe-source`. The final `emit` name is available to later proof modules. The Risp universe checker verifies the block, including unused declarations. Use [runtime proof erasure](#runtime-proof-erasure) to extract supported computations. The universe checker is written in Risp and is separate from native LF verification.
+
+### Context polymorphism
+
+Use `ctx-lam` to write a box once for an unknown prefix `G`. Supply a concrete prefix and earlier boxes using `ctx-app`. Both executable and dependent modules use these forms.
+
+```scheme
+(quote
+  (contextual
+    (letbox bump (ctx-lam G ((value U32))
+      (box (G (delta U32)) U32 (add (clo value (wk G)) delta))))
+    (letbox number (box ((n U32)) U32 n))
+    (letbox shifted (ctx-app bump ((n U32)) ((value number))))
+    (emit answer (box () U32 (clo shifted ((n 40) (delta 2)))))))
+```
+
+Here `value` has contextual type `[G]U32`. Weakening with `(wk G)` makes it available under the extra binder `delta`. The code in `bump` cannot name `n`, even if every call happens to supply it. The instantiated `shifted` box has context `((n U32) (delta U32))`.
+
+- The [expander](staged/polymorphic.risp) checks the abstraction with private parameters independent of any concrete prefix. It checks each application again with the supplied boxes. The prefix can be empty. The suffix must use fresh names.
+- Supply every formal by name exactly once. Each actual box must declare the same prefix, including binder names, order and type syntax. Use an ordinary box with `clo` for explicit renaming. A call evaluates each supplied box once, in formal order. Passing one owned `Datum` to two arguments can therefore fail the move check.
+- In dependent mode a formal's type may use earlier parameters through `(clo name (wk G))`. The suffix and result type can refer to them too. The [combined example](examples/dependent-context.risp) takes a type and a point over `G`, then applies a dependent function at that point. Its two instances return terms of type `B x` and `B (f x)`.
+- The single-name form is shorthand for one context. Applications specialize a prior abstraction at concrete contexts. Contexts are compile-time syntax. They are never runtime values. Names beginning with `__cm-` are reserved for generated binders and declarations.
+
+`map-contextual` visits the abstraction body once. Its context starts with the abstract prefix names in declaration order. A lambda whose domain comes from the expected type adds `(name inferred)` to the visitor context. Visitors receive source syntax and the library rechecks all instances after the visit.
+
+Run the [example](examples/dependent-context.risp) and the [polymorphism tests](tests/context_poly.risp) from the checkout root with the existing interpreter.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" lf/library/examples/dependent-context.risp
+"$RISP" test lf/library/tests/dependent_context.risp
+"$RISP" test lf/library/tests/context_poly.risp
+```
+
+### Multiple abstract contexts
+
+A list of context names in `ctx-lam` introduces independent prefixes. Give each formal its prefix and type. Here the left box sees only `x` and the right box sees only `y`.
+
+```scheme
+(quote
+  (contextual
+    (letbox sum
+      (ctx-lam (G H) ((left G U32) (right H U32))
+        (box (G H) U32 (add (clo left (wk G)) (clo right (wk H))))))
+    (letbox first-value (box ((x U32)) U32 x))
+    (letbox second-value (box ((y U32)) U32 y))
+    (emit combine
+      (ctx-app sum ((H ((y U32))) (G ((x U32))))
+        ((right second-value) (left first-value))))))
+```
+
+The instance takes `x` then `y` because the declaration says `(G H)`. The order of the named assignments in `ctx-app` does not affect that order. Use every prefix exactly once. Each group may be empty. The ordinary binder names across groups and the local suffix must be distinct. An argument must match its own group exactly, and `(wk H)` cannot stand in for `(wk G)`. The [tests](tests/multiple_contexts.risp) cover three prefixes, independent owned arguments, dependent types and scope errors.
+
+### Runtime proof erasure
+
+The [erasure example](examples/erased-context.risp) supplies a type and a value from one context and a proposition and proof from another. The callback takes a proof before its data argument. The [extractor](staged/erasure.risp) replays the entire dependent module, normalizes earlier box applications and erases the proof from both calls. This is the resulting ordinary Risp function.
+
+```scheme
+(def iterate-twice ((T0 Copy)) ((v1 T0) (v3 (Fn (T0) T0))) T0
+  (invoke v3 (invoke v3 v1)))
+```
+
+The example instantiates `T0` at `U32`, starts at 40 and invokes an increment function twice. The result is 42. Generated names keep the original binder positions. Missing positions correspond to erased arguments.
+
+- A proof-valued export becomes a nullary function returning `Unit`. Type-valued exports remain available as certificates only. Use `stage-contextual` to keep the proof for inspection or replay.
+- The extractor removes propositions, predicates and evidence. Each retained type or indexed family uses one generic `Copy` representation across all its fibers. Function arguments are curried over the retained inputs. The [tests](tests/erasure.risp) exercise type families, proof arguments on callbacks, and forged evidence.
+- Extraction rejects ambiguous proof/data sorts, higher-rank data callbacks and surviving lambda arguments it cannot represent. Risp checks the emitted definition again. The erased interface no longer checks logical preconditions at runtime. An ordinary Risp caller must respect those premises and the uniform representation of each family. A callback taking only proof arguments becomes its result value, so supply a proof-independent value in its place. Verification of a proof term does not establish correctness of the extractor itself.
+
+### Direct computation without native staging
+
+Use `map-contextual-direct` for a checked transformation and `contextual-direct` for its ordinary Risp source. The [direct backend](staged/direct.risp) turns each box into a function and each substitution into a call. Risp checks every function, including unused helpers. Only the final function is public. This path uses neither a native staged module nor the `residual` command.
+
+The [comparison tests](tests/direct_context.risp) check the existing [increment example’s LF theorem](../../examples/generated-inc.risp) against direct output, compare a three-step specialization with a native `fold-u32` including at wraparound, and generate a variable number of applications. They also check rejection of malformed, out-of-scope and ownership-violating programs.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" lf/library/examples/erased-context.risp
+"$RISP" test lf/library/tests/multiple_contexts.risp
+"$RISP" test lf/library/tests/erasure.risp
+"$RISP" test lf/library/tests/direct_context.risp
+```
+
+### Nested phases and termination
+
+Use `(contextual (phases N) (base ...) (emit name (inputs ...) result generator) ...)` for 1 to 128 build phases followed by runtime. The [nested example](examples/nested-context.risp) generates a generator. Phase 0 packages the count function. Phase 1 calls it with `#t` and `2`, then wraps an identity function three times. Phase 2 executes the resulting function. Calling `advance` with 39 returns 42.
+
+```scheme
+(def declarations () () Datum
+  (quote
+    (contextual (phases 2) (base)
+      (emit advance (U32) U32
+        (glet count (Code (Bool U32) U32)
+          (box ((enabled Bool) (n U32)) U32 (if enabled (add n 1) 0))
+          (box () (Code (U32) U32)
+            (fold-u32
+              (clo ((enabled Bool) (n U32)) U32 count ((n 2) (enabled #t)))
+              (prev (Code (U32) U32)
+                (contextual (emit identity (box ((x U32)) U32 x))))
+              (box ((x U32)) U32
+                (add 1 (clo ((x U32)) U32 prev ((x x))))))))))))
+```
+
+- `box` moves forward one phase into a fresh context. A generator of a generator must return a closed box with no parameters at every intermediate boundary. The final box takes the declared runtime arguments.
+- `(clo context result producer substitution)` moves back one phase to compute the producer. The named actuals belong to the caller's phase. The labels come from the written interface and determine argument order. Producer types agree positionally with that interface. Use `lift` to turn a scalar into a nullary box.
+- An embedded ordinary `(contextual ...)` contributes its emitted box as a value. It can use `letbox`, `ctx-lam` and `ctx-app`. Its local emit introduces no new public function. Use the [box visitors](#contextual-staging) on these modules before embedding them.
+- The API also accepts a structured `(staged N (base ...) (emit ...)...)` tree with the [kernel syntax](../../spec/risp-kernel-spec.md#s13). The [comparison suite](tests/phase_parity.risp) checks kernel examples and builds a native reference for the CMTT proof constructors. The proof loaders themselves run the CMTT evaluator.
+
+**What terminates.** Given a finite syntax tree, the [build checker](staged/phase-check.risp) permits immutable scalars, code values, scalar operations, conditionals, `glet`, `lift`, quotation, substitution and `fold-u32`. A fold iterates over a fixed unsigned count. No build expression can call itself, a host operation, an arbitrary callback or a runtime definition. The [template checker](staged/phase-core.risp) uses ordinary Risp calls to check ownership in every template, even in a discarded branch or a fold with zero iterations.
+
+The [evaluator](staged/phase-eval.risp) installs closed packages only after constructing their dependencies. Each slot refers to an earlier package. Every evaluation and quotation visit spends one tick before descending. The remaining budget passes through calls, nested folds, all exports and successive phases. A fold checks that at least one tick per iteration remains before starting. `contextual-bounded` accepts an explicit `U32` budget. The other phased entry points default to 1,000,000 ticks. Exhaustion returns `CMTT build budget exhausted` without a partial program. The [boundary tests](tests/phase_budget.risp) check exact budgets and the maximum unsigned count.
+
+The guarantee covers evaluation of structured generators. It assumes sufficient interpreter resources. The budget measures evaluator visits, excluding parsing, static checks, linking and underlying interpreter costs. An ordinary producer passed to `read-contextual`, a visitor and the resulting runtime program can still recurse or perform I/O. Dependent proof replay is separate and `contextual-bounded` rejects dependent modules.
+
+**Compatibility.** The [linker](staged/phases.risp) emits base definitions, one helper per reachable package and public wrappers. It checks the resulting ordinary Risp module with `risp check`. No native `staged` module or `residual` command is executed on this path. The module uses `export` to hide helpers. The existing interpreter rejects inline `lf` blocks appended to a linked module. Native staging's compiler metadata, source locations and exact resource limits are outside this API. The [parity tests](tests/phase_parity.risp) compare public interfaces, results and rejections. They do not establish general equivalence.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" lf/library/examples/nested-context.risp
+"$RISP" test lf/library/tests/nested_context.risp
+"$RISP" test lf/library/tests/phase_budget.risp
+"$RISP" test lf/library/tests/phase_parity.risp
+```
 
 ## Find a lemma
 
@@ -801,7 +997,7 @@ The second theorem specializes the first one to `g = f`. This proves every invol
 
 ## Quotients and classical reasoning
 
-Import the functions you need from [axioms.risp](axioms.risp) and call them before loading your own proofs. Each function stages one theorem module and returns its named block in a `Result`. The four modules below add no global axioms. Pass native modules to `check-proofs` and universe modules to `check-universes`. In universe modules the staged constructor takes the theorem name, universe levels, statement and proof. Structures such as `Quot` are quoted Risp data.
+Import the functions you need from [axioms.risp](axioms.risp) and call them before loading your own proofs. Each function stages one theorem module and returns its named block in a `Result`. The four modules below add no global axioms. Pass native modules to `check-proofs` and universe modules to `check-universes`. In universe modules the CMTT constructor takes the theorem name, universe levels, statement and proof. Structures such as `Quot` are quoted Risp data.
 
 | Risp function | Proof module | Inputs to the proofs |
 | --- | --- | --- |
@@ -825,7 +1021,7 @@ target/debug/risp test lf/library/tests/universe_axioms.risp
 
 When a proof needs global excluded middle or general quotients, the **separate** native LF signatures [assume-classical](axioms/postulates/classical.risp) and [assume-quotients](axioms/postulates/quotients.risp) supply those postulates independently. `Classical-em` can discharge the local `em` argument. `Quotient` works for an arbitrary relation and exposes a class map, soundness, lifting with a respectfulness proof, propositional computation and induction. It supplies no representative selector or general converse to soundness. Neither signature assumes choice or extensionality.
 
-Only the `assume-*` functions supply optional rules. Each uses a [staged constructor](staged/constructors.risp) that takes the rule's name and type. Calling `classical` alone leaves the `em` hypothesis in place.
+Only the `assume-*` functions supply optional rules. Each uses a [CMTT constructor](staged/constructors.risp) that takes the rule's name and type. Calling `classical` alone leaves the `em` hypothesis in place.
 
 The [assumptions example](examples/assumptions.risp) contains a theorem using only excluded middle, a theorem using only quotients and a theorem using both. Its `proof` function stages those declarations. This client imports them and supplies both assumptions explicitly.
 

@@ -62,6 +62,17 @@
       "missing transport predicate"))
     (expect (same-node (list-get-or parts 5 (json-null)) evidence) "wrong equality evidence")))
 
+(def check-generated () ((source String)) (Result Unit)
+  (begin
+    (let-ok helper (expect (string-contains source "(import \"lf/library/staged/runtime.risp\"")
+      "missing rewrite runtime import"))
+    (let-ok entry (expect (string-contains source "(export rewrite)") "missing rewrite entry point"))
+    (list-fold (list String "(staged " "(code " "(splice " "(box " "(clo " "\"forward\"")
+      (ok (unit)) (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (expect (if (string-contains source token) #f #t) (string-concat "unexpected output " token)))))))
+
 ;; Specialize once. The first goal exercises rule priority inside a larger
 ;; redex. The second uses a different variable with two identical occurrences.
 (def test-one-staged-program-two-goals () () (Result Unit)
@@ -70,9 +81,7 @@
     (let-ok ctx (equations))
     (let-ok source (stage-source ctx (list Json (json-string "drop-f") (json-string "drop-g")
       (json-string "drop-f"))))
-    (let-ok base (expect (string-contains source "(staged 1 (base") "missing staged module"))
-    (let-ok code (expect (string-contains source "(code ") "missing code template"))
-    (let-ok splice (expect (string-contains source "(splice ") "missing splice"))
+    (let-ok plain (check-generated (string-concat source "")))
     (let-ok count (expect (lex-equal (list-len (string-split source "(stage-attempt ")) 3)
       "expected one instruction per distinct rule"))
     (let-ok first (execute (string-concat source "") (map-get-or terms "nested" (json-null))))

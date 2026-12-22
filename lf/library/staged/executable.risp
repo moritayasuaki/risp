@@ -1,0 +1,129 @@
+;; Executable CMTT is shared by the public API and proof generation.
+;; Keep it independent of the dependent checker, which itself uses tactics.
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "../tactic/syntax.risp" items atom head tail copy-map)
+(import "context.risp" bindings ordered-arguments)
+(import "direct.risp" types lower-box)
+(import "phase-core.risp" phase-tokens after-fields)
+(import "phases.risp" run-linked)
+(import "polymorphic.risp" expand-contexts)
+(import "std/test" expect)
+(export source-names single-stage explicit-phases phase-module cmtt-link)
+
+;; Each entry in the modal context is the original box. A box cannot
+;; reference itself, a later stage binding, or another box's parameters.
+(def assemble () ((rows (List Json)) (i U32) (modal (Map Json))) (Result (List Json))
+  (begin
+    (let row (items (list-get-or rows i (json-null))))
+    (let last (lex-equal (add i 1) (list-len rows)))
+    (let name (atom (list-get-or row 1 (json-null))))
+    (let box (items (list-get-or row 2 (json-null))))
+    (let-ok body (lower-box (copy-map (json-object modal)) (items (json-array box)) #f))
+    (let package (json-array (list Json (json-string "code")
+      (list-get-or box 1 (json-null)) (list-get-or box 2 (json-null)) body)))
+    (let inputs (types (list-get-or box 1 (json-null))))
+    (let result (list-get-or box 2 (json-null)))
+    (if last
+      (ok (list Json (json-string "emit") (list-get-or row 1 (json-null)) inputs result package))
+      (begin
+        (let extended (map-put modal name (list-get-or row 2 (json-null))))
+        (let-ok next (assemble rows (add i 1) extended))
+        (let ty (json-array (list Json (json-string "Code") inputs result)))
+        (let wrapped (json-array (list Json (json-string "glet")
+          (list-get-or row 1 (json-null)) ty package (list-get-or next 4 (json-null)))))
+        (ok (list Json (json-string "emit") (list-get-or next 1 (json-null))
+          (list-get-or next 2 (json-null)) (list-get-or next 3 (json-null)) wrapped))))))
+
+(def single-stage () ((rows (List Json))) (Result Json)
+  (begin
+    (let-ok entry (assemble rows 0 (map-empty Json)))
+    (let base (json-array (list Json (json-string "base"))))
+    (let stage (list Json (json-string "staged") (json-string "1") base (json-array entry)))
+    (ok (json-array stage))))
+
+;; Source terms must not be able to mention private globals or the
+;; ordinary binders generated for a context abstraction.
+(def source-names () ((tree Json)) (Result Unit)
+  (if (string-equal (json-kind tree) "array")
+    (list-fold (items tree) (ok (unit))
+      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+        (begin (let-ok valid prior) (source-names child))))
+    (expect (if (string-equal (list-get-or (string-split (atom tree) "__cm-") 0 "") "") #f #t)
+      "reserved contextual name")))
+
+(def phase-terms () ((prefix (List Json)) (xs (List Json))) (Result Json)
+  (begin
+    (let-ok parts (list-fold xs (ok prefix)
+      (lambda ((prior (Result (List Json))) (child Json)) (Result (List Json))
+        (begin
+          (let-ok before prior)
+          (let-ok term (phase-expr child))
+          (ok (list-push before term))))))
+    (ok (json-array parts))))
+
+;; The producer can be computed, so the named interface is given at the
+;; call site. Order the actuals before visiting any of their expressions.
+(def phase-closure () ((xs (List Json))) (Result Json)
+  (begin
+    (let-ok shape (expect (lex-equal (list-len xs) 5)
+      "expected (clo context result producer substitution)"))
+    (let-ok names (bindings (list-get-or xs 1 (json-null))))
+    (let-ok args (ordered-arguments (list-get-or xs 1 (json-null)) (list-get-or xs 4 (json-null))))
+    (let-ok producer (phase-expr (list-get-or xs 3 (json-null))))
+    (let prefix (list Json (json-string "splice") (types (list-get-or xs 1 (json-null)))
+      (list-get-or xs 2 (json-null)) producer))
+    (phase-terms prefix args)))
+
+(def phase-expr () ((expr Json)) (Result Json)
+  (if (string-equal (json-kind expr) "string") (ok expr)
+    (begin
+      (let xs (items expr))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (if (string-equal op "quote") #t (string-equal op "symbol")) (ok (json-array xs))
+      (if (string-equal op "contextual")
+        (begin
+          ;; An embedded module's emit supplies a code value locally.
+          (let-ok boxes (expand-contexts #f (tail (json-array xs))))
+          (let-ok entry (assemble boxes 0 (map-empty Json)))
+          (ok (list-get-or entry 4 (json-null))))
+      (if (string-equal op "clo") (phase-closure xs)
+      (if (if (string-equal op "box") #t (string-equal op "code"))
+        (begin
+          (let-ok shape (expect (lex-equal (list-len xs) 4) "expected a box context, type and body"))
+          (let-ok body (phase-expr (list-get-or xs 3 (json-null))))
+          (ok (json-array (list Json (json-string "code") (list-get-or xs 1 (json-null))
+            (list-get-or xs 2 (json-null)) body))))
+        (phase-terms (list Json) xs))))))))
+
+(def explicit-phases () ((forms (List Json))) Bool
+  (if (string-equal (atom (list-get-or forms 0 (json-null))) "staged") #t
+    (string-equal (head (list-get-or forms 1 (json-null))) "phases")))
+
+(def phase-module () ((forms (List Json))) (Result Json)
+  (begin
+    (let op (atom (list-get-or forms 0 (json-null))))
+    (if (string-equal op "staged") (ok (json-array forms))
+      (begin
+        (let-ok tokens (phase-tokens (json-array forms)))
+        (let-ok safe (source-names (json-array forms)))
+        (let header (items (list-get-or forms 1 (json-null))))
+        (let-ok shape (expect (if (string-equal op "contextual")
+          (if (lex-equal (list-len header) 2) (string-equal (atom (list-get-or header 0 (json-null))) "phases") #f) #f)
+          "expected (contextual (phases N) (base ...) (emit ...))"))
+        (let prefix (list Json (json-string "staged") (list-get-or header 1 (json-null))
+          (list-get-or forms 2 (json-null))))
+        (let exports (after-fields forms 3))
+        (let-ok entries (list-fold exports (ok prefix)
+          (lambda ((prior (Result (List Json))) (entry Json)) (Result (List Json))
+            (begin
+              (let-ok acc prior)
+              (let-ok row (phase-expr entry))
+              (ok (list-push acc row))))))
+        (ok (json-array entries))))))
+
+;; Only the caller chooses runtime imports. Use the same imports when
+;; checking unreachable templates and when linking the final module.
+(def cmtt-link () ((program Json) (imports (List Json))) (Result String)
+  (begin
+    (let-ok stage (phase-module (items program)))
+    (run-linked stage 1000000 imports)))
