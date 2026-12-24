@@ -603,6 +603,11 @@ example (hard : SingleTime.SETH SelectBits.sat) (d : Nat) (hd : d ≥ 2) :
     ∃ degree, ¬SingleTime.FastOrderRate SelectBits.query SelectFlag.order degree d :=
   Selector.compact_order hard d hd
 
+-- A base of 199/100, with all polynomial factors allowed.
+example (hard : SingleTime.SETH SelectBits.sat) :
+    ∃ degree, ¬Selector.FastOrderBase degree 199 100 :=
+  Selector.compact_order_base hard 199 100 (by decide)
+
 -- The same clause payment is computed by actual reduced pairs in
 -- two different orders. Repeated variables and constants are legal.
 private def pays (f : SingleSAT.CNF) (mask : Nat) :=

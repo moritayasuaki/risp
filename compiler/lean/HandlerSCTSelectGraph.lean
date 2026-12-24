@@ -113,7 +113,83 @@ theorem compact_order (hard : SETH sat) (d : Nat) (hd : d ≥ 2) :
     ∃ degree, ¬FastOrderRate query SelectFlag.order degree d :=
   compact_order_of_graphTime hard graphTime d hd
 
+/-- A rational base a/b is represented by cross multiplication. The
+bound is meaningful at n = 0 as well. -/
+def FastOrderBase (degree a b : Nat) : Prop :=
+  ∃ (code : Code) (p : Poly), ∀ q : PolyQuery, q.Compact degree → ∃ ys t,
+    Run code (query q) (SelectFlag.order q ys) t ∧ ys.Perm q.tests ∧
+      (∀ zs, zs.Perm q.tests → problem.cost [q.root] ys ≤ problem.cost [q.root] zs) ∧
+      t * b^q.tests.length ≤ p.atN (q.tests.length + (query q).length) * a^q.tests.length
+
+private theorem grow (a n : Nat) : (a+1+n)*a^n ≤ (a+1)*(a+1)^n := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    have step : (a+1+(n+1))*a ≤ (a+1)*(a+1+n) := by
+      rw [← Nat.add_assoc (a+1),Nat.succ_mul (a+1+n),Nat.succ_mul a,
+        Nat.mul_comm a]
+      omega
+    rw [Nat.pow_succ,Nat.pow_succ,Nat.mul_comm (a^n),← Nat.mul_assoc]
+    calc
+      _ ≤ (a+1)*((a+1+n)*a^n) := by
+        rw [← Nat.mul_assoc]
+        exact Nat.mul_le_mul_right _ step
+      _ ≤ (a+1)*((a+1)*(a+1)^n) := Nat.mul_le_mul_left _ ih
+      _ = _ := by rw [Nat.mul_comm (a+1) ((a+1)^n)]
+
+private theorem block_saving {a b d : Nat} (h : a < 2*b) (hd : a+1 ≤ d) :
+    a^d ≤ 2^(d-1)*b^d := by
+  apply Nat.le_of_mul_le_mul_left (c := 2) _ (by decide)
+  calc
+    2*a^d ≤ (a+1)^d := by
+      apply Nat.le_of_mul_le_mul_left (c := a+1) _ (by omega)
+      rw [← Nat.mul_assoc]
+      exact Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) (grow a d)
+    _ ≤ (2*b)^d := Nat.pow_le_pow_left h d
+    _ = 2 * (2^(d-1)*b^d) := by
+      rw [Nat.mul_pow,← Nat.mul_assoc,← Nat.pow_succ',Nat.succ_eq_add_one,
+        Nat.sub_add_cancel (show d ≥ 1 by omega)]
+
+private theorem base_bound {a b d : Nat} (h : a < 2*b) (hd : a+1 ≤ d) (n : Nat) :
+    a^n ≤ (2 * 2^((d-1)*n/d)) * b^n := by
+  have pos : d > 0 := by omega
+  have exp : (d-1)*n ≤ (1 + (d-1)*n/d)*d := by
+    rw [Nat.add_mul,Nat.one_mul,Nat.mul_comm _ d]
+    have := Nat.div_add_mod ((d-1)*n) d
+    have := Nat.mod_lt ((d-1)*n) pos
+    omega
+  have pow : (a^n)^d ≤ ((2 * 2^((d-1)*n/d)) * b^n)^d := by
+    rw [← Nat.pow_mul,Nat.mul_comm n d,Nat.pow_mul,Nat.mul_pow,
+      ← Nat.pow_succ',Nat.succ_eq_add_one,Nat.add_comm _ 1,← Nat.pow_mul 2,← Nat.pow_mul b,
+      Nat.mul_comm n d]
+    refine Nat.le_trans (Nat.pow_le_pow_left (block_saving h hd) n) ?_
+    rw [Nat.mul_pow,← Nat.pow_mul,← Nat.pow_mul]
+    exact Nat.mul_le_mul_right _ (Nat.pow_le_pow_right (by decide) exp)
+  exact Nat.le_of_not_lt fun bad =>
+    Nat.not_lt_of_ge pow (Nat.pow_lt_pow_left bad (Nat.ne_of_gt pos))
+
+/-- For every nonnegative rational base strictly below two, there is a
+polynomial node bound for which even returning an optimal permutation
+at that base contradicts deterministic SETH. -/
+theorem compact_order_base (hard : SETH sat) (a b : Nat) (h : a < 2*b) :
+    ∃ degree, ¬FastOrderBase degree a b := by
+  let d := a+2
+  obtain ⟨j,slow⟩ := compact_order hard d (by unfold d; omega)
+  refine ⟨j,?_⟩
+  rintro ⟨c,p,run⟩
+  apply slow
+  refine ⟨c,.mul p (.num 2),fun q compact => ?_⟩
+  obtain ⟨ys,t,r,perm,best,time⟩ := run q compact
+  refine ⟨ys,t,r,perm,best,?_⟩
+  apply Nat.le_of_mul_le_mul_right (c := b^q.tests.length) _ (Nat.pow_pos (by omega))
+  refine Nat.le_trans time ?_
+  have bound := base_bound (d := d) h (by unfold d; omega) q.tests.length
+  simp only [Poly.atN]
+  simp only [Nat.mul_assoc] at bound ⊢
+  exact Nat.mul_le_mul_left _ bound
+
 #print axioms graphTime
 #print axioms encoderTime
 #print axioms compact_order
+#print axioms compact_order_base
 end Risp.HandlerGroup.SizeChange.ROBDD.Exact.Selector
