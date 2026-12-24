@@ -1,0 +1,14 @@
+;; Supply a scratch path. This replaces its contents with one input line.
+(effect Note (save (String String) Unit) (load (String) String))
+
+(def render () ((text String)) String
+  (if (string-equal text "") "(empty)" (string-concat "read: " text)))
+
+(def main () ((path String)) Unit
+  (handle
+    (begin
+      (perform Note.save (string-concat path "") (read-line))
+      (print (perform Note.load path)))
+    (Note.save (dest text k)
+      (begin (write-file dest text) (resume k (unit)) (eprint "done")))
+    (Note.load (src k) (resume k (render (read-file src))))))

@@ -1,0 +1,13 @@
+;; The recursive countdown sends 3, 2, 1. After the base case prints
+;; "body", the deferred actions print their labels in reverse order.
+(effect Visit (enter (String) Unit))
+(def visit () ((n U32)) Unit
+  (if (is-zero n)
+      (print "body")
+      (begin
+        (perform Visit.enter (format-u32 n))
+        (visit (add n 4294967295)))))
+(def main () () Unit
+  (handle (visit 3)
+    (Visit.enter (label k)
+      (begin (resume k (unit)) (eprint label)))))

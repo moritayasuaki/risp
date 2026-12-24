@@ -21,6 +21,7 @@ impl Overview {
                     .effect_scheme_at(name, stage)
                     .ok_or("missing effect row")?;
                 self.effects.operations.extend(&row.operations);
+                self.effects.custom.extend(row.custom.iter().cloned());
                 self.open |= !row.parameters.is_empty() || !row.returned_parameters.is_empty();
             }
         }
@@ -101,6 +102,7 @@ fn check_effects(document: &Path, snapshot: String) -> Result<(String, String)> 
             all.include(&probe)?;
             let row = probe.effect_scheme(&entry)?;
             top.operations.extend(&row.operations);
+            top.custom.extend(row.custom.iter().cloned());
             if let Some((name, _)) = binding {
                 writeln!(report, "  {line}  {name} · {spelling}  {row}")?;
                 // probe reads only the parameter types. No value is evaluated.

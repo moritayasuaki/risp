@@ -6,8 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod control;
 #[path = "domain.rs"]
 mod domain;
+#[path = "handlers.rs"]
+mod handlers;
 #[path = "result_check.rs"]
 mod result_check;
+#[path = "resumption.rs"]
+mod resumption;
 
 type Bounds = Vec<(String, bool)>;
 type Env = BTreeMap<String, Binding>;
@@ -17,6 +21,7 @@ enum Binding {
     Handle(Id, Id, Type, bool),
 } // binder, guard, referent, exclusive
 struct Signatures {
+    operations: BTreeMap<String, (Vec<Type>, Type)>,
     functions: BTreeMap<String, Signature>,
     views: BTreeMap<String, View>,
 }
@@ -51,6 +56,8 @@ fn reserved(s: &str) -> bool {
                 | "Cont"
                 | "cont"
                 | "resume"
+                | "handle"
+                | "perform"
                 | "Copy"
                 | "def"
                 | "view"
@@ -231,6 +238,9 @@ fn quote(t: &Tree) -> Result<Datum> {
             _ if numeric_literal(n).is_some() => {
                 return Err(t.front("numeric datum must be a U32 word"))
             }
+            _ if n.contains('.') => {
+                return Err(t.front("qualified operations are not datum symbols"))
+            }
             _ => n
                 .parse()
                 .map(Datum::Num)
@@ -386,6 +396,7 @@ pub fn prepare_trees(trees: &[Tree]) -> Result<Ready> {
 }
 fn check_trees(trees: &[Tree]) -> Result<Ready> {
     let mut sigs = Signatures {
+        operations: BTreeMap::new(),
         functions: BTreeMap::new(),
         views: BTreeMap::new(),
     };
@@ -401,6 +412,7 @@ fn check_trees(trees: &[Tree]) -> Result<Ready> {
             return Err(t.front("duplicate global"));
         }
         match (op, rest) {
+            ("effect", ops) => handlers::declare(&mut sigs.operations, t, &n, ops)?,
             ("def", [gs, ps, r, b]) => {
                 let gs = bounds(gs)?;
                 let ps = params(ps, &gs, true)?;
@@ -419,7 +431,7 @@ fn check_trees(trees: &[Tree]) -> Result<Ready> {
             ("view", [l, p, r, b]) => {
                 sigs.views.insert(n, parse_view(t, l, p, r, b)?);
             }
-            _ => return Err(t.front("expected ordinary def or view")),
+            _ => return Err(t.front("expected ordinary def, view or effect")),
         }
     }
     let public = bodies.iter().map(|(n, _)| n.clone()).collect();
@@ -431,6 +443,7 @@ fn check_trees(trees: &[Tree]) -> Result<Ready> {
     }
     let effects = effects::Effects::analyze(&functions, &sigs.views);
     Ok(Ready {
+        operations: sigs.operations,
         effects,
         functions,
         public,
@@ -578,6 +591,21 @@ impl Checker<'_> {
         let value = self.expr(t, env)?;
         Ok((value, self.flow.split_off(pos)))
     }
+    // Script primitives inspect certain operands without moving their
+    // places. Preserve this rule when a handler splits their evaluation.
+    fn inspected(&mut self, t: &Tree, env: &Env) -> Result<Expr> {
+        let Ok((place, ty, _)) = self.place(t, env) else {
+            return self.expr(t, env);
+        };
+        self.emit(t, Event::Value(place.clone(), ty.clone(), true));
+        Ok(Expr {
+            node: ExprNode::Place(place, true),
+            ty,
+            offset: t.start,
+            statement_offsets: vec![],
+        })
+    }
+
     fn expr(&mut self, t: &Tree, env: &Env) -> Result<Expr> {
         let mut statement_offsets = vec![];
         let (k, node) = match &t.node {
@@ -600,6 +628,26 @@ impl Checker<'_> {
                     }
                 } else {
                     match (hd.atom()?, ps) {
+                        // The reader rejects '@'. Only checked handler lowering
+                        // can create this pair of a transfer and an answer map.
+                        ("@inspect", [value]) => return self.inspected(value, env),
+                        ("@after", [transfer, action]) => {
+                            let transfer = self.expr(transfer, env)?;
+                            let action = self.expr(action, env)?;
+                            (
+                                transfer.ty.clone(),
+                                ExprNode::Primitive("@after".into(), vec![transfer, action]),
+                            )
+                        }
+                        ("perform", [op, args @ ..]) => self.perform(op, args, env)?,
+                        ("handle", [body, clauses @ ..]) if !clauses.is_empty() => {
+                            self.handled(body, clauses, env)?
+                        }
+                        ("handle" | "perform", _) => {
+                            return Err(
+                                t.front("expected an operation or a handled body and clauses")
+                            )
+                        }
                         (op @ ("ok" | "result-ok"), [v])
                             if op == "result-ok" || !self.sigs.functions.contains_key("ok") =>
                         {
@@ -674,18 +722,7 @@ impl Checker<'_> {
                                 .enumerate()
                                 .map(|(i, v)| {
                                     if script::inspects(op, i) {
-                                        if let Ok((place, ty, _)) = self.place(v, env) {
-                                            self.emit(
-                                                v,
-                                                Event::Value(place.clone(), ty.clone(), true),
-                                            );
-                                            return Ok(Expr {
-                                                node: ExprNode::Place(place, true),
-                                                ty,
-                                                offset: v.start,
-                                                statement_offsets: vec![],
-                                            });
-                                        }
+                                        return self.inspected(v, env);
                                     }
                                     self.expr(v, env)
                                 })
@@ -849,6 +886,17 @@ impl Checker<'_> {
     ) -> Result<(Type, ExprNode)> {
         let ps = params(ps, &[], false)?;
         let r = ty(r, &[])?;
+        self.lift_function(t, ps, r, b, env, control)
+    }
+    fn lift_function(
+        &mut self,
+        t: &Tree,
+        ps: Vec<Param>,
+        r: Type,
+        b: &Tree,
+        env: &Env,
+        control: bool,
+    ) -> Result<(Type, ExprNode)> {
         let k = if control {
             let [p] = ps.as_slice() else {
                 return Err(t.bad("a continuation takes one immutable owned argument"));
@@ -1083,6 +1131,7 @@ impl Checker<'_> {
             (op, _) if RecordFormat::operation(op).is_some() && !op.starts_with("try-") => {
                 Ok(Stmt::Drop(self.expr(t, env)?))
             }
+            ("perform" | "handle", _) => Ok(Stmt::Drop(self.expected(t, env, &Type::Unit)?)),
             ("for-each", _) => Ok(Stmt::Drop(self.expr(t, env)?)),
             ("drop", [e]) => Ok(Stmt::Drop(self.expr(e, env)?)),
             (op, _) if matches!(host_signature(op), Some((_, Type::Unit))) => {

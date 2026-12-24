@@ -99,6 +99,37 @@ impl Domain<'_> {
             return args.iter().try_for_each(|a| self.actual(a, e));
         }
         match (h.atom()?, args) {
+            ("@inspect", [value]) => self.expr(value, e),
+            ("@after", [transfer, action]) => {
+                self.expr(transfer, e)?;
+                self.expr(action, e)
+            }
+            ("perform", [op, xs @ ..]) => {
+                op.atom()?;
+                xs.iter().try_for_each(|x| self.expr(x, e))
+            }
+            ("handle", [body, clauses @ ..]) if !clauses.is_empty() => {
+                self.expr(body, e)?;
+                for clause in clauses {
+                    let (_, binders, body) = handlers::clause(clause)?;
+                    let mut locals = e.clone();
+                    for sort in locals.values_mut() {
+                        if *sort != Sort::Owned {
+                            *sort = Sort::OutOfScope;
+                        }
+                    }
+                    for binder in binders {
+                        locals.insert(name(binder)?, Sort::Owned);
+                    }
+                    Domain {
+                        global: self.global,
+                        outside: self.outside,
+                        gs: &[],
+                    }
+                    .expr(body, &locals)?;
+                }
+                Ok(())
+            }
             ("list", [element, xs @ ..]) => {
                 ty(element, self.gs)?;
                 xs.iter().try_for_each(|x| self.expr(x, e))
@@ -283,7 +314,7 @@ impl Domain<'_> {
             (op, _) if crate::RecordFormat::operation(op).is_some() && !op.starts_with("try-") => {
                 self.expr(t, e)
             }
-            ("for-each", _) => self.expr(t, e),
+            ("for-each" | "perform" | "handle" | "resume", _) => self.expr(t, e),
             ("drop", [v]) => self.expr(v, e),
             (op, _) if matches!(host_signature(op), Some((_, Type::Unit))) => self.expr(t, e),
             _ => Err(t.front("invalid statement")),
@@ -352,6 +383,7 @@ pub(super) fn check(trees: &[Tree]) -> Result<()> {
                 bodies.push((gs, ps, b));
                 (name(n)?, Some(arity))
             }
+            ("effect", [n, ..]) => (name(n)?, None),
             ("view", [n, l, p, r, b]) => {
                 view(l, p, r, b)?;
                 (name(n)?, None)

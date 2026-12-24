@@ -1,0 +1,14 @@
+;; A request can send and receive a callback without calling it.
+(effect Pipeline
+  (transform ((Fn (String) Unit)) (Fn (String) Unit)))
+
+(def output () ((text String)) Unit (print text))
+
+(def logger () ((prefix String)) (Fn (String) Unit)
+  (handle (perform Pipeline.transform (fn-val output))
+    (Pipeline.transform (emit k)
+      (resume k (lambda ((text String)) Unit
+        (invoke emit (string-concat prefix text)))))))
+
+(def main () () Unit
+  (invoke (logger "info: ") "ready"))

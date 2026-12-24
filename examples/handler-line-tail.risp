@@ -1,0 +1,17 @@
+;; Print each nonempty suffix of one line. Log them in reverse order
+;; as the handlers return. A step removes one Unicode scalar.
+(effect Tick (step (String) Unit))
+
+(def walk () ((s String)) Unit
+  (if (string-equal s "") (unit)
+    (begin
+      (perform Tick.step (string-concat s ""))
+      (walk (string-tail s)))))
+
+(def main () () Unit
+  (handle (walk (read-line))
+    (Tick.step (suffix k)
+      (begin
+        (print (string-concat suffix ""))
+        (resume k (unit))
+        (eprint suffix)))))

@@ -322,7 +322,7 @@ private def otherScriptKeyword (s : String) : Bool :=
   | 'u' :: '3' :: '2' :: _ => s == "u32-to-i64"
   | _ => false
 
-private def binder (s : String) : Except String String := do
+def binder (s : String) : Except String String := do
   let reserved : List String := [
     "Unit", "Bool", "U32", "I64", "Map", "Symbol", "String", "Bytes", "Datum", "Pair", "Fn", "Copy", "def", "view",
     "ref", "ref-mut", "mut", "shared", "unique", "via", "project", "field", "share", "reborrow",

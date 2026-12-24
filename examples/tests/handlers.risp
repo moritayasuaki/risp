@@ -1,0 +1,24 @@
+(import "../handlers.risp" Log Ask welcome)
+
+;; Give each request a deterministic reply. The caller checks the result.
+(effect Pick (word () String))
+(def phrase () () String
+  (string-concat (perform Pick.word) (perform Pick.word)))
+
+(def test-two-requests-use-the-same-handler () () Bool
+  (string-equal (handle (phrase) (Pick.word (k) (resume k "ha"))) "haha"))
+
+(def test-clause-can-delegate-to-the-enclosing-handler () () Bool
+  (string-equal
+    (handle
+      (handle (perform Pick.word)
+        (Pick.word (k) (resume k (string-concat "Hello, " (perform Pick.word)))))
+      (Pick.word (k) (resume k "Risp!")))
+    "Hello, Risp!"))
+
+(def test-welcome-needs-no-host-input-or-output () () Bool
+  (begin
+    (handle (welcome)
+      (Ask.name (k) (resume k "Ada"))
+      (Log.log (message k) (resume k (unit))))
+    #t))

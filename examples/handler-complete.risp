@@ -1,0 +1,21 @@
+;; Print two copies of a label, separated by a slash.
+;; The reserved pair has the same prefix on both sides but ends in
+;; "ab" and "ba". No repeated label can enter the recursive branch.
+(effect Form (label () String))
+
+(def render () ((label String)) Unit
+  (begin
+    (let chunk "0123456789abcdef")
+    (let two (string-concat chunk chunk))
+    (let four (string-concat two two))
+    (let prefix (string-concat four four))
+    (let left (string-concat prefix "ab"))
+    (let right (string-concat prefix "ba"))
+    (let reserved (string-concat left (string-concat "/" right)))
+    (let doubled (string-concat label (string-concat "/" label)))
+    (if (string-equal doubled reserved) (render label) (print doubled))))
+
+(def main () () Unit
+  (handle (render (perform Form.label))
+    (Form.label (k)
+      (begin (resume k (read-line)) (eprint "paired")))))

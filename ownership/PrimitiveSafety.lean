@@ -73,9 +73,10 @@ theorem application_preserves (s : State) (ok : Accounted s)
   cases ap <;> simp only [currentAccount,work,input,resumed,List.reverse_cons,List.reverse_nil,
     List.nil_append,List.cons_append,List.map_cons,List.map_nil,List.flatMap_cons,deferred,
     forest,payload,valueTree,datumTree,count] at before ⊢
-  all_goals try simp only [occurrence] at *
-  all_goals repeat' split at *
-  all_goals omega
+  all_goals
+    by_cases h : t < s.nextToken <;> by_cases h' : t < s.nextToken + 1 <;>
+      by_cases heq : t = s.nextToken <;>
+      simp [occurrence, h, h', heq] at before ⊢ <;> omega
 
 /-- Type-correct operands suffice for progress. Ownership conservation holds
 at the very next state of the ordinary machine without executing a checker. -/

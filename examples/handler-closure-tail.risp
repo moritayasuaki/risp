@@ -1,0 +1,17 @@
+;; Supply a scratch path. Save one line, then visit each file suffix.
+;; The callback captures the path and receives the shorter text.
+(effect Visit (note (String) Unit))
+
+(def walk () ((s String) (path String)) Unit
+  (if (string-equal s "") (unit)
+    (begin
+      (perform Visit.note (string-concat path (string-concat ": " s)))
+      (invoke (lambda ((rest String)) Unit (walk rest path))
+        (string-tail s)))))
+
+(def main () ((path String)) Unit
+  (begin
+    (write-file (string-concat path "") (read-line))
+    (handle (walk (read-file (string-concat path "")) path)
+      (Visit.note (message k)
+        (begin (resume k (unit)) (eprint message))))))

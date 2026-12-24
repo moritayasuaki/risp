@@ -1,0 +1,13 @@
+;; Expand a single drumbeat to the two-beat call. Leave other cues alone.
+;; Once expanded, doubling again gives four beats, so recursion stops.
+(effect Drum (cue () String))
+
+(def play () ((cue String)) Unit
+  (begin
+    (let twice (string-concat cue cue))
+    (if (string-equal twice "ドンドン") (play twice) (print cue))))
+
+(def main () () Unit
+  (handle (play (perform Drum.cue))
+    (Drum.cue (k)
+      (begin (resume k (read-line)) (eprint "played")))))

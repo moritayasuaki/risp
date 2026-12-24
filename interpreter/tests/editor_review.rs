@@ -149,3 +149,31 @@ fn given_a_type_error_then_the_import_list_is_still_available() {
         "{error}"
     );
 }
+
+#[test]
+fn editor_reports_open_and_handled_custom_effects_without_running_clauses() {
+    let out = check(
+        r#"
+      (effect Log (log (String) Unit))
+      (def say () () Unit (perform Log.log "changed"))
+      (def save () () Unit
+        (handle (say) (Log.log (s k)
+          (begin (write-file "notes.txt" s) (resume k (unit))))))
+      (save)"#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        report.contains("say () → Unit\n  Effects  (Log)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("save () → Unit\n  Effects  (write-file)"),
+        "{report}"
+    );
+    assert!(report.contains("Top-level only  (write-file)"), "{report}");
+}

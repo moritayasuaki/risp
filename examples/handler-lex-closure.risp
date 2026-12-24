@@ -1,0 +1,27 @@
+;; Supply a scratch path. Save the first line and use the second line
+;; as a row counter. Each shorter row can load an arbitrary new column.
+(effect Visit (cell (String) Unit))
+
+(def walk () ((rows String) (cols String) (path String)) Unit
+  (begin
+    (let saved (string-concat path ""))
+    (let advance (lambda ((next-cols String) (next-rows String)) Unit
+      (walk next-rows next-cols saved)))
+    (if (string-equal cols "")
+      (if (string-equal rows "") (unit)
+        (begin
+          (let rest (string-tail rows))
+          (invoke advance (read-file path) rest)))
+      (begin
+        (perform Visit.cell (string-concat rows (string-concat "/" cols)))
+        (invoke advance (string-tail cols) rows)))))
+
+(def main () ((path String)) Unit
+  (begin
+    (write-file (string-concat path "") (read-line))
+    (handle (walk (read-line) "" path)
+      (Visit.cell (label k)
+        (begin
+          (print (string-concat label ""))
+          (resume k (unit))
+          (eprint label))))))

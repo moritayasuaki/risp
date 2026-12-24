@@ -1,0 +1,20 @@
+;; Only the indirect call shortens the line. The callback forwards
+;; its argument unchanged and supplies itself for the next step.
+(effect Tick (step (String) Unit))
+
+(def walk () ((s String) (f (Fn (String) Unit))) Unit
+  (if (string-equal s "") (unit)
+    (begin
+      (perform Tick.step (string-concat s ""))
+      (invoke f (string-tail s)))))
+
+(def again () ((s String)) Unit
+  (walk s (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (fn-val again))
+    (Tick.step (suffix k)
+      (begin
+        (print (string-concat suffix ""))
+        (resume k (unit))
+        (eprint suffix)))))

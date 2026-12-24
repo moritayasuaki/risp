@@ -17,6 +17,7 @@ pub(super) fn emit(op: &str, args: &[String], borrowed: bool) -> Option<String> 
         "string-contains" => "a0.contains(a1.as_str())",
         "string-concat" => "a0 + a1.as_str()",
         "string-trim" => "a0.trim().to_owned()",
+        "string-tail" => "a0.chars().skip(1).collect::<String>()",
         "string-split" => "a0.split(a1.as_str()).map(str::to_owned).collect::<Vec<_>>()",
         "string-join" => "a0.join(a1.as_str())",
         "parse-u32" => "match a0.parse::<u32>() { Ok(n) => (true, n), Err(_) => (false, 0u32) }",

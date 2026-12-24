@@ -152,10 +152,68 @@
     (let-ok transfer (control (string-concat file "") "examples/continuation-forward.risp"
       "(.invokeCps (.access 3) (.move 1))" (list String ".atom" "(.invokeCps (.access 3) (.move 0))"
       "(.invokeCps (.bundle (.access 1) (.access 3)) (.move 1))")))
+    ;; Check the actual lifted images, including the captures of the suffix.
+    (let-ok deferred (control (string-concat file "") "examples/resume.risp"
+      "(.resume (.move 1) .atom)" (list String ".atom" "(.resume (.move 0) .atom)")))
+    (let-ok higher (control (string-concat file "") "examples/handler-callbacks.risp"
+      "(.resume (.move 2)" (list String "(.resume (.move 0)" "(.resume (.access 2)")))
+    ;; Neither the deferred action nor the callback reply may capture k.
+    (let-ok combined (control (string-concat file "") "examples/handler-round-trip.risp"
+      "(.pointer \"#lambda2\" .atom) (.resume (.move 1) (.pointer \"#lambda1\" (.access 0)))"
+      (list String
+        "(.pointer \"#lambda2\" (.move 1)) (.resume (.move 1) (.pointer \"#lambda1\" (.access 0)))"
+        "(.pointer \"#lambda2\" .atom) (.resume (.move 1) (.pointer \"#lambda1\" (.access 1)))")))
+    ;; The forwarding suffix owns the payload. It cannot also own the continuation.
+    (let-ok nested (control (string-concat file "") "examples/handler-nested.risp"
+      "(.pointer \"#lambda2\" (.move 0)) (.resume (.move 1) .atom)"
+      (list String
+        "(.pointer \"#lambda2\" (.move 1)) (.resume (.move 1) .atom)"
+        "(.pointer \"#lambda2\" (.move 0)) .atom")))
+    ;; A recursive countdown does not make the handler token reusable.
+    (let-ok countdown (control (string-concat file "") "examples/handler-recursive.risp"
+      "(.resume (.move 1) .atom)" (list String ".atom"
+        "(.bundle (.resume (.move 1) .atom) (.resume (.move 1) .atom))")))
+    ;; Neither recursive child calls nor mutual calls may give a suffix
+    ;; access to the live continuation.
+    (let-ok tree (control (string-concat file "") "examples/handler-tree.risp"
+      "(.pointer \"#lambda0\" (.move 0))" (list String "(.pointer \"#lambda0\" (.move 1))")))
+    (let-ok mutual (control (string-concat file "") "examples/handler-mutual.risp"
+      "(.resume (.move 1) .atom)" (list String ".atom"
+        "(.bundle (.resume (.move 1) .atom) (.resume (.move 1) .atom))")))
+    ;; The recursively forwarded callback and the deferred logger may
+    ;; never take the continuation from the handler that receives it.
+    (let-ok walk (control (string-concat file "") "examples/handler-higher.risp"
+      "(.resume (.move 1) .atom)" (list String ".atom"
+        "(.call \"walk\" .atom (.move 1))")))
+    (let-ok relay (control (string-concat file "") "examples/handler-higher-mutual.risp"
+      "(.pointer \"#lambda3\" (.move 0))" (list String
+        "(.pointer \"#lambda3\" (.move 1))"
+        "(.pointer \"#lambda2\" (.access 1))")))
+    ;; The input clause owns k at slot zero. The echo clause has a
+    ;; separate token after its payload. Neither can use the other's slot.
+    (let-ok multi (control (string-concat file "") "examples/handler-multi.risp"
+      "(.resume (.move 0) (.bundle .atom .atom))" (list String
+        ".atom" "(.resume (.move 1) (.bundle .atom .atom))")))
+    ;; Generic callback forwarding never grants access to a handler token.
+    (let-ok generic (control (string-concat file "") "examples/handler-generic.risp"
+      "(.resume (.move 1) .atom)" (list String
+        ".atom" "(.call \"deliver\" .atom (.move 1))")))
+    ;; The second run's deferred logger may capture the text but not k.
+    (let-ok contexts (control (string-concat file "") "examples/handler-contexts.risp"
+      "(.pointer \"#lambda4\" (.move 0)) (.resume (.move 1) .atom)" (list String
+        "(.pointer \"#lambda4\" (.move 1)) (.resume (.move 1) .atom)"
+        "(.pointer \"#lambda4\" (.move 0)) .atom")))
+    ;; Decorate.send hands back a callback over n, out and sep. The
+    ;; continuation cannot be copied or moved into that callback.
+    (let-ok pipeline (control (string-concat file "") "examples/handler-pipeline.risp"
+      "(.pointer \"#lambda2\" (.bundle (.access 0) (.bundle (.access 1) (.move 2))))"
+      (list String
+        "(.pointer \"#lambda2\" (.bundle (.access 0) (.bundle (.access 3) (.move 2))))"
+        "(.pointer \"#lambda2\" (.bundle (.access 0) (.bundle (.access 1) (.move 3))))")))
     (let cases (path-join dir "Control.lean"))
     (let-ok init (try-write-file (string-concat cases "") "import ContFront\n"))
     (let path (string-concat cases ""))
     (let-ok checked (rows "control.jsonl" 54
       (lambda ((row (List String))) (Result Unit) (control-case cases (path-join dir "control.risp") row))))
     (let-ok verified (command "lake" (list String "env" "lean" path)))
-    (ok (print "Lean and Rust checked 33 core modules, 54 continuation cases and 12 certificate corruptions."))))
+    (ok (print "Lean and Rust checked 33 core modules, 54 continuation cases, 13 handler images and 37 certificate corruptions."))))

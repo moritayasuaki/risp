@@ -2,8 +2,8 @@
 ;; to a private directory, so no sample program writes into the checkout.
 (import "../lib.risp" command run equal contains rustc capture)
 (import "std/test" expect)
-(import "util.risp" after rows append-args length-is replace-all)
-(export io-artifacts)
+(import "util.risp" after rows append-args length-is replace-all starts)
+(export io-artifacts handler-artifacts)
 
 (def row-claim () ((row (List String)) (bound Bool)) (Result Unit)
   (begin
@@ -60,6 +60,29 @@
       (expect (if (string-contains message "differs") #f #t) "artifact checked before arguments")
       (contains message reason))))
 
+;; Long countdowns interleave I/O with consecutive token pairs. Check every
+;; ID in order without storing a thousand-line trace in the fixture.
+(def long-trace () ((events String) (pairs String) (args (List String))) (Result Unit)
+  (begin
+    (let-ok text (command ".lake/build/bin/handlerCheck" (append-args (list String "trace") args)))
+    (let-ok done (contains (string-concat text "") "\nok\n"))
+    (let lines (string-split (string-trim text) "\n"))
+    (let-ok size (equal (format-u32 (list-len lines)) events))
+    (let-mut id 0)
+    (let-mut pending #f)
+    (let-mut invalid #f)
+    (for-each line lines
+      (if (if (starts (string-concat line "") "Create(") #t (starts (string-concat line "") "Resume("))
+        (begin
+          (let want (string-join (list String (if pending "Resume(" "Create(") (format-u32 id) ")") ""))
+          (assign-root invalid (if (string-equal line want) invalid #t))
+          (assign-root id (if pending (add id 1) id))
+          (assign-root pending (if pending #f #t))
+          (unit))
+        (unit)))
+    (let-ok ids (expect (if pending #f (if invalid #f #t)) "unexpected continuation trace"))
+    (equal (format-u32 id) pairs)))
+
 (def instruction () ((dir String) (fields (List String))) (Result Unit)
   (begin
     (let root (string-concat dir "/"))
@@ -73,6 +96,7 @@
         (let-ok generated (command "target/debug/risp" (after row 2)))
         (let-ok pristine (try-write-file (string-concat a ".original") (string-concat generated "")))
         (from-tagged (try-write-file a generated)))
+    (if (string-equal tag "long-trace") (long-trace a b (after row 3))
     (if (string-equal tag "mutate") (corrupt a b c)
     (if (string-equal tag "write") (from-tagged (try-write-file a b))
     (if (string-equal tag "read") (begin (let-ok bytes (try-read-file a)) (equal bytes b))
@@ -85,10 +109,32 @@
     (if (string-equal tag "effects") (row-claim row #f)
     (if (string-equal tag "lean")
       (begin (let-ok proof (command "lake" (list String "env" "lean" "--run" a))) (ok (unit)))
-      (err Unit (string-concat "unknown artifact operation " tag)))))))))))))))
+      (err Unit (string-concat "unknown artifact operation " tag))))))))))))))))
+
+;; Compare the exact module checked by Lean, the native code and the kernel
+;; under the same in-memory host, including a partial output failure.
+(def handler-traces () ((dir String)) (Result Unit)
+  (begin
+    (let exe (path-join (string-concat dir "") "handler-traces"))
+    (let-ok built (command (rustc) (list String "--edition=2021"
+      "tools/verify/artifact/handler-traces.rs" "-L" "dependency=target/debug/deps"
+      "--extern" "risp_kernel=target/debug/librisp_kernel.rlib"
+      "--extern" "risp_compiler=target/debug/librisp_compiler.rlib"
+      "-o" (string-concat exe ""))))
+    (let-ok report (command exe (list String dir)))
+    (ok (print (string-trim report)))))
+
+(def handler-artifacts () ((dir String)) (Result Unit)
+  (begin
+    (let base (string-concat dir ""))
+    (let-ok checked (rows "handlers.jsonl" 1547
+      (lambda ((row (List String))) (Result Unit) (instruction dir row))))
+    (print "Validated handler artifacts, effect rows, guarded recursion and rejection controls.")
+    (handler-traces base)))
 
 (def io-artifacts () ((dir String)) (Result Unit)
   (begin
+    (let-ok handlers (handler-artifacts (string-concat dir "")))
     (let-ok checked (rows "io.jsonl" 664
       (lambda ((row (List String))) (Result Unit) (instruction dir row))))
     (ok (print "Validated 102 generated I/O and CPS artifacts, 130 effect rows and 50 mutations."))))

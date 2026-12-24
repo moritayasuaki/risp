@@ -1,0 +1,19 @@
+;; Count the leaves of a binary tree. Each branch installs its own
+;; handler and prints its depth after both subtrees have returned.
+(effect Branch (visit (String) Unit))
+
+(def tree () ((depth U32)) U32
+  (if (is-zero depth)
+    1
+    (handle
+      (begin
+        (perform Branch.visit (format-u32 depth))
+        (add (tree (add depth 4294967295)) (tree (add depth 4294967295))))
+      (Branch.visit (label k)
+        (begin
+          (let answer (resume k (unit)))
+          (eprint label)
+          answer)))))
+
+(def main () () Unit
+  (print (format-u32 (tree 2))))

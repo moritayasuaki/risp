@@ -1,0 +1,19 @@
+;; Each step returns a new callback that prefixes its input and then
+;; invokes the previous callback. Read one line at the end of the chain.
+(effect Decorate
+  (send (U32 (Fn (String) Unit) String) (Fn (String) Unit))
+  (line () String))
+(def repeat ((T)) ((n U32) (out (Fn (String) Unit)) (pass T)) T
+  (if (is-zero n) (begin (drop (invoke out (perform Decorate.line))) pass)
+    ((inst repeat T) (add n 4294967295)
+      (perform Decorate.send n out "-") pass)))
+(def main () () Unit
+  (print (handle ((inst repeat String) 3 (lambda ((s String)) Unit (print s)) "done")
+    (Decorate.send (n out sep k)
+      (begin
+        (let answer (resume k (lambda ((msg String)) Unit
+          (invoke out (string-concat (format-u32 n) (string-concat sep msg))))))
+        (eprint (format-u32 n))
+        answer))
+    (Decorate.line (k)
+      (resume k (read-line))))))

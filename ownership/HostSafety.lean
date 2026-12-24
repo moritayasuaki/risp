@@ -93,6 +93,10 @@ theorem input_typed (x : Input) (fresh : Nat) (valid : x.valid = true) : Typed g
 
 def interval (t start len : Nat) := if start ≤ t ∧ t < start+len then 1 else 0
 
+private theorem interval_zero (t start : Nat) : interval t start 0 = 0 := by
+  unfold interval
+  split <;> omega
+
 private theorem interval_add (t start m n : Nat) :
     interval t start m + interval t (start+m) n = interval t start (m+n) := by
   unfold interval
@@ -115,7 +119,7 @@ theorem allocated_range (x : Input) (fresh t : Nat) :
   induction x generalizing fresh with
   | datum d => exact decorate_range d fresh t
   | pair l r hl hr => simp [materialize,valueTree,count,hl,hr,Input.size,interval_add]
-  | _ => simp [materialize,valueTree,count,interval,Input.size]
+  | _ => simp [materialize,valueTree,count,interval_zero,Input.size]
 
 private theorem copy_has_no_tokens (x : Input) (cp : x.type.copyable [] = true) : x.size = 0 := by
   induction x with
@@ -168,7 +172,7 @@ theorem fresh_actuals (h : decodeArgs root token fs inputs = some args) :
   | nil =>
     cases fs <;> simp [decodeArgs] at h
     subst args
-    simp [interval,width]
+    simp [interval_zero,width]
   | cons x xs ih =>
     cases fs with
     | nil => simp [decodeArgs] at h

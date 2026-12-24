@@ -1,6 +1,6 @@
 # How risp checks a program
 
-A function signature tells you which arguments a call accepts and what a normal return contains. Ownership determines which values are still available at the next expression. An effect row bounds the host operations a call may request. An LF contract can say which arguments those operations must use.
+A function signature tells you which arguments a call accepts and what a normal return contains. Ownership determines which values are still available at the next expression. An effect row bounds the host operations and custom requests a call may make. An LF contract can say which arguments those operations must use.
 
 ## Start with one function
 
@@ -72,6 +72,10 @@ RISP=risp risp lf/contracts/file-write.risp
 The first row is `(read-line (row 0))`. Calling `send-line` adds the effects of the actual callback in parameter position 0. The next two rows are `(eprint)` for creating a writer and `(write-file)` for invoking it. The closure keeps the path supplied at creation.
 
 An effect row is an upper bound. It leaves the request arguments, count, order and success open. Swapping `path` and `text` still type-checks and preserves that row. The last command checks stronger claims for [two custom writers](../lf/file-write.risp). For example, [the contract](../lf/contracts/file-write.risp) for `save-note` specifies the path as the directory, a slash and the name, and the payload as the prefix `"note: "` followed by the text. The rule checks a supported body shape for every input. A host may still deny the request or report a write failure. Use [restricted execution](restricted-scripts.md) to enforce file grants.
+
+A [custom effect handler](risp-host-io.md#custom-effect-handlers) answers requests using a linear continuation. For example, `perform Log.log` contributes `Log` to the row. A clause that prints the message and resumes with Unit replaces this request with `print`. A clause that only resumes discharges it without I/O. Callback row variables can carry exclusions such as `(without (row 0) Log.log)`.
+
+Operation payloads and replies can include closures. [The logger example](../examples/handler-callbacks.risp) has creation row `()` and invocation row `(print)`. A direct handler resumption can also be used as an expression. In [the counting example](../examples/resume.risp), `(resume k (unit))` replies with Unit and produces a U32. Code after the resumption runs in the enclosing scope and contributes to the handler's row. The checker verifies the remainder as an ordinary closure and the transfer as a one-shot tail call.
 
 ### Control, staging and scripts
 

@@ -67,6 +67,7 @@ fn is_token(e: &Expr, id: Id) -> bool {
 fn tail_uses(e: &Expr, id: Id) -> Result<usize> {
     let bad = |message| err(Kind::StaticError, e.offset, message);
     match &e.node {
+        ExprNode::Primitive(op, xs) if op == "@after" => tail_uses(&xs[0], id),
         ExprNode::Invoke(k, _) if is_token(k, id) => Ok(1),
         ExprNode::Invoke(f, xs)
             if f.ty.takes_continuation() && xs.last().is_some_and(|k| is_token(k, id)) =>

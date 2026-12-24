@@ -1,0 +1,42 @@
+;; The callback receives the left bank of lamps, then the right bank.
+;; Each switch lights one lamp in both banks. The display pairs them
+;; by switch, just as in handler-correlated.risp. A signal overrides
+;; the next command and lights both alarm lamps.
+(effect Visit (tick (String) Unit))
+
+(def lamps () ((left U32) (right U32)) String
+  (string-concat (format-u32 left) (format-u32 right)))
+
+(def panel () ((p String) (q String)) String
+  (string-concat p (string-concat "-" q)))
+
+(def walk () ((x String) (y String) (on U32)
+              (s1 U32) (a1 U32) (b1 U32) (c1 U32)
+              (s2 U32) (a2 U32) (b2 U32) (c2 U32)
+              (f (Fn (String String U32 U32 U32 U32 U32 U32 U32 U32 U32) Unit))) Unit
+  (if (string-equal x "") (unit)
+    (begin
+      (let rest (string-tail x))
+      (let first (panel (lamps s1 s2) (lamps a1 a2)))
+      (let second (panel (lamps b1 b2) (lamps c1 c2)))
+      (perform Visit.tick (string-concat x (string-concat "/" (panel first second))))
+      (let command (read-line))
+      (if (signal-pending)
+        (invoke f y rest on on a1 b1 c1 on a2 b2 c2)
+        (if (string-equal command "a")
+          (invoke f y rest on s1 on b1 c1 s2 on b2 c2)
+          (if (string-equal command "b")
+            (invoke f y rest on s1 a1 on c1 s2 a2 on c2)
+            (if (string-equal command "c")
+              (invoke f y rest on s1 a1 b1 on s2 a2 b2 on)
+              (invoke f y rest on s1 a1 b1 c1 s2 a2 b2 c2))))))))
+
+(def again () ((x String) (y String) (on U32)
+               (s1 U32) (a1 U32) (b1 U32) (c1 U32)
+               (s2 U32) (a2 U32) (b2 U32) (c2 U32)) Unit
+  (walk x y on s1 a1 b1 c1 s2 a2 b2 c2 (fn-val again)))
+
+(def main () () Unit
+  (handle (walk (read-line) (read-line) 1 0 0 0 0 0 0 0 0 (fn-val again))
+    (Visit.tick (label k)
+      (begin (print (string-concat label "")) (resume k (unit)) (eprint label)))))

@@ -49,16 +49,37 @@ fn global<'a>(form: &'a Tree, symbol: &str) -> Option<Declaration<'a>> {
         ("def", [name, ..]) => (name, "function"),
         ("view", [name, ..]) => (name, "view"),
         ("emit", [name, ..]) => (name, "generated function"),
+        ("effect", [family, operations @ ..]) => {
+            if let Some((owner, operation)) = symbol.split_once('.') {
+                if family.atom().ok()? != owner {
+                    return None;
+                }
+                return operations.iter().find_map(|form| {
+                    let name = form.list().ok()?.first()?;
+                    (name.atom().ok()? == operation).then_some(Declaration {
+                        name,
+                        kind: "effect operation",
+                        form,
+                    })
+                });
+            }
+            (family, "effect")
+        }
         ("staged" | "base", forms) => return forms.iter().find_map(|f| global(f, symbol)),
         ("import", [_, items @ ..]) => {
+            let local = symbol.split_once('.').map_or(symbol, |(family, _)| family);
             let name = items.iter().find_map(|item| {
                 let name = match item.list() {
                     Ok([_, keyword, alias]) if keyword.atom().ok() == Some("as") => alias,
                     _ => item,
                 };
-                (name.atom().ok()? == symbol).then_some(name)
+                (name.atom().ok()? == local).then_some(name)
             })?;
-            (name, "import")
+            return Some(Declaration {
+                name,
+                kind: "import",
+                form,
+            });
         }
         _ => return None,
     };
@@ -141,6 +162,31 @@ fn local<'a>(form: &'a Tree, child: usize, symbol: &str, token: &Tree) -> Option
             })
         }
         ("lambda" | "cont" | "code", [params, ..]) => parameter(params, symbol, token, child == 3),
+        ("effect", _) if child >= 2 => {
+            // An operation's unqualified declaration can share a spelling
+            // with an ordinary function or built-in.
+            let form = &args[child - 1];
+            let name = form.list().ok()?.first()?;
+            (name.start == token.start).then_some(Declaration {
+                name,
+                kind: "effect operation",
+                form,
+            })
+        }
+        ("handle", _) if child >= 2 => {
+            let form = &args[child - 1];
+            let (_, [binders, _]) = form.form().ok()? else {
+                return None;
+            };
+            let (k, params) = binders.list().ok()?.split_last()?;
+            let (name, kind) = if k.atom().ok()? == symbol {
+                (k, "handler continuation")
+            } else {
+                let name = params.iter().find(|arg| arg.atom().ok() == Some(symbol))?;
+                (name, "handler parameter")
+            };
+            Some(Declaration { name, kind, form })
+        }
         ("for-each", [name, ..]) if child == 1 || child == 3 => (name.atom().ok()? == symbol)
             .then_some(Declaration {
                 name,
@@ -206,8 +252,11 @@ fn help(name: &str) -> Option<String> {
         "fn-val" => "Take a named function as a value.",
         "inst" => "Instantiate a function with concrete type arguments.",
         "invoke" => "Call a function value with the remaining arguments.",
+        "effect" => "Declare a family of operations with argument and reply types.",
+        "perform" => "Ask the nearest matching handler for a reply and continue with that value.",
+        "handle" => "Handle operations in the body. Clauses run in the outer scope and resume exactly once on normal completion.",
         "cont" => "Create a one-shot continuation.",
-        "resume" => "Consume a continuation in tail position, passing it a value.",
+        "resume" => "Consume a continuation once. In a handler, resume yields the completed body answer. Ordinary CPS requires tail position.",
         "begin" => "Run statements in order and return the last expression.",
         "let" | "let-mut" | "let-ok" => "Bind a local name for subsequent statements.",
         "borrow" => "Bind a scoped handle to a place without moving its value.",
@@ -269,12 +318,23 @@ pub fn lookup(source: &str, cursor: usize) -> Result<Symbol, Box<dyn std::error:
         ancestors.push((token, child));
         token = &items[child];
     }
-    let name = token.atom().ok().filter(|s| identifier(s)).ok_or(MISSING)?;
+    let name = token
+        .atom()
+        .ok()
+        .filter(|s| {
+            identifier(s)
+                || s.split_once('.')
+                    .is_some_and(|(family, op)| identifier(family) && identifier(op))
+        })
+        .ok_or(MISSING)?;
     let mut lexical = lexical(&ancestors, name, token);
     if lexical.is_none()
         && !matches!(
             forms[root].form(),
-            Ok(("def" | "view" | "import" | "export" | "staged", _))
+            Ok((
+                "def" | "view" | "effect" | "import" | "export" | "staged",
+                _
+            ))
         )
     {
         lexical = forms[..root].iter().rev().find_map(|f| binding(f, name));
@@ -395,6 +455,47 @@ mod tests {
     }
 
     #[test]
+    fn qualified_operations_jump_to_the_declared_signature_in_the_right_family() {
+        resolves(
+            "(print \"雪\")\n(perform Lo|g.write \"hello\")\n(effect Other (write (Bool) Unit))\n(effect Log (@write (String) Unit))",
+            "Log.write · effect operation",
+        );
+        resolves(
+            "(effect Log (@write (String) Unit)) (handle (unit) (Log.write| (m k) (resume k (unit))))",
+            "(write (String) Unit)",
+        );
+        resolves(
+            "(def write () () Unit (unit)) (effect Log (@wri|te (String) Unit))",
+            "effect operation",
+        );
+        resolves("(effect @Lo|g (write (String) Unit))", "effect");
+        resolves(
+            "(import \"unread.risp\" (Log as @Trace)) (perform Trace.|write \"hello\")",
+            "import",
+        );
+    }
+
+    #[test]
+    fn handler_binders_are_visible_only_inside_their_own_clause() {
+        resolves(
+            "(def f () ((@text String)) Unit (handle (perform Log.write |text) (Log.write (text k) (resume k (unit)))))",
+            "parameter",
+        );
+        resolves(
+            "(handle x (Log.write (text k) (resume k (unit))) (Log.warn (@text k) (begin (eprint |text) (resume k (unit)))))",
+            "handler parameter",
+        );
+        resolves(
+            "(handle x (Env.ask (@k) (resume |k (read-line))))",
+            "handler continuation",
+        );
+        resolves(
+            "(handle x (Log.write (text k) (begin (let @text \"other\") (print |text) (resume k (unit)))))",
+            "let",
+        );
+    }
+
+    #[test]
     fn imports_and_type_variables_refer_to_the_local_declaration() {
         resolves(
             "(import \"unread.risp\" (write as @save)) (|save \"x\")",
@@ -429,6 +530,13 @@ mod tests {
             ("(write-file path text)", "write-file", "path"),
             ("(def run () () U32 0)", "U32", "32"),
             ("(resume k n)", "resume", "continuation"),
+            ("(effect Log (log (String) Unit))", "effect", "operation"),
+            ("(perform Log.log \"text\")", "perform", "handler"),
+            (
+                "(handle x (Log.log (msg k) (resume k (unit))))",
+                "handle",
+                "resume",
+            ),
         ] {
             let hit = lookup(source, source.find(term).unwrap()).unwrap();
             assert_eq!((hit.start, hit.end), (None, None));
@@ -438,6 +546,7 @@ mod tests {
             "; |foo",
             "(symbol |foo)",
             "(quote (|foo))",
+            "(quote (perform Log.|write))",
             "(print \"|foo\")",
         ] {
             let source = format!("(def foo () () U32 1)\n{draft}");

@@ -10,6 +10,7 @@ Use `(let name expression)` to infer a local type. In a result-producing block, 
 |---|---|
 | `(string-equal a b)`, `(string-contains text needle)` | Case-sensitive Boolean comparison or substring test |
 | `(string-concat a b)`, `(string-trim text)` | Concatenation or removal of leading and trailing Unicode whitespace |
+| `(string-tail text)` | A new string without its first Unicode scalar. Empty input gives `""`. For example, `(string-tail "猫🌍")` gives `"🌍"`. |
 | `(string-split text separator)`, `(string-join parts separator)` | Split at literal occurrences, retaining empty fields, or join a list of strings |
 | `(parse-u32 text)`, `(format-u32 n)` | Parse unsigned decimal into `(Pair Bool U32)` or format a word as decimal text |
 | `(path-join base part)`, `(path-parent path)`, `(path-name path)` | Lexical platform path operations. A missing parent or final component gives the empty string |

@@ -1,0 +1,19 @@
+;; Supply a scratch path. Replace the file with one line and visit
+;; the text read back. Only ping shortens the second argument.
+(effect Visit (note (String) Unit))
+
+(def ping () ((tag String) (s String)) Unit
+  (if (string-equal s "") (unit)
+    (begin
+      (perform Visit.note (string-concat tag s))
+      (pong tag (string-tail s)))))
+
+(def pong () ((tag String) (s String)) Unit
+  (ping tag s))
+
+(def main () ((path String)) Unit
+  (begin
+    (write-file (string-concat path "") (read-line))
+    (handle (ping "> " (read-file path))
+      (Visit.note (message k)
+        (begin (resume k (unit)) (eprint message))))))

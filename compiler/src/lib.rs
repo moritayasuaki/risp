@@ -7,6 +7,7 @@ use risp_kernel::{
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+mod handlers;
 mod lists;
 mod pure_ops;
 
@@ -163,6 +164,7 @@ fn tuple(values: &[String]) -> String {
 struct Emitter<'a> {
     globals: BTreeMap<&'a str, usize>,
     views: BTreeMap<&'a str, usize>,
+    operations: BTreeMap<String, usize>,
     generics: &'a [(String, bool)],
     next_temp: usize,
     host_io: bool,
@@ -190,9 +192,10 @@ impl<'a> Emitter<'a> {
                 .enumerate()
                 .map(|(i, n)| (n.as_str(), i))
                 .collect(),
+            operations: BTreeMap::new(),
             generics: &[],
             next_temp: 0,
-            closures: module.uses_closures(),
+            closures: module.uses_closures() || module.uses_deferred_resumption(),
             continuations: module.uses_continuations(),
             collections: module.uses_collections(),
             record_streams: false,
@@ -404,6 +407,20 @@ impl<'a> Emitter<'a> {
     }
 
     fn primitive(&mut self, op: &str, xs: &[Expr], offset: usize, ty: &Type) -> Result<String> {
+        if let ("@after", [transfer, action]) = (op, xs) {
+            let tmp = self.temp();
+            let reply = self.expr(transfer)?;
+            let callback = self.expr(action)?;
+            return Ok(format!(
+                "{{ let {tmp} = {reply}; let action = {callback}; host.defer(action)?; {tmp} }}"
+            ));
+        }
+        if let Some(name) = op.strip_prefix("@perform:") {
+            return self.perform(name, xs);
+        }
+        if let Some(names) = op.strip_prefix("@handle:") {
+            return self.handle(names, xs);
+        }
         if let Some(operation) = risp_kernel::ListOp::from_name(op) {
             return self.list_operation(operation, xs);
         }
@@ -820,6 +837,13 @@ impl<'a> Emitter<'a> {
             source.push_str("\n}\nuse risp_host::HostIo;\n");
             source.push_str(include_str!("io.in"));
             if self.continuations {
+                source.push_str(if m.effect_operations().is_empty() {
+                    include_str!("control-run.in")
+                } else if m.uses_deferred_resumption() {
+                    include_str!("deep-run.in")
+                } else {
+                    include_str!("handler-run.in")
+                });
                 source.push_str(include_str!("continuation.in"));
             }
         }
@@ -828,6 +852,9 @@ impl<'a> Emitter<'a> {
         }
         for (name, f) in m.functions() {
             source.push_str(&self.function(name, f)?);
+        }
+        if self.continuations && !m.effect_operations().is_empty() {
+            self.handler_frame(m, &mut source)?;
         }
         if self.record_streams {
             source.push_str("\nmod record_stream {\n");

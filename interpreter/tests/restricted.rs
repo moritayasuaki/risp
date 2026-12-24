@@ -282,3 +282,48 @@ fn reconstructing_a_reviewed_plan_cannot_replenish_a_host_write_grant() {
         assert_eq!(fs::read_to_string(&report).unwrap(), "approved!");
     }
 }
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn file_grants_still_apply_inside_custom_handlers() {
+    for source in [
+        r#"(effect Log (log (String) Unit))
+(def main () ((path String)) Unit
+  (handle (perform Log.log "saved")
+    (Log.log (message k)
+      (begin (write-file path message) (resume k (unit))))))"#,
+        r#"(effect Save (later ((Fn (String) Unit)) Unit))
+(def main () ((path String)) Unit
+  (handle (perform Save.later (lambda ((text String)) Unit (write-file path text)))
+    (Save.later (save k)
+      (begin (resume k (unit)) (invoke save "saved")))))"#,
+    ] {
+        check_handler_grants(source);
+    }
+}
+
+fn check_handler_grants(source: &str) {
+    let work = Workspace::new();
+    fs::write(work.0.join("script.risp"), source).unwrap();
+    work.build();
+    let file = work.0.join("result");
+    let mut reports = vec![];
+    for native in [false, true] {
+        fs::write(&file, "untouched").unwrap();
+        let denied = work.run(native, &["--json", "--", "result"]);
+        reports.push(denial(&denied, 1, "write-file"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "untouched");
+        assert!(work
+            .run(native, &["--write-once", "result", "--", "result"])
+            .status
+            .success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "saved");
+    }
+    assert_eq!(reports[0], reports[1]);
+}

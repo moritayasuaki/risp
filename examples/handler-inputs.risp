@@ -1,0 +1,16 @@
+;; Give this script a file containing a greeting prefix, then type a name.
+;; An empty line asks for another try, up to three lines in total.
+(effect Input (prefix (String) String) (line () String))
+
+(def greet () ((prefix String) (retries U32)) Unit
+  (begin
+    (let name (perform Input.line))
+    (if (string-equal name "")
+      (if (is-zero retries) (eprint "no name")
+        (greet prefix (add retries 4294967295)))
+      (print (string-concat prefix name)))))
+
+(def main () ((path String)) Unit
+  (handle (greet (perform Input.prefix path) 2)
+    (Input.prefix (file k) (resume k (read-file file)))
+    (Input.line (k) (resume k (read-line)))))

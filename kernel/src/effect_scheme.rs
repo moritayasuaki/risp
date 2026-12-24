@@ -6,26 +6,48 @@ use std::fmt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectScheme {
+    /// Fully qualified requests not discharged by the current dynamic scope.
+    pub custom: BTreeSet<String>,
     pub operations: BTreeSet<HostEffect>,
     /// Zero-based positions in the original argument list.
     pub parameters: BTreeSet<usize>,
     /// (argument position, number of prior calls) for callbacks obtained from an argument.
     /// Stored stages are positive. Stage zero is represented by `parameters`.
     pub returned_parameters: BTreeSet<(usize, usize)>,
+    /// Operations handled around a callback invocation, scoped to its row variable.
+    pub excluded: BTreeMap<(usize, usize), BTreeSet<String>>,
 }
 
 impl fmt::Display for EffectScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names = self.operations.iter().map(|op| op.name().to_owned());
+        let families = self
+            .custom
+            .iter()
+            .map(|key| key.split_once('.').unwrap().0)
+            .collect::<BTreeSet<_>>();
         let variables: BTreeSet<_> = self.variables().collect();
-        let variables = variables.into_iter().map(|(i, stage)| match stage {
-            0 => format!("(row {i})"),
-            _ => format!("(row {i} {stage})"),
+        let variables = variables.into_iter().map(|(i, stage)| {
+            let row = match stage {
+                0 => format!("(row {i})"),
+                _ => format!("(row {i} {stage})"),
+            };
+            match self.excluded.get(&(i, stage)) {
+                Some(ops) => format!(
+                    "(without {row} {})",
+                    ops.iter().cloned().collect::<Vec<_>>().join(" ")
+                ),
+                None => row,
+            }
         });
         write!(
             f,
             "({})",
-            names.chain(variables).collect::<Vec<_>>().join(" ")
+            names
+                .chain(families.into_iter().map(str::to_owned))
+                .chain(variables)
+                .collect::<Vec<_>>()
+                .join(" ")
         )
     }
 }
@@ -55,9 +77,9 @@ impl EffectScheme {
             .chain(self.returned_parameters.iter().copied())
     }
 
-    fn any_callback() -> Self {
+    fn any_callback(ready: &Ready) -> Self {
         use HostEffect::*;
-        Self::concrete(&BTreeSet::from([
+        let mut row = Self::concrete(&BTreeSet::from([
             Print,
             Eprint,
             ReadLine,
@@ -89,19 +111,66 @@ impl EffectScheme {
             RunProcessWith,
             PathWithin,
             ReplaceCopy,
-        ]))
+        ]));
+        row.custom.extend(ready.effect_operations().keys().cloned());
+        row
+    }
+
+    fn without(&mut self, keys: &BTreeSet<String>) {
+        self.custom.retain(|op| !keys.contains(op));
+        for variable in self.variables().collect::<Vec<_>>() {
+            self.excluded
+                .entry(variable)
+                .or_default()
+                .extend(keys.iter().cloned());
+        }
+    }
+
+    fn can_request(&self, op: &str) -> bool {
+        self.custom.contains(op)
+            || self
+                .variables()
+                .any(|v| !self.excluded.get(&v).is_some_and(|set| set.contains(op)))
     }
 
     fn include(&mut self, other: &Self) {
         self.operations.extend(&other.operations);
+        self.custom.extend(other.custom.iter().cloned());
+        // If a callback runs on two paths, only an operation handled on both
+        // paths is excluded from the union.
+        if !self.excluded.is_empty() || !other.excluded.is_empty() {
+            for v in other.variables() {
+                if self.variables().any(|old| old == v) {
+                    if let Some(ops) = self.excluded.get_mut(&v) {
+                        ops.retain(|op| other.excluded.get(&v).is_some_and(|s| s.contains(op)));
+                        if ops.is_empty() {
+                            self.excluded.remove(&v);
+                        }
+                    }
+                } else if let Some(ops) = other.excluded.get(&v) {
+                    self.excluded.insert(v, ops.clone());
+                }
+            }
+        }
         self.parameters.extend(&other.parameters);
         self.returned_parameters.extend(&other.returned_parameters);
     }
 
+    fn include_actual(&mut self, template: &Self, v: (usize, usize), actual: &Self) {
+        if let Some(hidden) = template.excluded.get(&v) {
+            let mut scoped = actual.clone();
+            scoped.without(hidden);
+            self.include(&scoped);
+        } else {
+            self.include(actual);
+        }
+    }
+
     fn instantiate(&self, args: &[Summary]) -> Self {
         let mut row = Self::concrete(&self.operations);
+        row.custom.clone_from(&self.custom);
         for (i, stage) in self.variables() {
-            row.include(&args[i].returned[stage]);
+            row.include_actual(self, (i, stage), &args[i].returned[stage]);
         }
         row
     }
@@ -148,7 +217,7 @@ fn include_returned(into: &mut [EffectScheme], from: &[EffectScheme]) {
 
 type Table = BTreeMap<String, Summary>;
 type Env = BTreeMap<Id, Vec<EffectScheme>>;
-type PointerRows = BTreeMap<String, Vec<BTreeSet<HostEffect>>>;
+type PointerRows = BTreeMap<String, Vec<EffectScheme>>;
 
 struct Analysis<'a> {
     cap: usize,
@@ -204,7 +273,7 @@ impl Analysis<'_> {
                     .iter()
                     .skip(1)
                     .cloned()
-                    .chain(std::iter::once(EffectScheme::any_callback()))
+                    .chain(std::iter::once(EffectScheme::any_callback(self.ready)))
                     .collect(),
             }),
         }
@@ -267,7 +336,7 @@ impl Analysis<'_> {
 
     fn include_pointer(&self, rows: &mut [EffectScheme], name: &str) {
         for (row, bound) in rows.iter_mut().zip(&self.pointers[name]) {
-            row.operations.extend(bound);
+            row.include(bound);
         }
     }
 
@@ -293,16 +362,23 @@ impl Analysis<'_> {
                     .enumerate()
                 {
                     dest.operations.extend(&row.operations);
+                    dest.custom.extend(row.custom.iter().cloned());
                     for (i, stage) in row.variables() {
                         match captured.get(i) {
-                            Some(cell) => dest.include(&cell.returned[stage]),
+                            Some(cell) => {
+                                dest.include_actual(row, (i, stage), &cell.returned[stage])
+                            }
                             // A CPS handler's future arguments come from this
                             // image. Its unconditional stage bound also covers
                             // every possible instantiation of those arguments.
                             None if expr.ty.takes_continuation() => {
-                                dest.operations.extend(&self.pointers[name][index])
+                                dest.include(&self.pointers[name][index])
                             }
-                            None => dest.include(&EffectScheme::any_callback()),
+                            None => {
+                                let mut upper = EffectScheme::any_callback(self.ready);
+                                upper.custom.clone_from(&self.pointers[name][index].custom);
+                                dest.include_actual(row, (i, stage), &upper);
+                            }
                         }
                     }
                 }
@@ -312,6 +388,34 @@ impl Analysis<'_> {
                 result.returned = env.get(&place.root)?.clone();
             }
             ExprNode::Primitive(op, args) => {
+                if let Some(keys) = op.strip_prefix("@handle:") {
+                    let (body, clauses) = args.split_last()?;
+                    let mut value = self.expr(body, env)?;
+                    // Remove only immediate requests. A returned function runs
+                    // at its call site, outside this handler's dynamic extent.
+                    let original = value.run.clone();
+                    let keys: Vec<_> = keys.split(',').collect();
+                    value
+                        .run
+                        .without(&keys.iter().map(|key| key.to_string()).collect());
+                    for (key, clause) in keys.into_iter().zip(clauses) {
+                        if original.can_request(key) {
+                            let Type::Fn(params, _) = &clause.ty else {
+                                return None;
+                            };
+                            // Payloads are data. The fresh resumption returns
+                            // its argument to the waiting stack without I/O.
+                            let actuals = vec![Summary::empty(self.cap); params.len()];
+                            let call =
+                                self.list_call(clause, &Summary::empty(self.cap), &actuals, env)?;
+                            value.run.include(&call.run);
+                        }
+                    }
+                    return Some(value);
+                }
+                if let Some(key) = op.strip_prefix("@perform:") {
+                    result.run.custom.insert(key.to_owned());
+                }
                 if let Some(operation) = ListOp::from_name(op) {
                     return self.list(operation, args, env);
                 }
@@ -369,6 +473,16 @@ impl Analysis<'_> {
                             scope.insert(*id, binding.returned);
                         }
                         Stmt::Drop(value) => result.run.include(&self.expr(value, &scope)?.run),
+                        // Changes to first-order data cannot change a callback's
+                        // origin. Still visit the RHS under its dynamic handlers.
+                        Stmt::Assign(_, value)
+                        | Stmt::Replace(_, value)
+                        | Stmt::Write(_, value)
+                            if value.ty.ground() && value.ty.callback_depth() == 0 =>
+                        {
+                            result.run.include(&self.expr(value, &scope)?.run);
+                        }
+                        Stmt::Touch(_) | Stmt::Borrow { .. } => {}
                         _ => return None,
                     }
                 }
@@ -379,10 +493,15 @@ impl Analysis<'_> {
             ExprNode::Call(name, _, args) => {
                 let mut actuals = Vec::with_capacity(args.len());
                 for arg in args {
-                    let Actual::Owned(value) = arg else {
-                        return None;
-                    };
-                    actuals.push(self.expr(value, env)?);
+                    actuals.push(match arg {
+                        Actual::Owned(value) => self.expr(value, env)?,
+                        // A reference is evaluated without a host call. The
+                        // referent may include any callback in the image.
+                        Actual::Share(_) | Actual::Reborrow(_) => Summary {
+                            run: EffectScheme::default(),
+                            returned: vec![EffectScheme::any_callback(self.ready); self.cap],
+                        },
+                    });
                 }
                 result = self.direct_call(name, &actuals);
             }
@@ -405,7 +524,7 @@ impl Analysis<'_> {
                 // Calling the function consumes exactly one stage. The last
                 // entry bounds a stage beyond the module's tracked depth.
                 result.returned = later
-                    .chain(std::iter::once(EffectScheme::any_callback()))
+                    .chain(std::iter::once(EffectScheme::any_callback(self.ready)))
                     .collect();
                 for arg in args {
                     let value = self.expr(arg, env)?;
@@ -451,7 +570,22 @@ impl Analysis<'_> {
                     include_returned(&mut result.returned, &branch.returned);
                 }
             }
-            ExprNode::Load(_) | ExprNode::Match(..) => return None,
+            ExprNode::Load(_) if expr.ty.ground() && expr.ty.callback_depth() == 0 => {}
+            ExprNode::Load(_) => return None,
+            ExprNode::Match(subject, arms) => {
+                if let crate::Scrutinee::Owned(value) = subject {
+                    result.run = self.expr(value, env)?.run;
+                }
+                for arm in arms {
+                    let mut scope = env.clone();
+                    for id in &arm.binders {
+                        scope.insert(*id, vec![EffectScheme::default(); self.cap]);
+                    }
+                    let branch = self.expr(&arm.expr, &scope)?;
+                    result.run.include(&branch.run);
+                    include_returned(&mut result.returned, &branch.returned);
+                }
+            }
         }
         Some(result)
     }
@@ -472,8 +606,17 @@ impl Analysis<'_> {
             })
             .collect();
         self.expr(&function.body, &env).unwrap_or_else(|| Summary {
-            run: EffectScheme::concrete(&self.ready.effects.rows[name]),
-            returned: vec![EffectScheme::any_callback(); self.cap],
+            run: EffectScheme {
+                custom: self
+                    .ready
+                    .effects
+                    .requests
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default(),
+                ..EffectScheme::concrete(&self.ready.effects.rows[name])
+            },
+            returned: vec![EffectScheme::any_callback(self.ready); self.cap],
         })
     }
 }
@@ -547,26 +690,46 @@ pub(crate) fn infer(ready: &Ready) -> BTreeMap<String, Vec<EffectScheme>> {
         })
         .max()
         .unwrap_or(1);
+    // A callback supplied by a request or reply must be specialized at the
+    // nearest handler, even across calls. A deferred action similarly consumes
+    // the answer of the enclosing body, which may itself be a callback.
+    // A recursive indirect call can join a named function and a closure.
+    // Track the captured cells with the selected target, so the initial
+    // upper bound for an unknown callback doesn't persist around the cycle.
+    if ready.effects.deferred
+        || (ready.effects.indirect_closures && !ready.effect_operations().is_empty())
+        || ready.effect_operations().values().any(|(inputs, output)| {
+            output.callback_depth() != 0 || inputs.iter().any(|ty| ty.callback_depth() != 0)
+        })
+    {
+        return handlers::infer(ready, cap);
+    }
     let mut table = ready
         .functions()
         .keys()
         .map(|name| (name.clone(), Summary::empty(cap)))
         .collect();
     let mut affected: BTreeSet<_> = ready.functions().keys().map(String::as_str).collect();
-    let top = EffectScheme::any_callback().operations;
+    let top = EffectScheme::any_callback(ready);
     let mut pointers: PointerRows = ready
         .effects
         .rows
         .iter()
         .map(|(name, run)| {
             let mut stages = vec![top.clone(); cap];
-            stages[0] = run.clone();
+            stages[0].operations = run.clone();
+            stages[0].custom = ready
+                .effects
+                .requests
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
             (name.clone(), stages)
         })
         .collect();
     let mut templates = Table::new();
     if ready.uses_closures() {
-        let any = EffectScheme::any_callback();
+        let any = top.clone();
         for name in ready.effects.address_users.keys() {
             templates.insert(
                 name.clone(),
@@ -579,7 +742,9 @@ pub(crate) fn infer(ready: &Ready) -> BTreeMap<String, Vec<EffectScheme>> {
     }
     // The previous round's checked function profile specializes the cells saved
     // by each closure. Keep it fixed while computing the current call equations.
-    let mut rounds = ready.functions().len() * cap * top.len() + ready.functions().len() + 1;
+    let mut rounds = ready.functions().len() * cap * (top.operations.len() + top.custom.len())
+        + ready.functions().len()
+        + 1;
     while !affected.is_empty() {
         solve(ready, &pointers, &templates, cap, &mut table, &affected);
         if rounds == 0 {
@@ -591,13 +756,14 @@ pub(crate) fn infer(ready: &Ready) -> BTreeMap<String, Vec<EffectScheme>> {
             let mut changed = false;
             let bounds = pointers.get_mut(name).expect("prepared function");
             for (bound, row) in bounds.iter_mut().zip(table[name].stages()) {
-                // A parameter may be instantiated to all effects. Only a
-                // parameter-free row can narrow the unconditional bound.
+                // Callbacks can perform any host operation. Custom operations
+                // masked on every path can still be removed from an open row.
+                let before = bound.operations.len() + bound.custom.len();
                 if row.parameters.is_empty() && row.returned_parameters.is_empty() {
-                    let before = bound.len();
-                    bound.retain(|op| row.operations.contains(op));
-                    changed |= bound.len() != before;
+                    bound.operations.retain(|op| row.operations.contains(op));
                 }
+                bound.custom.retain(|op| row.can_request(op));
+                changed |= bound.operations.len() + bound.custom.len() != before;
             }
             if let Some(previous) = templates.get_mut(name) {
                 if *previous != table[name] {
@@ -623,3 +789,5 @@ pub(crate) fn infer(ready: &Ready) -> BTreeMap<String, Vec<EffectScheme>> {
         })
         .collect()
 }
+
+mod handlers;

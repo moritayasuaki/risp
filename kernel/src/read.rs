@@ -30,6 +30,8 @@ pub fn word_literal(s: &str) -> Option<u32> {
 }
 pub(crate) fn valid_atom(s: &str) -> bool {
     identifier(s)
+        || s.split_once('.')
+            .is_some_and(|(family, op)| identifier(family) && identifier(op))
         || crate::numeric_literal(s).is_some()
         || matches!(s, "#t" | "#f")
         || word_literal(s).is_some()

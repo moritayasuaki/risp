@@ -1,0 +1,20 @@
+;; Keep the callback and its argument together across recursive calls.
+;; The same worker delivers a String and a U32 under one handler.
+(effect Step (tick (String) Unit))
+
+(def deliver ((T)) ((n U32) (send (Fn (T) Unit)) (value T)) Unit
+  (if (is-zero n) (invoke send value)
+    (begin
+      (perform Step.tick (format-u32 n))
+      ((inst deliver T) (add n 4294967295) send value))))
+
+(def show-text () ((text String)) Unit (print text))
+(def show-number () ((n U32)) Unit (print (format-u32 n)))
+
+(def main () () Unit
+  (handle
+    (begin
+      (drop ((inst deliver String) 2 (fn-val show-text) "ready"))
+      (invoke (fn-val deliver U32) 1 (fn-val show-number) 42))
+    (Step.tick (label k)
+      (begin (resume k (unit)) (eprint label)))))
