@@ -158,12 +158,22 @@ private def ordering (src rust : ByteArray) (name : String) : Except String Stri
     | none => s!"{i}:none"
     | some (j,true) => s!"{i}:strict({j})"
     | some (j,false) => s!"{i}:weak({j})"
-  let status := if r.sparse then "complete" else if r.subsets == 0 then "skipped" else "overflow"
+  let status := if r.sparse then "complete"
+    else if r.subsets == 0 then "skipped"
+    else if r.recovered then "recovered" else "overflow"
+  let cut := if r.cutVisits == 0 then "" else s!" cut-visits {r.cutVisits}"
+  let extra := if r.replay == 0 then "" else s!" replay {r.replay} expanded {r.expanded}"
+  let rolling := if r.rolling == 0 then "" else s!"\nrolling subsets {r.rolling} peak-layer-key-refs {r.layerPeak}"
+  let signed := if r.assignments then s!"\nassignment leaf budget {r.assignmentBudget}" else ""
+  let missing := if r.extras == 0 then "" else s!"\nmissing-decision visits {r.extras}"
+  let method := if r.coverVisits > 0 then s!"\ncover subsets {r.coverVisits}"
+    else if r.projectWork > 0 then s!"\nprojection work {r.projectWork} peak-roots {r.projectPeak}"
+    else if r.recovered && r.subsets == 0 then "\nstructural certificate verified" else ""
   return String.intercalate "\n" [
     s!"variables {tests.length}",
     s!"nodes {r.before} -> {r.after}",
     s!"roots {r.rootCount} largest-component {r.largest}",
-    s!"sparse {status} subsets {r.subsets} repairs {r.repairs}",
+    s!"sparse {status} subsets {r.subsets} repairs {r.repairs}{cut}{extra}{method}{rolling}{signed}{missing}",
     s!"balanced work {r.work} peak-roots {r.peak}",
     "order [" ++ ", ".intercalate tests ++ "]",
     "verified"]

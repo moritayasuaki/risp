@@ -40,6 +40,27 @@ structure OrderReport where
   subsets : Nat
   repairs : Nat
   sparse : Bool
+  /-- An exact certificate without a completed sparse table. -/
+  recovered : Bool
+  /-- Additional subsets visited at the first overflowing level. -/
+  cutVisits : Nat
+  coverVisits : Nat
+  projectWork : Nat
+  projectPeak : Nat
+  expanded : Nat
+  replay : Nat
+  assignments : Bool
+  extras : Nat
+  /-- Visits and peak test references in the keys of a single rolling layer. -/
+  rolling : Nat
+  layerPeak : Nat
+
+def OrderReport.attemptSteps (r : OrderReport) :=
+  r.subsets + r.cutVisits + r.coverVisits + r.projectWork + r.expanded + r.replay + r.extras + r.rolling
+
+def OrderReport.assignmentBudget (r : OrderReport) :=
+  let n := r.order.length
+  if r.assignments then n*(n-1) * 2^n else 0
 
 /-- All finite approximations of one function in a checked call group.
 The entry row is shared across every call depth and argument vector. -/

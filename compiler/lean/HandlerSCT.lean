@@ -175,7 +175,10 @@ def SizeChange.ordering {m : Module} (sol : Solution m) :
   | some (.exact p before rootCount work peak largest stats) =>
     let order := p.order.map fun x => (p.layout.decode x.1,x.2)
     some ⟨⟨order,before,p.table.nodeCount,rootCount,work,peak,largest,
-      stats.subsets,stats.repairs,stats.complete⟩,SizeChange.complete_of sol found⟩
+      stats.subsets,stats.repairs,stats.complete,stats.recovered,stats.cutVisits,
+      stats.coverVisits,stats.projectWork,stats.projectPeak,stats.expanded,stats.replay,stats.assignments,stats.extras,
+      stats.rolling,stats.layerPeak⟩,
+      SizeChange.complete_of sol found⟩
   | _ => none
 
 /-- Interpret the user-visible order using logical argument numbers.
@@ -185,7 +188,9 @@ theorem SizeChange.ordering_optimal {m : Module} (sol : Solution m) {r}
     ∃ p : SizeChange.ROBDD.Exact.Packed,
       SizeChange.ROBDD.Exact.Minimum (SizeChange.graphs m sol.analysis.data)
         (.exact p r.val.before r.val.rootCount r.val.work r.val.peak r.val.largest
-          ⟨r.val.subsets,r.val.repairs,r.val.sparse⟩) ∧
+          ⟨r.val.subsets,r.val.repairs,r.val.sparse,r.val.recovered,r.val.cutVisits,
+            r.val.coverVisits,r.val.projectWork,r.val.projectPeak,r.val.expanded,r.val.replay,r.val.assignments,r.val.extras,
+            r.val.rolling,r.val.layerPeak⟩) ∧
       r.val.order = p.order.map (fun x => (p.layout.decode x.1,x.2)) ∧
       r.val.after = p.table.nodeCount := by
   unfold SizeChange.ordering at found
@@ -207,15 +212,21 @@ theorem SizeChange.ordering_bound {m : Module} (sol : Solution m) {r}
       (r.val.largest ≤ n/2 → r.val.work ≤ 2^n) ∧
       (∀ d, r.val.largest ≤ n/2 + d → r.val.work ≤ 4^d * 2^n) ∧
       r.val.subsets ≤ 2^n ∧ r.val.repairs ≤ n * (r.val.before + 1) ∧
-      (r.val.sparse = true → r.val.work = 0 ∧ r.val.subsets + r.val.work ≤ 2^n) := by
+      r.val.cutVisits ≤ 2^n ∧
+      r.val.extras ≤ 2^n ∧
+      r.val.rolling ≤ 2^n ∧ r.val.layerPeak ≤ n * (n * (r.val.before + 1)) ∧
+      r.val.attemptSteps ≤ 10 * 2^n ∧
+      r.val.attemptSteps + r.val.assignmentBudget ≤ (10+n*(n-1)) * 2^n ∧
+      r.val.projectPeak ≤ (n+2) * (3 * (r.val.rootCount + r.val.rootCount * r.val.before)) ∧
+      ((r.val.sparse || r.val.recovered) = true → r.val.work = 0) := by
   obtain ⟨p,minimum,order,_⟩ := SizeChange.ordering_optimal sol found
   obtain ⟨_,_,_,_,_,_,_,_,same,search,bounds,_⟩ := minimum
   obtain ⟨rfl,cost,width,rfl,rfl,rfl,rfl⟩ := SizeChange.ROBDD.Exact.Certificate.exact.inj same
   rw [search] at bounds
-  simp only [order,List.length_map,cost,width]
+  simp only [HandlerExtension.OrderReport.assignmentBudget,order,List.length_map,cost,width]
   have b := bounds.balanced
   exact ⟨b.four,b.peak,b.largest,b.two,fun _ => b.slack,bounds.subsets,bounds.repairs,
-    bounds.sparse⟩
+    bounds.cut,bounds.extras,bounds.rolling,bounds.layerPeak,bounds.total,bounds.combined,bounds.projectionPeak,bounds.fast⟩
 
 #print axioms SizeChange.ordering_bound
 #print axioms SizeChange.ordering_optimal

@@ -2,14 +2,23 @@ import HandlerSCTCapped
 
 /-!
 Last-test recurrence for prefix orders, with all prices saturated at the
-cost of the original forest. An unrecorded prefix uses its canonical order.
-No residual BDD is stored with a memo entry.
+cost of the original forest. An unrecorded prefix inherits the best
+order of the shorter key. Memo entries contain no residual BDD.
 -/
 namespace Risp.HandlerGroup.SizeChange.ROBDD.Exact.Sparse
 
 abbrev Table := Std.HashMap (List Var) (List Var)
 
-def lookup (t : Table) (xs : List Var) := t[xs]?.getD xs
+/-- Read a key backwards. Stop at the longest saved prefix, then
+append the remaining variables in input order. Never enumerate subkeys. -/
+def inheritOrder (t : Table) : List Var → List Var
+  | [] => []
+  | v :: vs =>
+    match t[(v :: vs).reverse]? with
+    | some order => order
+    | none => inheritOrder t vs ++ [v]
+
+def lookup (t : Table) (xs : List Var) := inheritOrder t xs.reverse
 
 def price (ds : List BDD) (xs : List Var) := capped ds xs (count ds)
 
@@ -27,7 +36,7 @@ def pick (ds : List BDD) (t : Table) (xs : List Var) : List Var → List Var
 
 variable {ds : List BDD} {vars xs ys zs : List Var} {t : Table}
 
-private theorem extend (h : Live ds vars) (sub : xs.Sublist vars)
+theorem extend (h : Live ds vars) (sub : xs.Sublist vars)
     (best : Best ds xs ys) (p : zs.Perm xs) (v : Var) :
     price ds (ys ++ [v]) ≤ price ds (zs ++ [v]) := by
   obtain ⟨tail,full⟩ := sub.exists_perm_append
@@ -86,9 +95,9 @@ theorem recurrence (h : Live ds vars) (sub : xs.Sublist vars)
     exact Nat.le_trans (all v mem)
       (extend h (List.erase_sublist.trans sub) (prior v mem) rest v)
 
-theorem default_best (best : Best ds xs ys) (no : ¬price ds ys < price ds xs) :
-    Best ds xs xs :=
-  ⟨.rfl,fun zs p => Nat.le_trans (Nat.le_of_not_gt no) (best.2 zs p)⟩
+theorem Best.of_tie (best : Best ds xs ys) (perm : zs.Perm xs)
+    (no : ¬price ds ys < price ds zs) : Best ds xs zs :=
+  ⟨perm,fun us p => Nat.le_trans (Nat.le_of_not_gt no) (best.2 us p)⟩
 
 #print axioms recurrence
 end Risp.HandlerGroup.SizeChange.ROBDD.Exact.Sparse

@@ -17,6 +17,99 @@ private def firstLevels (xs : List Var) (visit : List Var → α → α) (init :
 def levels (xs : List Var) (visit : List Var → α → α) (init : α) : α :=
   firstLevels xs visit init (xs.length+1)
 
+/-- The caller checks the accumulator before starting a level. Within
+the level, check again before entering each remaining sibling subtree.
+Only the selected tests are needed by the visitor. -/
+private def streamUntil (xs : List Var) (k r : Nat)
+    (visit : List Var → α → α) (init : α) (halt : α → Bool) : α :=
+  match k, r, xs with
+  | 0, _, _ => visit [] init
+  | _+1, 0, _ => visit xs init
+  | _+1, _+1, [] => init
+  | k+1, r+1, x :: xs =>
+    let first := streamUntil xs k (r+1) (fun ys => visit (x :: ys)) init halt
+    if halt first then first else streamUntil xs (k+1) r visit first halt
+
+private def moreLevels (xs : List Var) (visit : List Var → α → α) (halt : α → Bool) :
+    Nat → Nat → α → α
+  | 0, _, a => a
+  | remaining+1, k, a =>
+    if halt a then a else
+      moreLevels xs visit halt remaining (k+1) (streamUntil xs k remaining visit a halt)
+
+/-- Stop before the next subset as soon as the accumulator requests it. -/
+def levelsUntil (xs : List Var) (visit : List Var → α → α) (init : α) (halt : α → Bool) : α :=
+  moreLevels xs visit halt (xs.length+1) 0 init
+
+private theorem stream_stopped (xs : List Var) (k r : Nat)
+    (visit : List Var → α → α) (init : α) (fixed : ∀ ys, visit ys init = init) :
+    Space.stream xs k r (fun ys _ => visit ys) init = init := by
+  induction xs generalizing k r visit with
+  | nil => cases k <;> cases r <;> simp [Space.stream,fixed]
+  | cons x xs ih =>
+    cases k with
+    | zero => exact fixed _
+    | succ k =>
+      cases r with
+      | zero => exact fixed _
+      | succ r =>
+        rw [Space.stream,ih k (r+1) (fun ys => visit (x :: ys)) (fun ys => fixed _)]
+        exact ih _ _ visit fixed
+
+private theorem streamUntil_eq (xs : List Var) (k r : Nat)
+    (visit : List Var → α → α) (init : α) (halt : α → Bool)
+    (stops : ∀ ys a, halt a = true → visit ys a = a) :
+    streamUntil xs k r visit init halt = Space.stream xs k r (fun ys _ => visit ys) init := by
+  induction xs generalizing k r visit init with
+  | nil => cases k <;> cases r <;> rfl
+  | cons x xs ih =>
+    cases k with
+    | zero => rfl
+    | succ k =>
+      cases r with
+      | zero => rfl
+      | succ r =>
+        rw [streamUntil,Space.stream,ih k (r+1) (fun ys => visit (x :: ys)) init
+          (fun ys => stops _)]
+        split
+        · rename_i done
+          exact (stream_stopped _ _ _ visit _ (fun ys => stops ys _ done)).symm
+        · exact ih _ _ visit _ stops
+
+private theorem levels_stopped (xs : List Var) (visit : List Var → α → α)
+    (init : α) (k n : Nat) (fixed : ∀ ys,
+      visit ys (firstLevels xs visit init k) = firstLevels xs visit init k) :
+    firstLevels xs visit init (k+n) = firstLevels xs visit init k := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [← Nat.add_assoc,firstLevels,ih]
+    exact stream_stopped _ _ _ visit _ fixed
+
+theorem levelsUntil_eq (xs : List Var) (visit : List Var → α → α) (init : α)
+    (halt : α → Bool) (stops : ∀ ys a, halt a = true → visit ys a = a) :
+    levelsUntil xs visit init halt = levels xs visit init := by
+  suffices loop : ∀ n k, k+n = xs.length+1 →
+      moreLevels xs visit halt n k (firstLevels xs visit init k) = levels xs visit init from
+    loop _ 0 (Nat.zero_add _)
+  intro n
+  induction n with
+  | zero =>
+    intro k size
+    rw [Nat.add_zero] at size
+    rw [size,moreLevels,levels]
+  | succ n ih =>
+    intro k size
+    rw [moreLevels]
+    split
+    · rename_i done
+      rw [levels,← size]
+      exact (levels_stopped xs visit init k _ (fun ys => stops ys _ done)).symm
+    · rw [streamUntil_eq _ _ _ _ _ _ stops]
+      have tail := ih (k+1) (by omega)
+      rw [firstLevels,show xs.length-k = n by omega] at tail
+      exact tail
+
 /-- Record the exact sublist, including its order. A permutation of
 the same tests would not in general be the same lookup key. -/
 private theorem level_spec (xs : List Var) (k : Nat) (visit : List Var → α → α)
@@ -129,4 +222,5 @@ theorem levels_bound (xs : List Var) (visit : List Var → α → α) (init : α
 
 #print axioms levels_spec
 #print axioms levels_bound
+#print axioms levelsUntil_eq
 end Risp.HandlerGroup.SizeChange.ROBDD.Exact.Sparse

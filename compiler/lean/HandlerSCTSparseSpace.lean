@@ -4,7 +4,7 @@ import HandlerSCTSparse
 A sparse entry retains a subset key and a permutation of that subset.
 The pricing calls at a visit use temporary frontiers only. For a subset
 of size k, pick compares k candidates with their incumbents and visit
-makes one more comparison against the original order.
+makes one more comparison against the inherited order.
 -/
 namespace Risp.HandlerGroup.SizeChange.ROBDD.Exact.Sparse
 
@@ -31,8 +31,9 @@ theorem Safe.references_bound (safe : Safe ds vars limit s) :
   rintro ⟨ys,order⟩ entry
   have hit := Std.HashMap.mem_toList_iff_getElem?_eq_some.mp entry
   have mem := Std.HashMap.mem_iff_isSome_getElem?.mpr (by rw [hit]; rfl)
-  obtain ⟨sub,_,best⟩ := safe.stored ys mem
-  have perm : order.Perm ys := by simpa only [lookup,hit,Option.getD_some] using best.1
+  obtain ⟨sub,req,best⟩ := safe.stored ys mem
+  have perm := best.1
+  rw [lookup_hit req.nonempty hit] at perm
   change ys.length + order.length ≤ 2 * vars.length
   rw [perm.length_eq,← Nat.two_mul]
   exact Nat.mul_le_mul_left _ sub.length_le
@@ -41,20 +42,14 @@ theorem run_references (h : Live ds vars) (limit : Nat) :
     references (run ds vars limit).table ≤ 2 * vars.length * limit :=
   (run_spec h limit).1.references_bound
 
-theorem Safe.lookup_perm (safe : Safe ds vars limit s) (ys : List Var) :
-    (lookup s.table ys).Perm ys := by
-  by_cases mem : ys ∈ s.table
-  · exact (safe.stored ys mem).2.2.1
-  · rw [lookup,Std.HashMap.getElem?_eq_none mem,Option.getD_none]
-
 /-- Proof-only list of the two price arguments at each comparison.
 The executable evaluates them sequentially. -/
-private def pickOrders (ds : List BDD) (t : Table) (xs : List Var) :
+def pickOrders (ds : List BDD) (t : Table) (xs : List Var) :
     List Var → List (List Var)
   | [] => []
   | v :: vs => candidate t xs v :: pick ds t xs vs :: pickOrders ds t xs vs
 
-private theorem pick_orders (safe : Safe ds vars limit s) (vs : List Var)
+theorem pick_orders (safe : Safe ds vars limit s) (vs : List Var)
     (sub : vs ⊆ xs) :
     (pick ds s.table xs vs).Perm xs ∧
     (pickOrders ds s.table xs vs).length = 2 * vs.length ∧
@@ -79,7 +74,7 @@ private theorem pick_orders (safe : Safe ds vars limit s) (vs : List Var)
 
 def visitOrders (ds : List BDD) (xs : List Var) (s : State) :=
   if s.overflow then [] else
-    pick ds s.table xs xs :: xs :: pickOrders ds s.table xs xs
+    pick ds s.table xs xs :: lookup s.table xs :: pickOrders ds s.table xs xs
 
 theorem Safe.visit_orders (safe : Safe ds vars limit s) (xs : List Var) :
     (visitOrders ds xs s).length ≤ 2 * xs.length + 2 ∧
@@ -94,7 +89,7 @@ theorem Safe.visit_orders (safe : Safe ds vars limit s) (xs : List Var) :
   rcases List.mem_cons.mp hy with rfl | hy
   · exact best
   rcases List.mem_cons.mp hy with rfl | hy
-  · exact .rfl
+  · exact safe.lookup_perm _
   exact rest _ hy
 
 /-- Total level splits, productive cofactor misses, and charged frontier

@@ -1,4 +1,12 @@
 import HandlerSCT
+import HandlerSCTWeighted
+import HandlerSCTBarrier
+import HandlerSCTProbe
+import HandlerSCTOrderOracle
+import HandlerSCTSingleCompose
+import HandlerSCTSingleBound
+import HandlerSCTSelectEncoding
+import HandlerSCTSelectWork
 import HandlerGroupRead
 import HandlerSCTSymbolicFamily
 import HandlerSCTCompression
@@ -538,6 +546,160 @@ private def reuse (n : Nat) : Bool :=
   a.order == xs && a.cost == (Exact.DP.solve ds xs).cost &&
     a.peak ≤ (n+2) * (3 * (1 + Exact.count ds)) && a.work ≤ Exact.Space.workBound n
 
+-- Four nonterminal roots and the default false terminal. The separate
+-- ninth test routes the eight-test component to balanced search.
+#guard
+  let t := Exact.Barrier.family 8
+  let a := Exact.search t
+  (Exact.variables t).length == 9 && (Exact.roots t).length == 5 && t.nodeCount == 18 &&
+    a.largest == 8 && a.stats.subsets == 0 && a.stats.rolling == 0 &&
+    a.work == 12504 && a.order.isPerm (Exact.variables t) && a.cost == 17 &&
+    (Exact.arrange t a.order).nodeCount == a.cost && a.cost == (Exact.DP.solve (Exact.roots t)
+      (Exact.variables t)).cost
+
+-- Swapping one root keeps the entire node set. The minimum price
+-- stays seven, but using either solution on the other input costs eight.
+open Exact in
+#guard
+  let ds := Probe.base 0
+  let xs := Probe.variables 0
+  let a := Probe.change 0 0 false
+  let b := Probe.change 0 0 true
+  let p := DP.solve a xs
+  let q := DP.solve b xs
+  xs.length == 5 && ds.length == 6 && count ds == 8 &&
+    (nodes ds).isPerm (nodes a) && (nodes ds).isPerm (nodes b) &&
+    p.cost == 7 && q.cost == 7 && problem.cost a q.order == 8 && problem.cost b p.order == 8
+
+-- Supply the prefix oracle by exhaustive enumeration on three tests.
+-- Exercise recovery, the initial-order tie and a zero budget.
+open Exact in
+#guard
+  [false,true].all fun b =>
+    let ds := Probe.fixed ++ [Probe.bit b]
+    let xs := Probe.gate
+    let orders := allOrders xs
+    let ask := fun front limit => orders.any fun ys =>
+      OrderOracle.check ds xs front (ys.drop front.length) limit
+    let r := OrderOracle.solve ds xs ask
+    r.cost == 5 && r.order.isPerm xs && problem.cost ds r.order == r.cost &&
+      r.calls ≤ count ds + 6 && !ask [] 0 && !ask [] r.cost && ask [] (r.cost+1)
+
+open Exact in
+#guard
+  let xs := Probe.gate
+  let ds := xs.map Barrier.atom
+  let r := OrderOracle.solve ds xs (fun _ _ => false)
+  r.order == xs && r.cost == count ds && r.calls == 1
+
+namespace SingleTests
+open Exact
+
+-- The same clause payment is computed by actual reduced pairs in
+-- two different orders. Repeated variables and constants are legal.
+private def pays (f : SingleSAT.CNF) (mask : Nat) :=
+  let a := fun i => mask.testBit i
+  let o := SinglePivot.realize 2 a
+  let b := SinglePivot.compile f
+  let misses : Int := f.countP fun c => !(c.any (SingleSAT.holds a))
+  SingleCosts.total o b.pairs + b.offset == misses &&
+    SinglePivot.value o b == misses
+
+#guard
+  let f := [[(0,true),(1,false)],[(0,false),(1,true)],[(1,true),(1,false),(1,false)]]
+  let b := SinglePivot.compile f
+  let scores := (List.range 4).map fun n =>
+    SingleCosts.total (SinglePivot.realize 2 (fun i => n.testBit i)) b.pairs + b.offset
+  b.pairs.length == 6 && b.offset == -17 && scores == [0,1,1,0] &&
+    [[],[[]],f,[(List.replicate 3 (0,true)),[(0,false)]]].all
+      (fun cs => (List.range 4).all (pays cs))
+
+-- One positive pair, eight tag values, seven reserved for both
+-- data tests. Enumerate all 120 interleavings, including bad ones.
+private def tagged : List BDD :=
+  let all := (List.range 8).map fun i =>
+    [2,3,4].foldr (fun j acc =>
+      if i.testBit (j-2) then mk (j,none) (.leaf false) acc else mk (j,none) acc (.leaf false))
+      (.leaf true)
+  let pos := fun (j : Nat) d => mk (j,none) (.leaf false) d
+  let tag := all.headD (.leaf false)
+  all ++ (all.drop 1).flatMap (fun h => [pos 0 h, pos 1 h]) ++ [pos 0 (pos 1 tag),pos 0 tag]
+
+#guard
+  let xs := (List.range 5).map fun i => (i,none)
+  let orders := allOrders xs
+  orders.length == 120 && Exact.count tagged == 31 && (DP.solve tagged xs).cost == 30 &&
+    orders.all fun order =>
+      let cost := Exact.problem.cost tagged order
+      let first := (order.take 2).map Prod.fst
+      if first == [0,1] then cost == 31 else
+      if first == [1,0] then cost == 30 else decide (cost ≥ 32)
+
+-- Padding handles empty inputs. The bound also applies to repeated
+-- occurrences, negative literals and empty clauses.
+#guard
+  let t := SingleSAT.encode [[],[(0,false),(0,true)]]
+  let g := SingleCut.graph t
+  t.length == 4 && g.length == 312 && (SingleCut.arcs g).eraseDups.length == 624 &&
+    SingleCut.threshold t == 224 && (SingleCut.graph []).length == 252
+
+-- Exercise the selector wiring without enumerating the asymptotic
+-- code family. This two-word fixture tests both marker polarities.
+private def addr (i : Nat) : Var := (i,none)
+
+private def selector : Selector.Bank :=
+  { core := [addr 1], j := addr 2, tags := [addr 3], data := [addr 4,addr 0],
+    words := [fun _ => false, fun _ => true],
+    label := fun _ a => a (addr 0) && a (addr 4), q := 1 }
+
+private def pre := (List.range 4).map addr
+private def toyRoot := selector.root [Barrier.atom (addr 4)] (addr 0) pre
+
+#guard
+  let all := Selector.cube (pre ++ [addr 4])
+  all.length == 32 && all.all fun a =>
+    let expected := if a (addr 1) then
+      (if a (addr 2) then a (addr 3) else a (addr 0) && a (addr 4))
+      else !a (addr 2) && !a (addr 3)
+    selector.output a == expected && eval toyRoot a == expected
+
+-- Postorder sharing, variable IDs, explicit child references and raw bits.
+#guard
+  let tests := pre ++ [addr 4]
+  let pool := SelectBits.postorder toyRoot
+  let rows := pool.map (SelectBits.describe tests pool)
+  let bits := SelectBits.serialize ⟨tests,0,SelectBits.ref pool toyRoot,rows⟩
+  pool.length == Exact.count [toyRoot] && pool.length < 10 &&
+    SelectBits.decode bits == (toyRoot,tests,0)
+
+#guard
+  let f : SingleSAT.CNF := [[],[(0,true)],[],[(0,true)]]
+  let marked := SelectFlag.boost f.eraseDups
+  SelectBits.readSAT (SelectBits.sat f) == f && marked.length == 5 &&
+    SelectFlag.misses marked (fun _ => true) == 1 &&
+    SelectFlag.misses marked (fun i => i != 0) == 2 &&
+    SelectFlag.misses (SelectFlag.boost [[(0,true)]]) (fun i => i != 0) == 0
+
+-- Two parents share the same child. The child appears once, before
+-- both parents, and an oversized marked clause fails the width check.
+#guard
+  let child := Barrier.atom (addr 3)
+  let l := mk (addr 1) child (.leaf false)
+  let r := mk (addr 2) (.leaf true) child
+  let d := mk (addr 0) l r
+  let pool := SelectBits.postorder d
+  pool == [child,l,r,d] && SelectBits.ref pool child == 2 &&
+    SelectBits.ref pool d == 5 && (SelectBits.visit [] d).calls == 9 &&
+    Selector.graphBits 0 (SelectBits.sat [[(0,false),(0,true),(1,false)]]) == []
+
+-- Actual tag bank and projection for an empty SAT formula.
+#guard
+  let t := SelectTag.tagged (f := []) (k := 0) (by simp [SingleSAT.Width])
+  let a := DP.solve t.ds t.xs
+  t.xs.length == 3 && t.ds.length == 12 && a.cost == t.base
+
+end SingleTests
+
 -- With an already tight upper bound the solver skips every partition.
 -- No powerset, order enumeration or wide intermediate is needed.
 #guard
@@ -571,7 +733,25 @@ private def oracle (ms : List Nat) : Bool :=
   let orders := [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
   let a := Exact.Independent.solve ds xs
   let layer := Exact.Space.assemble 0 a.order ds
-  a.order.length == xs.length && a.order.eraseDups.length == xs.length &&
+  -- At most three tests. A zero budget can only overflow when at
+  -- most one test is left. Every such cut must prove the exact price.
+  let sparse := Exact.Sparse.run ds xs 0
+  let recovered := if !sparse.overflow then true else
+    let b := Exact.Cut.scan ds xs sparse
+    b.visits ≤ 2^xs.length && b.lower == a.cost && b.cost == a.cost &&
+      (Exact.Cut.solve b).isSome && b.cost == size (b.order.map Prod.fst)
+  let checked := Exact.Adaptive.solve ds xs
+  let m := Exact.count ds
+  let b : Exact.Cut.Choice := ⟨xs,m,0⟩
+  let roll := Exact.Bellman.run ds xs m (Exact.Adaptive.layerBudget xs.length m)
+  let result := Exact.Bellman.answer ds xs b roll
+  let tiny := Exact.Bellman.run ds xs m 0
+  let limited := Exact.Bellman.answer ds xs b tiny
+  roll.visits + 1 == 2^xs.length && !roll.overflow &&
+    (result.any fun r => r.order.isPerm xs && r.cost == a.cost && size (r.order.map Prod.fst) == a.cost) &&
+    tiny.peak == 0 && (if tiny.overflow then limited.isNone else limited.any (·.cost == a.cost)) &&
+    recovered && checked.cost == a.cost && checked.cost == size (checked.order.map Prod.fst) &&
+    a.order.length == xs.length && a.order.eraseDups.length == xs.length &&
     a.order.all xs.contains && a.cost == size (a.order.map Prod.fst) &&
     (orders.map size).min? == some a.cost && dp.cost == a.cost &&
     (Exact.Space.solve ds xs).cost == a.cost &&
@@ -664,30 +844,426 @@ private def sharedTest (n : Nat) : List BDD :=
 
 -- For y ∨ (x ∧ z₁ ∧ … ∧ zₖ), placing x before y costs an extra
 -- node on every subset containing both. Swapping them repairs it.
--- The number of exceptions doubles with each extra z.
+-- One stored swap now covers every extension by additional z tests.
 private def choiceChain (k : Nat) : BDD :=
   let tail := (List.range k).foldr (fun i hi => mk (i+2,none) (.leaf false) hi) (.leaf true)
   let y := mk (1,none) (.leaf false) (.leaf true)
   mk (0,none) y (mk (1,none) tail (.leaf true))
 
-#guard [1,2,3,4,5,6].all fun k => sparseCase [choiceChain k] (k+2) (2^k)
+-- The first pair (x,y) fails to fit a zero budget. Stop immediately
+-- after the empty set, 32 singletons and that pair.
 #guard
-  let ds := [choiceChain 6]
-  let s := Exact.Sparse.run ds (Exact.support ds) 63
-  s.overflow && s.table.size == 63
+  let ds := [choiceChain 30]
+  let s := Exact.Sparse.run ds (Exact.support ds) 0
+  s.overflow && s.visits == 34 && s.table.size == 0
 
--- The bridge joins both banks. Even the best order needs more than
--- one node per variable on average, reducing 16 nodes to nine.
-#guard sparseCase (banks ++ [bridge]) 9 183
-
--- The production capacity is 9*(10+1) = 99. Overflow must discard
--- the partial table and still find the optimum by balanced search.
+#guard [1,2,3,4,5,6].all fun k => sparseCase [choiceChain k] (k+2) 1
 #guard
   let ds := [choiceChain 7]
   let xs := Exact.support ds
   let a := Exact.Adaptive.solve ds xs
-  !a.stats.complete && a.stats.subsets == 512 && a.stats.repairs == 99 &&
-    a.work > 0 && a.cost == 9 && a.cost == (Exact.DP.solve ds xs).cost
+  a.stats.complete && a.stats.subsets == 512 && a.stats.repairs == 1 &&
+    a.work == 0 && a.cost == 9 && a.cost == (Exact.DP.solve ds xs).cost
+
+-- With y later, every nonempty selection of earlier conjuncts together
+-- with y and without the last test needs a new last choice.
+private def lateChoice (k : Nat) : BDD :=
+  let y := mk (k,none) (.leaf false) (.leaf true)
+  let z := mk (k+1,none) (.leaf false) (.leaf true)
+  (List.range k).foldr (fun i hi => mk (i,none) y hi) (mk (k,none) z (.leaf true))
+
+#guard [1,2,3,4,5,6].all fun k => sparseCase [lateChoice k] (k+2) (2^k-1)
+
+-- The production table fills, but the proof by lower bound suffices.
+#guard
+  let ds := [lateChoice 7]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  !a.stats.complete && a.stats.recovered && a.stats.subsets < 512 &&
+    a.stats.repairs == 99 && a.work == 0 && a.cost == 9 &&
+    a.cost == (Exact.DP.solve ds xs).cost
+
+-- The bridge joins both banks, with 134 inherited exceptions.
+#guard sparseCase (banks ++ [bridge]) 9 134
+
+-- All shared slots are copied, except for one strict decrease.
+-- The two choice slots select either of two unchanged sources.
+-- Composition within one key returns the right call, so saturation
+-- cannot introduce new combinations of these alternatives.
+private def choiceEdges (k : Nat) (early : Bool) (calls : List (String × Nat × Nat)) :
+    List Graph :=
+  let base := if early then 0 else 2
+  let common := (List.range k).map fun i =>
+    if i == 2 then dropAt (base+i) else weak (base+i)
+  calls.map fun (name,a,b) =>
+    let choices := [weak (base+a),weak (base+b)]
+    loop name (if early then common ++ choices else choices ++ common)
+
+private def fourCalls := [("f",0,0),("f",1,0),("g",0,1),("h",0,0)]
+private def tightCalls := [("f",0,0),("f",0,1),("f",1,0),("g",0,1),("g",1,0)]
+private def looseCalls := [("f",1,1),("g",0,1),("g",1,0),("h",0,0),("h",0,1)]
+private def crossCalls := [("f",0,3),("f",1,1),("f",1,3),("g",0,0),("g",3,0)]
+private def smallGap := [("f",0,0),("f",1,1),("g",0,1),("g",0,3),("g",1,0)]
+private def sevenCalls := [("f",0,0),("f",0,1),("f",1,0),("f",1,1),
+  ("g",0,0),("g",0,1),("g",1,0)]
+
+-- Use a tiny, unbounded reference table for these fixtures so we can
+-- count *all* mandatory repairs even if the production budget runs out.
+-- The old policy recorded every improvement over the input order.
+private def closurePrices (gs : List Graph) :
+    Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let s ← Dynamic.optimize gs
+  guard (sameSet gs (saturate (generators gs)))
+  let ds := Exact.roots s.forest.table
+  let xs := Exact.support ds
+  guard (Exact.Adaptive.connected ds xs)
+  let budget := Exact.Adaptive.capacity xs.length (Exact.count ds)
+  let full := Exact.Sparse.run ds xs (2^xs.length)
+  guard (!full.overflow && full.visits == 2^xs.length)
+  let old := Exact.Sparse.levels xs (fun key n =>
+    let best := Exact.Sparse.lookup full.table key
+    if Exact.Sparse.price ds best < Exact.Sparse.price ds key then n+1 else n) 0
+  let lower ← (xs.flatMap fun v =>
+    let a := Exact.problem.step ds v
+    let rest := xs.erase v
+    rest.map fun w =>
+      let b := Exact.problem.step a.2 w
+      a.1 + b.1 + Exact.problem.bound b.2 (rest.erase w)).min?
+  let moved ← (xs.map fun v =>
+    let rest := xs.erase v
+    min (Exact.problem.cost ds (v :: rest)) (Exact.problem.cost ds (rest ++ [v]))).min?
+  let answer := Exact.Sparse.answer ds xs full
+  let proof := Exact.Recovery.solve ds xs
+  if full.table.size > budget then
+    let swapped := xs.any fun v =>
+      Exact.problem.cost ds (Exact.Recovery.moveRight v xs) == answer.cost
+    guard (proof.isSome == (lower == answer.cost && (moved == answer.cost || swapped)))
+  if let some p := proof then guard (p.cost == answer.cost)
+  guard (answer.cost == (Exact.arrange s.forest.table answer.order).nodeCount)
+  return (Exact.count ds,budget,old,full.table.size,lower,moved,answer.cost)
+
+-- Initial size, budget, old repairs, inherited repairs, two-step bound,
+-- best move to either end, exact size. Only the first family fits after
+-- inheritance. The second admits a tight move, the third needs the cut.
+#guard closurePrices (choiceEdges 5 false fourCalls) == some (11,108,126,2,9,10,10)
+#guard closurePrices (choiceEdges 5 false tightCalls) == some (12,117,344,273,11,11,11)
+#guard closurePrices (choiceEdges 5 false looseCalls) == some (13,126,234,162,11,13,12)
+
+-- Every test appears in both roots. Swapping the second slot's two
+-- alternatives saves a node. Moving all shared slots first still gives
+-- a connected graph whose required repairs exceed the storage budget.
+#guard closurePrices (choiceEdges 5 false sevenCalls) == some (12,117,295,224,11,12,11)
+#guard closurePrices (choiceEdges 6 true sevenCalls) == some (19,200,256,256,12,18,12)
+
+#guard closurePrices (choiceEdges 4 false smallGap) == some (16,153,449,380,10,15,14)
+
+-- Compare the public result with the full DP and a real rebuild.
+-- Also run the underlying sparse pass alone, even when projecting
+-- away common tests can bypass it entirely.
+private def route (gs : List Graph) :
+    Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let s ← Dynamic.optimize gs
+  guard (sameSet gs (saturate (generators gs)))
+  let table := s.forest.table
+  let ds := Exact.roots table
+  let xs := Exact.support ds
+  let a := Exact.search table
+  guard (a.stats.subsets == 0 && a.stats.recovered && a.work == 0 && a.stats.projectWork > 0)
+  guard (a.cost == (Exact.arrange table a.order).nodeCount)
+  guard (a.cost == (Exact.DP.solve ds xs).cost)
+  let t := Exact.Sparse.run ds xs (Exact.Adaptive.capacity xs.length (Exact.count ds))
+  guard t.overflow
+  if let some cheap := Exact.Recovery.solve ds xs then
+    guard (a.cost == cheap.cost)
+    return (a.cost,t.visits,0,0,0,0,0)
+  let b := Exact.Cut.scan ds xs t
+  guard (b.lower ≤ a.cost && a.cost ≤ b.cost)
+  if let some win := Exact.Cut.solve b then
+    guard (a.cost == win.cost)
+    return (a.cost,t.visits,t.blocked,b.visits,b.lower,b.cost,0)
+  let finish := Exact.Finish.scan ds xs t b
+  let some win := finish.answer | none
+  guard (win.cost == a.cost)
+  return (a.cost,t.visits,t.blocked,b.visits,b.lower,b.cost,finish.visits)
+
+-- Optimum, original visits, first incomplete level, cut visits, lower
+-- bound, candidate and additional depth-first expansions when needed.
+#guard route (choiceEdges 5 false tightCalls) == some (11,171,0,0,0,0,0)
+#guard route (choiceEdges 5 false sevenCalls) == some (11,195,0,0,0,0,0)
+#guard route (choiceEdges 5 false looseCalls) == some (12,206,4,126,12,12,0)
+#guard route (choiceEdges 6 true looseCalls) == some (13,978,8,45,13,13,0)
+#guard route (choiceEdges 4 false crossCalls) == some (11,191,4,210,11,11,0)
+#guard route (choiceEdges 4 false smallGap) == some (14,191,4,126,13,14,0)
+
+-- The same five-test problem certifies the 9- and 25-test closures.
+#guard [4,20].all fun n =>
+  (Dynamic.optimize (choiceEdges n false smallGap)).any fun s =>
+    let t := s.forest.table
+    let ds := Exact.roots t
+    let xs := Exact.support ds
+    let a := Exact.search t
+    let (mask,bit) := Exact.ProjectOrder.maskFor ds xs
+    let es := Exact.Projection.project ds mask bit
+    let ys := Exact.support es
+    mask.length == n && bit && ys.length == 5 && (Exact.Space.solve es ys).cost == 10 &&
+      a.stats.projectWork == 223 && a.stats.projectPeak == 37 && a.work == 0 &&
+      a.stats.subsets == 0 && a.cost == 10+n && (Exact.arrange t a.order).nodeCount == a.cost
+
+private def conjunction (is : List Nat) : BDD :=
+  (is.mergeSort).foldr (fun i d => mk (i,none) (.leaf false) d) (.leaf true)
+
+private def pathRoots (order : List Nat) : List BDD :=
+  (order.zip order.tail).map fun (i,j) => conjunction [i,j]
+
+-- Natural and relabeled paths use disjoint forced children. The old
+-- cut on the eleven-variable path finds 15 but can only prove 14.
+#guard
+  let ds := pathRoots (List.range 11)
+  let xs := Exact.support ds
+  let s := Exact.Sparse.run ds xs (Exact.Adaptive.capacity xs.length (Exact.count ds))
+  let b := Exact.Cut.scan ds xs s
+  let a := Exact.Adaptive.solve ds xs
+  Exact.Adaptive.connected ds xs && s.overflow && s.blocked == 7 &&
+    s.table.size == 231 && s.visits == 1697 && b.visits == 330 &&
+    (Exact.Recovery.solve ds xs).isNone && (Exact.Cut.solve b).isNone &&
+    b.lower == 14 && b.cost == 15 && b.cost == (Exact.DP.solve ds xs).cost &&
+    a.cost == 15 && a.work == 0 && Exact.Adaptive.steps a.stats == 0
+
+#guard [List.range 24,(List.range 64).map (fun i => (32 + 7*i) % 64)].all fun order =>
+  let ds := pathRoots order
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  a.stats.recovered && a.cost == order.length - 1 + order.length/2 &&
+    a.cost == Exact.problem.cost ds a.order && a.work == 0 && Exact.Adaptive.steps a.stats == 0
+
+-- A matching cannot certify the five-cycle. Its minimum cover has
+-- three vertices. No special cases for particular graph sizes.
+#guard
+  let ds := pathRoots [0,1,2,3,4,0]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  (Exact.Matching.solve ds xs).isNone && a.stats.coverVisits == 18 &&
+    a.stats.subsets == 0 && a.work == 0 && a.cost == 8 &&
+    a.cost == (Exact.DP.solve ds xs).cost && Exact.problem.cost ds a.order == 8
+
+-- No early certificate applies. The second sweep improves a real
+-- incumbent, then finishes proving that no other order costs less.
+#guard
+  let ds := [[1,8],[0,3,5,7,8,9],[0,1,2,4,5,6,7,9],[0,1,2,4,5,6,7]].map conjunction
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  let s := Exact.Sparse.run ds xs (Exact.Adaptive.capacity xs.length (Exact.count ds))
+  let b := Exact.Cut.scan ds xs s
+  b.lower == 12 && b.cost == 14 && a.cost == 13 && a.stats.replay == 252 &&
+    a.stats.expanded == 14 && a.work == 0 && a.cost == Exact.problem.cost ds a.order &&
+    a.cost == (Exact.DP.solve ds xs).cost
+
+private def ring (n : Nat) (disjunction : Bool) :=
+  (List.range n).map fun i =>
+    (([i,(i+1)%n,(i+2)%n] : List Nat).mergeSort).foldr
+      (fun j d => if disjunction then mk (j,none) d (.leaf true)
+                  else mk (j,none) (.leaf false) d) (.leaf (!disjunction))
+
+-- The eleven-test ring has eleven possible savings. The checked
+-- conflicts cap simultaneous savings at three. Four grandchildren
+-- are also necessary. Compare with the full dynamic program and
+-- exercise the prefix route independently of the structural pass.
+#guard
+  let ds := ring 11 true
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  let b := Exact.Adaptive.prefixes ds xs
+  let ps := Exact.Sharing.pool ds (Exact.Clash.choices xs)
+  let es := Exact.Sharing.events xs ds ps
+  let gs := Exact.Sharing.groups xs es
+  es.length == 11 && gs.all (·.length == 3) && Exact.Sharing.covers es gs &&
+    Exact.Sharing.exclusive xs ds gs && !Exact.Sharing.covers es gs.tail &&
+    (Exact.Sharing.solve ds xs).isSome && a.cost == 23 && a.work == 0 &&
+    a.stats.recovered && Exact.Adaptive.steps a.stats == 0 && !a.stats.assignments &&
+    a.cost == Exact.problem.cost ds a.order && a.cost == (Exact.DP.solve ds xs).cost &&
+    b.stats.subsets == 1382 && b.stats.cutVisits == 462 && b.stats.replay == 462 &&
+    b.stats.expanded == 0 && !b.stats.assignments && b.answer.any (·.cost == 23)
+
+#guard [(5,true),(6,false),(7,true),(12,true),(13,false),(21,true)].all fun (n,b) =>
+  let ds := ring n b
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  a.cost == 2*n + (if n%3 == 0 then 0 else 1) && a.cost == Exact.problem.cost ds a.order &&
+    a.stats.recovered && a.work == 0 && Exact.Adaptive.steps a.stats == 0
+
+-- Four disjoint triples, with a three-way XOR in each triple. A
+-- matching can charge only four extra nodes. Cliques force eight.
+#guard
+  let ds := [(List.range 4).foldr (fun j t =>
+    let i := 3*j
+    let p := mk (i+2,none) t (.leaf true)
+    let q := mk (i+2,none) (.leaf true) t
+    mk (i,none) (mk (i+1,none) p q) (mk (i+1,none) q p)) (.leaf false)]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  (Exact.Disjoint.plan (Exact.Disjoint.paired ds xs) xs).bonus == 8 &&
+    a.cost == 20 && a.cost == Exact.problem.cost ds a.order &&
+    a.work == 0 && Exact.Adaptive.steps a.stats == 0
+
+-- With the final disjunction ¬x6 ∨ x7 ∨ x8, neither constant mask
+-- exposes the XORs. The guided assignment and the independent
+-- exhaustive assignment search both certify the same minimum.
+#guard
+  let tail := mk (6,none) (.leaf true) (mk (7,none) (mk (8,none) (.leaf false) (.leaf true)) (.leaf true))
+  let ds := [(List.range 3).foldr (fun i t =>
+    mk (2*i,none) (mk (2*i+1,none) t (.leaf true)) (mk (2*i+1,none) (.leaf true) t)) tail]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  let b := Exact.Adaptive.prefixes ds xs
+  (Exact.Disjoint.solve ds xs).isNone && (Exact.Assignments.solve ds xs).any (·.cost == 12) &&
+    (Exact.Blocks.solve ds xs).isSome && !a.stats.assignments && Exact.Adaptive.steps a.stats == 0 &&
+    b.stats.expanded == 48 && b.answer.any (·.cost == 12) &&
+    a.stats.recovered && a.work == 0 && a.cost == 12 && a.cost == (Exact.DP.solve ds xs).cost
+
+private def majorities (n k : Nat) (negative : Bool) :=
+  let tail := (List.range (n-3*k)).foldr (fun j t =>
+    if negative && j == 0 then mk (3*k+j,none) (.leaf true) t
+    else mk (3*k+j,none) t (.leaf true)) (.leaf false)
+  [(List.range k).foldr (fun j t =>
+    let i := 3*j
+    let z := mk (i+2,none) t (.leaf true)
+    mk (i,none) (mk (i+1,none) t z) (mk (i+1,none) z (.leaf true))) tail]
+
+-- The original disjunction, a final triple with no tail, a negated
+-- literal, and a support larger than one machine word.
+#guard [(12,3,false),(18,6,false),(10,2,true),(66,21,false)].all fun (n,k,neg) =>
+  let ds := majorities n k neg
+  let xs := Exact.support ds
+  let groups := Exact.Blocks.segments ds xs
+  let a := Exact.Adaptive.solve ds xs
+  xs.length == n && (groups.take k).all (·.length == 3) &&
+    Exact.Blocks.bound xs (groups.map (Exact.Blocks.measure ds xs)) == n+k &&
+    a.cost == n+k && a.cost == Exact.problem.cost ds a.order &&
+    a.stats.recovered && a.work == 0 && Exact.Adaptive.steps a.stats == 0
+
+-- Splitting a forest must not send a large certified component
+-- back to balanced search. Try both input root orders.
+#guard [0,1].all fun offset =>
+  let block := majorities 12 3 false
+  let other := mk (12,none) (.leaf false) (.leaf true)
+  let ds := if offset == 0 then other :: block else block ++ [other]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  !Exact.Adaptive.connected ds xs && a.largest == 12 && a.cost == 16 &&
+    a.cost == Exact.problem.cost ds a.order && a.work == 1
+
+-- An independent earlier test also preserves the right component.
+#guard
+  let d := ((List.range 10).foldr (fun i (p : BDD × BDD) =>
+    (mk (i+1,none) p.1 p.2,mk (i+1,none) p.2 p.1)) (.leaf false,.leaf true)).1
+  let ds := [conjunction [0],d]
+  let a := Exact.Adaptive.solve ds (Exact.support ds)
+  a.largest == 10 && a.work == 1 && a.cost == 20 && a.cost == Exact.problem.cost ds a.order
+
+-- Repeating a projection must never double-charge the same decision.
+#guard
+  let ds := majorities 12 3 false
+  let xs := Exact.support ds
+  let p := Exact.Blocks.measure ds xs (xs.take 3)
+  p.bonus == 1 && Exact.Blocks.bound xs [p,p] == 13 &&
+    (Exact.Blocks.verify ds xs [p.vars,p.vars]).isNone
+
+-- Swapping roots is allowed. Losing a root is not.
+#guard
+  let x := conjunction [0]
+  let y := conjunction [1]
+  Exact.Exchange.check [x,y] (0,none) (1,none) &&
+    !Exact.Exchange.check [x] (0,none) (1,none) &&
+    (Exact.Closed.solve [x,y,conjunction [0,1]] [(0,none),(1,none)]).any (·.cost == 3) &&
+    (Exact.Closed.solve [conjunction [0,2],conjunction [1,2]]
+      [(0,none),(1,none),(2,none)]).any (·.cost == 3)
+
+-- Both forests have six tests, five roots and ten input nodes.
+-- Adding two decisions suffices for the first. The second needs three.
+#guard [([[0,1],[0,2],[1,3],[1,4],[0,5]],7),([[0,1],[1,2],[2,3],[3,4],[4,5]],8)].all
+    fun (edges,price) =>
+  let ds := edges.map conjunction
+  let xs := Exact.support ds
+  let (a,visits) := Exact.Extras.solve ds xs
+  let deeper := Exact.Extras.run ds xs 3
+  Exact.Extras.level xs.length xs.length == 2 && visits > 1 && visits ≤ 2^xs.length &&
+    (Exact.DP.solve ds xs).cost == price && deeper.cost == price &&
+    Exact.problem.cost ds deeper.order == price &&
+    (if price == 7 then a.any fun t => t.cost == 7 && Exact.problem.cost ds t.order == 7
+     else a.isNone)
+
+-- The standard threshold fills the sparse table. Two levels of
+-- lookahead and reusable suffix bounds prove the incumbent is optimal.
+#guard
+  let ds := Exact.Weighted.forest
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  let s := Exact.Sparse.run ds xs (Exact.Adaptive.capacity xs.length (Exact.count ds))
+  let cut := Exact.Cut.scan ds xs s
+  let t := (Exact.Finish.start ds xs s cut).dfs
+  let stopped := Exact.Refine.search ds 0 (xs.length+1) [] xs {best := cut.toChoice}
+  xs == Exact.Weighted.tests && Exact.count ds == 24 && s.overflow && s.blocked == 4 &&
+    a.stats.recovered && !a.stats.complete && !a.stats.assignments && a.stats.extras == 0 &&
+    a.stats.subsets == 316 && a.stats.repairs == 250 && a.stats.cutVisits == 210 &&
+    cut.lower == 11 && cut.cost == 19 && a.stats.replay == 210 && a.stats.expanded == 104 &&
+    !t.failed && t.checks == 747 && t.saved.size == 101 && stopped.failed && stopped.saved.isEmpty &&
+    a.work == 0 && a.cost == 19 && a.cost == (Exact.DP.solve ds xs).cost &&
+    a.order.isPerm xs && Exact.problem.cost ds a.order == a.cost
+
+-- Two tests at each weight, with the first test in each pair negated.
+-- There are no interchangeable pairs to prune.
+private def alternating (t : Nat) : List Nat → BDD
+  | [] => .leaf (t == 0)
+  | i :: is =>
+    if t == 0 then .leaf true else
+      let lo := alternating t is
+      let hi := alternating (t-(1+i/2)) is
+      if i%2 == 0 then mk (i,none) hi lo else mk (i,none) lo hi
+
+#guard
+  let ds := [alternating 5 (List.range 10)]
+  let xs := Exact.support ds
+  let a := Exact.Adaptive.solve ds xs
+  (Exact.Refine.representatives ds xs).length == 10 && a.stats.recovered &&
+    a.stats.expanded == 84 && a.work == 0 && a.cost == 17 &&
+    a.cost == (Exact.DP.solve ds xs).cost && a.cost == Exact.problem.cost ds a.order
+
+private def signedRamp (t : Nat) : List Nat → BDD
+  | [] => .leaf (t == 0)
+  | i :: is =>
+    if t == 0 then .leaf true else
+      let lo := signedRamp t is
+      let hi := signedRamp (t - max 1 i) is
+      if i%2 == 0 then mk (i,none) hi lo else mk (i,none) lo hi
+
+-- The insufficient layer peaks one key short. The partial table must
+-- never certify the incumbent. A complete pass improves it by one.
+#guard
+  let ds := [signedRamp 7 (List.range 8)]
+  let xs := Exact.support ds
+  let m := Exact.count ds
+  let b : Exact.Cut.Report := ⟨⟨xs,m,0⟩,0⟩
+  let cut := Exact.Bellman.run ds xs m 137
+  let full := Exact.Bellman.run ds xs m 138
+  let stalled : Exact.Refine.Report := ⟨none,2^xs.length⟩
+  let out := Exact.Adaptive.rescue ds xs b stalled full
+  m == 17 && cut.overflow && cut.visits == 92 && cut.peak ≤ 137 &&
+    (Exact.Bellman.answer ds xs b.toChoice cut).isNone &&
+    !full.overflow && full.visits == 255 && full.peak == 138 &&
+    (Exact.Adaptive.roll ds xs b ⟨out,0⟩).visits == 0 &&
+    out.any fun r => r.order.isPerm xs && r.cost == 16 && r.work == 0 &&
+      Exact.problem.cost ds r.order == r.cost && r.cost == (Exact.DP.solve ds xs).cost
+
+-- A full suffix table keeps existing entries. A failed branch
+-- cannot strengthen its bound. A completed one can update it.
+#guard
+  let key : List Var := [(0,none),(1,none)]
+  let t := Exact.Suffix.save {} 1 key 12 9 false
+  let u := Exact.Suffix.save t 1 [(1,none)] 11 10 false
+  let v := Exact.Suffix.save u 1 key 12 7 true
+  let w := Exact.Suffix.save v 1 key 12 8 false
+  w.size == 1 && Exact.Suffix.bound v key == 3 && Exact.Suffix.bound w key == 4 &&
+    Exact.Suffix.bound w [(1,none)] == 0
 
 end SubsetTests
 
@@ -724,7 +1300,7 @@ private def automaticOrder (src : String) (initial best largest : Nat) : Except 
   return p.order.length == 8 && before == initial && f.cost == before && width == largest &&
     p.table.nodeCount == best && best == whole.cost && p.safe &&
     work ≤ 2^(max 8 (2 * width)) && peak ≤ 10 * (3 * (roots + before)) &&
-    (if largest == 8 then stats.complete && stats.subsets == 256 && stats.repairs == 212 &&
+    (if largest == 8 then stats.complete && stats.subsets == 256 && stats.repairs == 189 &&
         work == 0 && peak == 0 && whole.work == 4025
      else stats.subsets == 0 && !stats.complete && work < whole.work && peak < whole.peak)
 

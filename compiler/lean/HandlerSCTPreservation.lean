@@ -134,7 +134,13 @@ theorem ordering_world {r} (found : ordering sol = some r) :
     (r.val.largest ≤ n/2 → r.val.work ≤ 2^n) ∧
     (∀ d, r.val.largest ≤ n/2 + d → r.val.work ≤ 4^d * 2^n) ∧
     r.val.subsets ≤ 2^n ∧ r.val.repairs ≤ n * (r.val.before + 1) ∧
-    (r.val.sparse = true → r.val.work = 0 ∧ r.val.subsets + r.val.work ≤ 2^n) ∧
+    r.val.cutVisits ≤ 2^n ∧
+    r.val.extras ≤ 2^n ∧
+    r.val.rolling ≤ 2^n ∧ r.val.layerPeak ≤ n * (n * (r.val.before + 1)) ∧
+    r.val.attemptSteps ≤ 10 * 2^n ∧
+    r.val.attemptSteps + r.val.assignmentBudget ≤ (10+n*(n-1)) * 2^n ∧
+    r.val.projectPeak ≤ (n+2) * (3 * (r.val.rootCount + r.val.rootCount * r.val.before)) ∧
+    ((r.val.sparse || r.val.recovered) = true → r.val.work = 0) ∧
     r.val.peak ≤ (n+2) * (3 * (r.val.rootCount + r.val.before)) ∧
     ∀ input, ∃ strategy, automatic sol.family input = some strategy ∧
       ∀ w : HostEffects.World,
@@ -143,8 +149,8 @@ theorem ordering_world {r} (found : ordering sol = some r) :
           ∃ k, ∀ d ≥ k,
             report HostEffects.handle (sol.family.source input d) w = t ∧
             report HostEffects.handle (execute 0 (sol.family.program input d)) w = t := by
-  obtain ⟨_,peak,_,two,slack,subsets,repairs,fast⟩ := ordering_bound sol found
-  refine ⟨two,slack,subsets,repairs,fast,peak,?_⟩
+  obtain ⟨_,peak,_,two,slack,subsets,repairs,cut,extras,rolling,layerPeak,steps,combined,project,fast⟩ := ordering_bound sol found
+  refine ⟨two,slack,subsets,repairs,cut,extras,rolling,layerPeak,steps,combined,project,fast,peak,?_⟩
   unfold ordering at found
   split at found
   · rename_i accepted

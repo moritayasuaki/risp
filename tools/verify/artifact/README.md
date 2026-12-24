@@ -439,7 +439,9 @@ the frontier search, antichains, cubes and ROBDDs with fixed, dynamic
 and exact ordering.
 
 ```sh
-lake build handlerCheck HandlerSCTExample HandlerSCTFamily HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved HandlerSCTPreservation
+lake build handlerCheck HandlerSCTExample HandlerSCTFamily HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved HandlerSCTPreservation \
+  HandlerSCTWeighted HandlerSCTBarrier HandlerSCTProbe HandlerSCTOrderOracle HandlerSCTSingleCompose \
+  HandlerSCTSingleBound HandlerSCTSelectEncoding HandlerSCTSelectWork
 lake env lean tools/verify/artifact/HandlerSCTTests.lean
 ```
 
@@ -642,7 +644,7 @@ target/debug/risp emit "$src" > target/optimal-sct.rs
 variables 8
 nodes 27 -> 9
 roots 4 largest-component 8
-sparse complete subsets 256 repairs 212
+sparse complete subsets 256 repairs 189
 balanced work 0 peak-roots 0
 order [0:weak(0), 1:weak(1), 2:none, 0:weak(1), 0:strict(1), 1:strict(0), 0:strict(0), 1:strict(1)]
 verified
@@ -657,21 +659,49 @@ The final closure had 27 distinct decisions after dynamic ordering.
 Nine suffice across all roots in the best order. The final search reports
 four distinct input roots, including the default false terminal.
 
-Here the sparse pass visited 256 subsets. It stored 212 orders that
-improved the original order on their subsets. Its budget was
-`8 × (27 + 1) = 224` entries. A complete pass proves the optimum
-without any balanced search. Each subset can require several prefix
-evaluations. Compare `subsets` and `work` separately.
+The sparse pass visited 256 subsets and stored 189 orders within a
+budget of `8 × (27 + 1) = 224` entries. The other subsets inherit an
+order. For instance, if the table saves `[y,x]` for `[x,y]`, it can
+produce `[y,x,z]` for `[x,y,z]` without another entry. Each subset
+can require several prefix evaluations. Compare `subsets` and `work`
+separately.
 
 - `sparse complete` means the prefix table sufficed.
-- `sparse overflow` means the checker discarded the partial answer and
-  recomputed the optimum by balanced search.
-- `sparse skipped` means the support split into independent groups or
-  the original order already attained the lower bound.
-- `balanced work` counts recursive calls and completed midpoint trials.
-  `peak-roots` counts root references held by simultaneous balanced search
-  frames. Zero here says nothing about sparse storage. Both counters
-  exclude component detection, temporary splits and translation maps.
+- `sparse recovered` means a lower bound or another bounded search
+  certified the optimum after the table filled.
+- `cut-visits` counts additional subsets visited at the first incomplete
+  level. The checker reconstructs a cheapest prefix from smaller subsets
+  and tries each possible next test. If the bounds still differ,
+  `replay` counts subsets revisited at that level and `expanded` counts
+  depth-first expansions across all suffixes.
+- `rolling subsets` counts nonempty subsets processed with two adjacent
+  layers when the depth-first search runs out of expansions.
+  `peak-layer-key-refs` counts tests in the keys of the largest layer.
+  An entry for six tests costs six key references and six more in the
+  saved order. If a layer overflows, the checker discards its answer.
+- `sparse overflow` means the bounded passes were inconclusive. The
+  unrestricted balanced search then computed the optimum.
+- `sparse skipped` means the support split into independent groups,
+  the original order was already tight, or an earlier check succeeded.
+- `structural certificate verified` means the order met a lower bound
+  before subset enumeration. The checker can use the roots alone,
+  forced children, projected blocks or cliques of conflicting tests. `cover subsets` counts subsets examined by the
+  vertex cover solver for positive two-test conjunctions.
+- `assignment leaf budget` appears when the rolling table overflowed
+  and the checker tried different assignments to the other
+  tests for each pair. This conservative upper bound allows every
+  assignment even if a pair already has a witness.
+- `missing-decision visits` counts forests explored when the checker
+  tries adding forced decisions to the roots. It visits at most `2^n`
+  forests. A zero count is omitted.
+- `projection work` counts calls and midpoint trials on a smaller
+  diagram obtained by fixing some tests. Its `peak-roots` measures
+  simultaneous root references for that search.
+- `balanced work` counts recursive calls and completed midpoint trials
+  of the unrestricted solver. Its `peak-roots` counts root references
+  held by simultaneous search frames. Both counters exclude the
+  projection, sparse storage, component detection, temporary splits
+  and translation maps.
 
 `largest-component` counts the most tests that must be considered
 together. Two tests are connected if they occur in a common root, or
@@ -684,7 +714,7 @@ variables 8
 nodes 11 -> 8
 roots 5 largest-component 5
 sparse skipped subsets 0 repairs 0
-balanced work 45 peak-roots 27
+balanced work 33 peak-roots 27
 ```
 
 The previous whole-table search took 1,017 work units and retained up to
@@ -713,7 +743,183 @@ across its search frames. A 64-test conjunction takes one solver call
 because the existing order already meets the lower bound. With 64 independent
 XOR pairs the solver orders 128 tests in 448 work units. A regression
 adds a bridging root between two groups to check that the solver keeps
-all connected tests together.
+all connected tests together. The overflow tests include a 32-test
+input with a zero-entry budget that stops at subset 34. With the normal
+budget, the tests also exercise prefix recovery in isolation. For
+`looseCalls`, the two-test bound is eleven and another 126 visits
+at level four certify twelve. For `smallGap`, the lower bound is
+thirteen and the best trial costs fourteen. After removing equivalent choices,
+two-step lookahead proves fourteen optimal with 31 price checks and
+zero further expansions.
+
+The normal search solves `smallGap` earlier. Fixing four common tests
+to true leaves five tests whose optimum is ten. Restoring the four
+tests costs one node each. The resulting fourteen nodes attain the
+lower bound. The counters for this nine-test case are
+
+```text
+sparse skipped subsets 0 repairs 0
+projection work 223 peak-roots 37
+balanced work 0 peak-roots 0
+```
+
+With twenty common tests the same projected search proves a minimum
+of thirty. On a 64-test path of pairwise conjunctions, matching proves
+a minimum of 95 without visiting subsets.
+
+On the eleven-test ring, each root is the disjunction of three
+consecutive tests. The structural certificate proves 23 decisions.
+They consist of eleven roots, eight distinct children and four
+grandchildren. Independently, two-step lookahead lets the prefix
+search finish in 462 price checks without expanding a suffix. The regression
+compares both routes with the full dynamic program.
+
+The twelve-test example joins three disjoint majorities of three
+tests and three individual tests with OR. Setting all other tests
+to false exposes a majority. Each majority needs four decisions even
+when an order interleaves the groups. The checker certifies the minimum
+of `3 × 4 + 3 = 15` before visiting any subset. The same proof handles
+21 majorities plus three individual tests, with 87 decisions.
+With an unrelated singleton root, the original twelve-test component
+still gets its own certificate. Only the singleton uses a balanced
+solver call, and the forest costs 16.
+
+A projection can use different values for the other tests. For three
+XOR pairs joined by OR with `¬x6 ∨ x7 ∨ x8`, the checker sets the last
+three tests to true, false and false. The block check certifies twelve
+decisions. The separate exhaustive assignment test agrees.
+
+For the weighted threshold `x₁ + 2x₂ + … + 10x₁₀ ≥ 9`, the checker
+reduces 24 decisions to 19. It looks two tests ahead and saves lower
+bounds for the remaining tests when a branch completes. The solver
+uses 104 expansions, saves 101 bounds and needs no unrestricted calls.
+The [Lean proof](../../../compiler/lean/HandlerSCTWeighted.lean) covers
+all permutations, including orders with a heavy test first.
+
+Run the optimizer on this example from the repository root.
+
+```sh
+lake build HandlerSCTWeighted
+lake env lean --stdin <<'LEAN'
+import HandlerSCTWeighted
+open Risp.HandlerGroup.SizeChange.ROBDD.Exact
+#eval
+  let a := Adaptive.solve Weighted.forest Weighted.tests
+  (a.cost, a.order.map (fun v => v.1+1), a.stats.expanded, a.work)
+LEAN
+```
+
+The result lists the minimum, one-based test order, expansions and
+unrestricted work.
+
+```text
+(19, [4, 5, 3, 1, 2, 6, 7, 8, 9, 10], 104, 0)
+```
+
+For the larger threshold `x₁ + 2x₂ + … + 12x₁₂ ≥ 12`, the depth-first
+search exhausts its budget. The [two-layer search](../../../compiler/lean/HandlerSCTBellman.lean)
+then certifies 35 decisions with 4,095 subset visits and a peak of
+4,350 key references per layer. The same family with 13 tests and
+threshold 13 still needs unrestricted search. Its peak of 8,784 leaves
+room for four more references, but the next key needs six.
+
+Before unrestricted search, the counters total at most `10 × 2^n` units
+plus at most `n(n−1) × 2^n` assignment leaves. Each unit can take
+polynomial time. The general upper bound remains `4^n` calls and trials.
+
+**Reproduce the worst-case family**
+
+A small disconnected table illustrates why a larger rolling table
+alone cannot solve the general problem. Its last test is independent.
+The other tests share two conjunctions with opposite signs. A third
+root singles out the first test. The solver skips both subset passes
+and the component needs balanced search.
+
+```sh
+lake build HandlerSCTBarrier
+lake env lean --stdin <<'LEAN'
+import HandlerSCTBarrier
+open Risp.HandlerGroup.SizeChange.ROBDD.Exact
+#eval
+  let t := Barrier.family 8
+  let a := search t
+  ((variables t).length, t.nodeCount, a.cost, a.stats.rolling, a.work)
+LEAN
+```
+
+The result `(9, 18, 17, 0, 12504)` gives the total test count, input and
+optimal node counts, rolling visits and balanced work. The [regression
+test](HandlerSCTTests.lean) also checks the rebuilt table and compares
+the minimum with full dynamic programming.
+
+| Tests | Input nodes | Optimal nodes | Balanced calls and split trials |
+| ---: | ---: | ---: | ---: |
+| 9 | 18 | 17 | 12,504 |
+| 10 | 20 | 19 | 53,747 |
+| 11 | 22 | 21 | 176,177 |
+| 12 | 24 | 23 | 669,251 |
+| 13 | 26 | 25 | 2,063,357 |
+| 14 | 28 | 27 | 8,836,137 |
+
+[Lean proves the asymptotic limit](../../../compiler/lean/HandlerSCTBarrier.lean)
+of this optimizer on arbitrary shared ROBDDs. For any fixed rational
+base below four, some members exceed that base raised to the number
+of tests times any fixed polynomial. The [proof guide](../../../spec/verification.md#optimal-variable-ordering)
+explains the scope of this result.
+
+**Reproduce the root-array lower bound**
+
+The five-test example changes just one of six roots. Both replacements
+use the same eight decision nodes and have optimum seven. An order
+solving one costs eight on the other.
+
+```sh
+lake build HandlerSCTProbe HandlerSCTOrderOracle
+lake env lean --stdin <<'LEAN'
+import HandlerSCTProbe
+open Risp.HandlerGroup.SizeChange.ROBDD.Exact
+#eval
+  let ds := Probe.base 0
+  let xs := Probe.variables 0
+  let a := Probe.change 0 0 false
+  let b := Probe.change 0 0 true
+  let p := Space.solve a xs
+  let q := Space.solve b xs
+  (xs.length,ds.length,count ds,p.cost,q.cost,problem.cost a q.order,problem.cost b p.order)
+LEAN
+```
+
+Expected output is `(5, 6, 8, 7, 7, 8, 8)`. The [regression test](HandlerSCTTests.lean)
+also compares the node sets and checks prefix-budget recovery using
+all six permutations of the three fixed tests.
+
+[The reader proof](../../../compiler/lean/HandlerSCTProbe.lean) covers
+arbitrary adaptive strategies on unindexed root arrays. At `n = k+5`
+tests it forces `4^k` reads for an exact order or `4^k/3` in expectation
+with per-input error at most one third and finite uniform randomness.
+The array itself has `2·4^k+4` entries. [The proof guide](../../../spec/verification.md#optimal-variable-ordering)
+explains why this leaves the running time with polynomial input-size
+factors unresolved. [The decision reduction](../../../compiler/lean/HandlerSCTOrderOracle.lean)
+counts queries and verifies witnesses. It does not change the runtime optimizer.
+
+**Single-root lower bounds**
+
+```sh
+lake build HandlerSCT HandlerSCTWeighted HandlerSCTBarrier HandlerSCTProbe HandlerSCTOrderOracle \
+  HandlerSCTSingleCompose HandlerSCTSingleBound HandlerSCTSelectEncoding HandlerSCTSelectWork \
+  HandlerGroupRead HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved
+lake env lean tools/verify/artifact/HandlerSCTTests.lean
+```
+
+[The argument and its hypotheses](../../../spec/single-root-ordering.md)
+cover one compact root. The tests check clause costs against the reduced
+diagrams, try all 120 interleavings of a tagged example and check the
+MaxCut graph built for a formula containing an empty clause. They also
+check all 32 inputs to a small selector, a round trip through the shared
+DAG format, the marking step and a generated tag bank. The asymptotic
+proof establishes compactness and recovers SAT from every optimum.
+The time theorem assumes SETH and a polynomial-time stack program
+for constructing the graph. The production optimizer is unchanged.
 
 Ordinary `terminates` and `trace` runs try uniform and lexicographic
 proofs first. Inside size-change analysis, each safety check uses exact

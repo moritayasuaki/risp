@@ -1,35 +1,44 @@
 import HandlerSCTComponents
 import HandlerSCTPolynomial
+import HandlerSCTStructural
 
 /-!
-Minimize each independent set of roots in turn. The existing balanced
-search runs on one component at a time, with its own original cost as
-the ceiling. The result keeps no residuals or memo table between calls.
+Minimize each independent set of roots in turn. Proper components
+get their own structural check before starting a balanced search.
+The whole forest has already had that opportunity in Adaptive.
 -/
 namespace Risp.HandlerGroup.SizeChange.ROBDD.Exact.Independent
 
 structure Result extends Space.Result where
-  /-- Maximum number of variables sent to a single balanced search. -/
+  /-- Maximum number of tests in one component, including certified components. -/
   largest : Nat
   deriving Repr
 
-def single (ds : List BDD) (xs : List Var) : Result :=
-  ⟨Space.solve ds xs,xs.length⟩
+/-- Only retry certificates after splitting. One or two variables
+already have constant balanced work. -/
+def certificate (child : Bool) (ds : List BDD) (xs : List Var) :=
+  if child && 3 ≤ xs.length && xs.length < count ds then Adaptive.shortcut ds xs else none
+
+def single (child : Bool) (ds : List BDD) (xs : List Var) : Result :=
+  let choice := match certificate child ds xs with
+    | some a => Space.Result.mk a.order a.cost 0 0
+    | none => Space.solve ds xs
+  ⟨choice,xs.length⟩
 
 def join (a b : Result) : Result :=
   ⟨⟨a.order ++ b.order,a.cost + b.cost,a.work + b.work,max a.peak b.peak⟩,
     max a.largest b.largest⟩
 
-def run : Nat → List BDD → List Var → Result
-  | 0, ds, xs => single ds xs
-  | n+1, ds, xs =>
+def run : Bool → Nat → List BDD → List Var → Result
+  | child, 0, ds, xs => single child ds xs
+  | child, n+1, ds, xs =>
     let part := partition ds xs
     let l := xs.filter part.pick
     let r := xs.filter (fun v => !part.pick v)
-    if l.length = 0 ∨ r.length = 0 then single ds xs
-    else join (single part.left l) (run n part.right r)
+    if l.length = 0 ∨ r.length = 0 then single child ds xs
+    else join (single true part.left l) (run true n part.right r)
 
-def solve (ds : List BDD) (xs : List Var) := run xs.length ds xs
+def solve (ds : List BDD) (xs : List Var) := run false xs.length ds xs
 
 variable {ds as bs : List BDD} {p : Var → Bool} {xs : List Var} {a b : Result}
 
@@ -57,23 +66,41 @@ theorem Split.optimal (s : Split ds as bs p)
     rw [s.cost]
     exact Nat.add_le_add (left.2.2 _ (perm.filter _)) (right.2.2 _ (perm.filter _))
 
-theorem run_optimal (n : Nat) (h : Live ds xs) (sorted : xs.Pairwise Before) :
-    Optimal ds xs (run n ds xs) := by
-  induction n generalizing ds xs with
-  | zero => exact Space.optimal h sorted
+theorem single_optimal (child : Bool) (h : Live ds xs) (sorted : xs.Pairwise Before) :
+    Optimal ds xs (single child ds xs) := by
+  simp only [single,certificate]
+  split
+  · rename_i a hit
+    split at hit
+    · obtain ⟨p,eq,best,_⟩ := Adaptive.shortcut_optimal h sorted hit
+      exact ⟨p,eq,best⟩
+    · contradiction
+  · exact Space.optimal h sorted
+
+theorem certified_component (len : 3 ≤ xs.length) (room : xs.length < count ds)
+    (hit : (Adaptive.shortcut ds xs).isSome = true) :
+    (single true ds xs).work = 0 := by
+  obtain ⟨a,found⟩ := Option.isSome_iff_exists.mp hit
+  simp [single,certificate,len,room,found]
+
+theorem run_optimal (child : Bool) (n : Nat) (h : Live ds xs) (sorted : xs.Pairwise Before) :
+    Optimal ds xs (run child n ds xs) := by
+  induction n generalizing ds xs child with
+  | zero => exact single_optimal child h sorted
   | succ n ih =>
     rw [run]
     split
-    · exact Space.optimal h sorted
+    · exact single_optimal child h sorted
     · have s := partition_ok h
       obtain ⟨l,r⟩ := s.live h
-      exact s.optimal (Space.optimal l (sorted.filter _)) (ih r (sorted.filter _))
+      exact s.optimal (single_optimal true l (sorted.filter _)) (ih true r (sorted.filter _))
 
 theorem optimal (h : Live ds xs) (sorted : xs.Pairwise Before) :
     let a := solve ds xs
     a.order.Perm xs ∧ a.cost = problem.cost ds a.order ∧
       ∀ ys, ys.Perm xs → a.cost ≤ problem.cost ds ys :=
-  run_optimal xs.length h sorted
+  run_optimal false xs.length h sorted
 
+#print axioms certified_component
 #print axioms optimal
 end Risp.HandlerGroup.SizeChange.ROBDD.Exact.Independent

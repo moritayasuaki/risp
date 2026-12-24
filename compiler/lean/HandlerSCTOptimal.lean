@@ -4,9 +4,9 @@ import HandlerSCTMemo
 import HandlerSCTAdaptive
 
 /-!
-Optimal ordering of a shared table. Use sparse prefix orders on connected
-inputs and independent balanced searches as a fallback. Translate the
-winning order one layer at a time.
+Optimal ordering of a shared table. On connected inputs try sparse
+prefix orders, then a lower bound certificate on overflow. Use balanced
+search for unresolved cases. Translate the winner one layer at a time.
 -/
 namespace Risp.HandlerGroup.SizeChange.ROBDD.Exact
 
@@ -101,7 +101,7 @@ def search (t : Table) :=
 theorem search_bound (h : ∀ k, Reduced (t.root k)) :
     Adaptive.Bounds (search t) (variables t).length (roots t).length t.nodeCount := by
   rw [← count_roots]
-  exact Adaptive.bounds (live h)
+  exact Adaptive.bounds (live h) (support_sorted _)
 
 theorem best {t : Table} (h : ∀ k, Reduced (t.root k)) :
     Live (roots t) (search t).order :=

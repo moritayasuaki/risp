@@ -1,6 +1,6 @@
 name = "risp"
 version = "0.1.0"
-defaultTargets = ["EditorSafety", "TypeSoundness", "SoundScalar", "SoundExample", "EffectHandlers", "DeepHandlers", "ContUse", "ContinuationIO", "ContinuationForward", "ContinuationPoly", "ContLinearity", "ContFront", "HandlerArtifact", "HandlerExtension", "HandlerCounts", "HandlerCallbacks", "HandlerRoundTrip", "HandlerRecursion", "HandlerComposition", "HandlerRanking", "HandlerNestedSyntax", "HandlerNested", "HandlerGroupSyntax", "HandlerGroupRead", "HandlerGroupRender", "HandlerGroupCalls", "HandlerGroupFlow", "HandlerGroupRows", "HandlerGroupSemantics", "HandlerCompression", "HandlerLinearBound", "HandlerPairCompress", "HandlerCompressionSize", "HandlerBlockPop", "HandlerEnumeration", "HandlerSectionSize", "HandlerThreshold", "HandlerSections", "HandlerRuns", "HandlerRunDecode", "HandlerBlockStep", "HandlerPairStep", "HandlerRecompress", "HandlerSmallModel", "HandlerEquations", "HandlerStringReduction", "HandlerStringWord", "HandlerStringBalance", "HandlerStringPowers", "HandlerStringRotation", "HandlerStringSearch", "HandlerQuickSat", "HandlerStringTerms", "HandlerStringRelation", "HandlerStringInspect", "HandlerStringFlow", "HandlerStringValues", "HandlerStringActions", "HandlerStringEval", "HandlerGroupValidation", "HandlerValidation", "HandlerTree", "HandlerWellFounded", "HandlerWFCore", "HandlerDynamic", "HandlerInputFacts", "HandlerTuple", "HandlerInputRank", "HandlerInputEdges", "HandlerInputSound", "HandlerRamsey", "HandlerSCTGraph", "HandlerSCTClosure", "HandlerSCTOrder", "HandlerSCTCycles", "HandlerSCTFrontier", "HandlerSCTWork", "HandlerSCTSubsumption", "HandlerSCTMinima", "HandlerSCTAntichain", "HandlerSCTDiagram", "HandlerSCTSymbolicTest", "HandlerSCTUnion", "HandlerSCTCoverage", "HandlerSCTSymbolicSub", "HandlerSCTSymbolicFamily", "HandlerSCTSymbolic", "HandlerSCTBDD", "HandlerSCTRoots", "HandlerSCTRootBDD", "HandlerSCTApply", "HandlerSCTSubstitute", "HandlerSCTRelation", "HandlerSCTSearch", "HandlerSCTROBDD", "HandlerSCTCorrelated", "HandlerSCTLinear", "HandlerSCTGenerators", "HandlerSCTCount", "HandlerSCTCompression", "HandlerSCTLayout", "HandlerSCTOrderedRoots", "HandlerSCTReorder", "HandlerSCTDynamic", "HandlerSCTSeparated", "HandlerSCTInterleaved", "HandlerSCTSift", "HandlerSCTBranchBound", "HandlerSCTCofactor", "HandlerSCTLevelCount", "HandlerSCTResidual", "HandlerSCTShannon", "HandlerSCTOptimal", "HandlerSCTExact", "HandlerSCTPacked", "HandlerSCTBaseline", "HandlerSCTSubsets", "HandlerSCTPowerset", "HandlerSCTDP", "HandlerSCTDPBound", "HandlerSCTMemo", "HandlerSCTPartition", "HandlerSCTRestrictionSize", "HandlerSCTLayerBuild", "HandlerSCTSegment", "HandlerSCTDivide", "HandlerSCTDivideSound", "HandlerSCTDivideBound", "HandlerSCTDivideTime", "HandlerSCTLimits", "HandlerSCTPolynomial", "HandlerSCTIndependent", "HandlerSCTComponents", "HandlerSCTFour", "HandlerSCTFactor", "HandlerSCTFactorBound", "HandlerSCTCapped", "HandlerSCTLevels", "HandlerSCTPrefix", "HandlerSCTSparse", "HandlerSCTAdaptive", "HandlerSCTSparseSpace", "HandlerSCTFamily", "HandlerSCTPreservation", "HandlerSCT", "HandlerSCTExample", "HandlerInputCheck", "HandlerInputExample", "HandlerIndirectExample", "HandlerLexExample", "HandlerDescent", "HandlerGroupTotal", "HandlerSimulation", "handlerCheck", "ContArtifact", "contCheck", "RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFFileWrite", "LFFileWriteFactory", "LFFileWriteExample", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
+defaultTargets = ["EditorSafety", "TypeSoundness", "SoundScalar", "SoundExample", "EffectHandlers", "DeepHandlers", "ContUse", "ContinuationIO", "ContinuationForward", "ContinuationPoly", "ContLinearity", "ContFront", "HandlerArtifact", "HandlerExtension", "HandlerCounts", "HandlerCallbacks", "HandlerRoundTrip", "HandlerRecursion", "HandlerComposition", "HandlerRanking", "HandlerNestedSyntax", "HandlerNested", "HandlerGroupSyntax", "HandlerGroupRead", "HandlerGroupRender", "HandlerGroupCalls", "HandlerGroupFlow", "HandlerGroupRows", "HandlerGroupSemantics", "HandlerCompression", "HandlerLinearBound", "HandlerPairCompress", "HandlerCompressionSize", "HandlerBlockPop", "HandlerEnumeration", "HandlerSectionSize", "HandlerThreshold", "HandlerSections", "HandlerRuns", "HandlerRunDecode", "HandlerBlockStep", "HandlerPairStep", "HandlerRecompress", "HandlerSmallModel", "HandlerEquations", "HandlerStringReduction", "HandlerStringWord", "HandlerStringBalance", "HandlerStringPowers", "HandlerStringRotation", "HandlerStringSearch", "HandlerQuickSat", "HandlerStringTerms", "HandlerStringRelation", "HandlerStringInspect", "HandlerStringFlow", "HandlerStringValues", "HandlerStringActions", "HandlerStringEval", "HandlerGroupValidation", "HandlerValidation", "HandlerTree", "HandlerWellFounded", "HandlerWFCore", "HandlerDynamic", "HandlerInputFacts", "HandlerTuple", "HandlerInputRank", "HandlerInputEdges", "HandlerInputSound", "HandlerRamsey", "HandlerSCTGraph", "HandlerSCTClosure", "HandlerSCTOrder", "HandlerSCTCycles", "HandlerSCTFrontier", "HandlerSCTWork", "HandlerSCTSubsumption", "HandlerSCTMinima", "HandlerSCTAntichain", "HandlerSCTDiagram", "HandlerSCTSymbolicTest", "HandlerSCTUnion", "HandlerSCTCoverage", "HandlerSCTSymbolicSub", "HandlerSCTSymbolicFamily", "HandlerSCTSymbolic", "HandlerSCTBDD", "HandlerSCTRoots", "HandlerSCTRootBDD", "HandlerSCTApply", "HandlerSCTSubstitute", "HandlerSCTRelation", "HandlerSCTSearch", "HandlerSCTROBDD", "HandlerSCTCorrelated", "HandlerSCTLinear", "HandlerSCTGenerators", "HandlerSCTCount", "HandlerSCTCompression", "HandlerSCTLayout", "HandlerSCTOrderedRoots", "HandlerSCTReorder", "HandlerSCTDynamic", "HandlerSCTSeparated", "HandlerSCTInterleaved", "HandlerSCTSift", "HandlerSCTBranchBound", "HandlerSCTCofactor", "HandlerSCTLevelCount", "HandlerSCTResidual", "HandlerSCTShannon", "HandlerSCTOptimal", "HandlerSCTExact", "HandlerSCTPacked", "HandlerSCTBaseline", "HandlerSCTSubsets", "HandlerSCTPowerset", "HandlerSCTDP", "HandlerSCTDPBound", "HandlerSCTMemo", "HandlerSCTPartition", "HandlerSCTRestrictionSize", "HandlerSCTLayerBuild", "HandlerSCTSegment", "HandlerSCTDivide", "HandlerSCTDivideSound", "HandlerSCTDivideBound", "HandlerSCTDivideTime", "HandlerSCTLimits", "HandlerSCTPolynomial", "HandlerSCTIndependent", "HandlerSCTComponents", "HandlerSCTFour", "HandlerSCTFactor", "HandlerSCTFactorBound", "HandlerSCTCapped", "HandlerSCTLevels", "HandlerSCTPrefix", "HandlerSCTSparse", "HandlerSCTAdaptive", "HandlerSCTSparseSpace", "HandlerSCTInherit", "HandlerSCTRecovery", "HandlerSCTCut", "HandlerSCTCutSpace", "HandlerSCTFallback", "HandlerSCTBarrierDefs", "HandlerSCTBarrierChain", "HandlerSCTBarrierTable", "HandlerSCTBarrierGrowth", "HandlerSCTBarrierBase", "HandlerSCTBarrierSplit", "HandlerSCTBarrierBlocks", "HandlerSCTBarrier", "HandlerSCTProbeGadget", "HandlerSCTProbePool", "HandlerSCTOrderOracle", "HandlerSCTProbeForest", "HandlerSCTProbeSize", "HandlerSCTProbe", "HandlerSCTProbeRandom", "HandlerSCTSingleTarget", "HandlerSCTSingleSAT", "HandlerSCTSingleCut", "HandlerSCTSingleGraph", "HandlerSCTSingleTime", "HandlerSCTSingleBound", "HandlerSCTSelectWork", "HandlerSCTSelectBitsDedup", "HandlerSCTSelectEncoding", "HandlerSCTSelectBitsBoost", "HandlerSCTSelectInstance", "HandlerSCTSelectRoot", "HandlerSCTSelectChoose", "HandlerSCTSelectStore", "HandlerSCTSelectLoad", "HandlerSCTSelectEnable", "HandlerSCTSelectOrder", "HandlerSCTSelectBridge", "HandlerSCTSelectFlag", "HandlerSCTSelectSATBits", "HandlerSCTSelectTagPay", "HandlerSCTSelectTagBank", "HandlerSCTSelectTagPieces", "HandlerSCTSelectTag", "HandlerSCTSelectLayer", "HandlerSCTSelectCode", "HandlerSCTSelectBits", "HandlerSCTSelectTagCore", "HandlerSCTSelectFunction", "HandlerSCTSelectEarly", "HandlerSCTSelectMiddle", "HandlerSCTSelectProject", "HandlerSCTSelectPlace", "HandlerSCTSelectWrap", "HandlerSCTSingleOrder", "HandlerSCTSingleTight", "HandlerSCTSingleGuard", "HandlerSCTSingleCosts", "HandlerSCTSingleCompose", "HandlerSCTSinglePair", "HandlerSCTSinglePivot", "HandlerSCTSingleSpeed", "HandlerSCTBellmanWidth", "HandlerSCTBellmanPick", "HandlerSCTBellmanLevels", "HandlerSCTBellman", "HandlerSCTSuffix", "HandlerSCTLookahead", "HandlerSCTWeighted", "HandlerSCTWitnessTree", "HandlerSCTMajority", "HandlerSCTStructural", "HandlerSCTExtras", "HandlerSCTPaid", "HandlerSCTExchange", "HandlerSCTClosed", "HandlerSCTBlocks", "HandlerSCTSymmetry", "HandlerSCTAdditive", "HandlerSCTAssignments", "HandlerSCTDisjoint", "HandlerSCTSharing", "HandlerSCTClash", "HandlerSCTWitness", "HandlerSCTIncidence", "HandlerSCTFrontierBound", "HandlerSCTFinish", "HandlerSCTProjectOrder", "HandlerSCTRefine", "HandlerSCTCover", "HandlerSCTProjection", "HandlerSCTMatching", "HandlerSCTFamily", "HandlerSCTPreservation", "HandlerSCT", "HandlerSCTExample", "HandlerInputCheck", "HandlerInputExample", "HandlerIndirectExample", "HandlerLexExample", "HandlerDescent", "HandlerGroupTotal", "HandlerSimulation", "handlerCheck", "ContArtifact", "contCheck", "RestrictedIO", "BackupPolicy", "IOResultBlock", "IOCollections", "IOStream", "ScriptingScalars", "IOForEach", "LogFilter", "FactoryIO", "CallbackIO", "ioCheck", "ioObserve", "IOExamples", "HostEffects", "IOObservations", "IOCEK", "IORefinement", "IOWrapper", "IOEffects", "IOCompiler", "IORows", "IOArtifact", "StringLiterals", "CompilerCalls", "GeneratedExample", "CallRegions", "LibraryPreparation", "BranchSimulation", "GraphPositions", "ReturnFrames", "FrameAliases", "FormalEnvironment", "MatchSafety", "CompilerInvocation", "GenericCalls", "ControlSafety", "EditorExample", "GroundLayout", "CompilerLibrary", "PrimitiveSafety", "Examples", "CompilerCheck", "editorEdit", "EditorChange", "MachinePrefixes", "CompilerProof", "SpineMachine", "MachineFrames", "CoreEvidence", "MachineSafety", "LFNormalization", "LFConversion", "LFDeclarations", "LFAffine", "LFFileWrite", "LFFileWriteFactory", "LFFileWriteExample", "LFWriteContract", "LFWriterFactory", "HostSafety", "CoreCalls", "coreCheck", "CoreSource", "LFSoundness", "OwnedStore", "StoreSafety", "CallMachine", "LogicalFramework", "CoreTyping", "graphCheck", "CoreTypes", "Staging", "Loans", "Editor", "Cleanup", "Trace", "FlowSafety", "Replay", "Stdlib", "StdlibMachine", "Lookup", "LastUse", "ownershipCheck"]
 
 [[lean_lib]]
 name = "SoundBase"
@@ -1163,6 +1163,374 @@ srcDir = "compiler/lean"
 
 [[lean_lib]]
 name = "HandlerSCTSparseSpace"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTInherit"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRecovery"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCut"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCutSpace"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFallback"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierDefs"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierChain"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierTable"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierGrowth"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierBase"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierSplit"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrierBlocks"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBarrier"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbeGadget"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbePool"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTOrderOracle"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbeForest"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbeSize"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbe"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleTarget"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleSAT"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleCut"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleGraph"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleTime"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleOrder"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleTight"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSinglePair"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSinglePivot"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleSpeed"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleGuard"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleCosts"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleCompose"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectLayer"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectCode"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectBits"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectTagCore"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectFunction"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectEarly"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectMiddle"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectProject"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectPlace"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectWrap"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectTagPay"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectTagBank"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectTagPieces"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectTag"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectFlag"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectSATBits"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectBridge"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectEnable"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectOrder"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectLoad"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectRoot"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectChoose"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectStore"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectBitsBoost"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectInstance"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectBitsDedup"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectEncoding"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSelectWork"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSingleBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProbeRandom"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBellmanWidth"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBellmanPick"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBellmanLevels"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBellman"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSuffix"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTLookahead"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTWeighted"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTWitnessTree"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTMajority"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTStructural"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTExtras"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTPaid"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTExchange"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTClosed"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTBlocks"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSymmetry"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTAdditive"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTAssignments"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTDisjoint"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTSharing"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTClash"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTWitness"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTIncidence"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFrontierBound"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTFinish"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProjectOrder"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTRefine"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTCover"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTProjection"
+srcDir = "compiler/lean"
+
+[[lean_lib]]
+name = "HandlerSCTMatching"
 srcDir = "compiler/lean"
 
 [[lean_lib]]

@@ -41,10 +41,12 @@ structure Bounds (a : Result) (n width : Nat) : Prop where
   weighted : ∀ m, a.largest ≤ m → 0 < n → 2 * a.work * m ≤ n * 4^m
   peak : a.peak ≤ (n+2) * (3 * width)
 
-theorem single_bound (ds : List BDD) (xs : List Var) :
-    Bounds (single ds xs) xs.length (ds.length + count ds) := by
-  have work : (single ds xs).work ≤ 4^xs.length := Space.solve_four ds xs
-  exact ⟨Nat.le_refl _,work,fun m le pos =>
+theorem single_bound (child : Bool) (ds : List BDD) (xs : List Var) :
+    Bounds (single child ds xs) xs.length (ds.length + count ds) := by
+  simp only [single]
+  split
+  · exact ⟨Nat.le_refl _,Nat.zero_le _,fun _ _ _ => by simp,Nat.zero_le _⟩
+  · exact ⟨Nat.le_refl _,Space.solve_four ds xs,fun m le pos =>
     Nat.le_trans (Nat.mul_le_mul_right m (Space.solve_four_nonempty ds xs pos)) (scale pos le),Space.solve_peak ..⟩
 
 private theorem Bounds.mono {w W : Nat} (h : Bounds a k w) (le : w ≤ W) :
@@ -69,9 +71,9 @@ private theorem width_mono (nd : as.Nodup) (sub : as ⊆ ds) :
     as.length + count as ≤ ds.length + count ds :=
   Nat.add_le_add (size_le nd sub) (count_mono sub)
 
-theorem run_bound (fuel : Nat) (h : Live ds xs) :
-    Bounds (run fuel ds xs) xs.length (ds.length + count ds) := by
-  induction fuel generalizing ds xs with
+theorem run_bound (child : Bool) (fuel : Nat) (h : Live ds xs) :
+    Bounds (run child fuel ds xs) xs.length (ds.length + count ds) := by
+  induction fuel generalizing ds xs child with
   | zero => exact single_bound ..
   | succ fuel ih =>
     rw [run]
@@ -79,9 +81,9 @@ theorem run_bound (fuel : Nat) (h : Live ds xs) :
     · exact single_bound ..
     · rename_i nonempty
       have s := partition_ok h
-      have l := (single_bound _ (xs.filter (partition ds xs).pick)).mono (width_mono s.ndA
+      have l := (single_bound true _ (xs.filter (partition ds xs).pick)).mono (width_mono s.ndA
         (fun d hd => (s.cover d).mpr (.inl hd)))
-      have r := (ih (s.live h).2).mono (width_mono s.ndB
+      have r := (ih true (s.live h).2).mono (width_mono s.ndB
         (fun d hd => (s.cover d).mpr (.inr hd)))
       have len := (List.filter_append_perm (partition ds xs).pick xs).length_eq
       rw [List.length_append] at len
@@ -89,7 +91,7 @@ theorem run_bound (fuel : Nat) (h : Live ds xs) :
 
 theorem bounds (h : Live ds xs) :
     Bounds (solve ds xs) xs.length (ds.length + count ds) :=
-  run_bound xs.length h
+  run_bound false xs.length h
 
 /-- Pad the number of tests up to N, enough for two copies of the
 largest component. Odd N leaves one additional factor of two. -/
@@ -147,10 +149,10 @@ private theorem first_group {x : Var} (h : Live ds (x :: xs))
 
 theorem Grouped.largest (groups : Grouped ds xs m) (h : Live ds xs) :
     (solve ds xs).largest ≤ m := by
-  suffices ∀ fuel, xs.length ≤ fuel → (run fuel ds xs).largest ≤ m from
-    this _ (Nat.le_refl xs.length)
-  intro fuel
-  induction fuel generalizing ds xs with
+  suffices ∀ fuel child, xs.length ≤ fuel → (run child fuel ds xs).largest ≤ m from
+    this _ false (Nat.le_refl xs.length)
+  intro fuel child
+  induction fuel generalizing ds xs child with
   | zero =>
     intro len
     change xs.length ≤ m
@@ -170,7 +172,7 @@ theorem Grouped.largest (groups : Grouped ds xs m) (h : Live ds xs) :
         unfold b at sum
         omega
       · have s := partition_ok h
-        refine Nat.max_le.mpr ⟨small,ih ?_ (s.live h).2 ?_⟩
+        refine Nat.max_le.mpr ⟨small,ih ?_ (s.live h).2 true ?_⟩
         · intro v hv
           obtain ⟨ys,mem,size,closed⟩ := groups v (List.mem_filter.mp hv).1
           exact ⟨ys,mem,size,fun d hd => closed d ((s.cover d).mpr (.inr hd))⟩
