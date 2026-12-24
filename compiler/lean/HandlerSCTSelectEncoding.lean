@@ -116,7 +116,7 @@ theorem encode_time (middle : GraphTime) : EncoderTime := by
   have run := DedupMachine.after_run (e f h)
   rwa [graphBits_eq h] at run
 
-theorem compact_order (hard : SETH sat) (middle : GraphTime) (d : Nat) (hd : d ≥ 2) :
+theorem compact_order_of_graphTime (hard : SETH sat) (middle : GraphTime) (d : Nat) (hd : d ≥ 2) :
     ∃ degree, ¬FastOrderRate query SelectFlag.order degree d :=
   lower_bound hard (encode_time middle) d hd
 
@@ -124,5 +124,5 @@ theorem compact_order (hard : SETH sat) (middle : GraphTime) (d : Nat) (hd : d �
 #print axioms table_bound
 #print axioms bit_reduction
 #print axioms encode_time
-#print axioms compact_order
+#print axioms compact_order_of_graphTime
 end Risp.HandlerGroup.SizeChange.ROBDD.Exact.Selector

@@ -28,7 +28,7 @@ theorem Loaded.label_at (h : s.Loaded ds xs z τ σ) (a : Env) :
   exact (h.good.tag a b e).trans ((List.map_inj_left.mp eq.symm b m).trans
     (lookupTag_same e _ _).symm)
 
-private def pickRoot (tags : List Var) (a : Env) : List Env → List BDD → BDD
+def pickRoot (tags : List Var) (a : Env) : List Env → List BDD → BDD
   | c::cs, d::ds => if matchesAt tags a c then d else pickRoot tags a cs ds
   | _, _ => .leaf false
 
@@ -59,11 +59,11 @@ private theorem pickRoot_eval (tags : List Var) (a : Env) (cs : List Env) (ds : 
       exact ih _
 
 /-- Restrict the selected input root to the fixed prefix. -/
-private def fixBits (a : Env) : List Var → BDD → BDD
+def fixBits (a : Env) : List Var → BDD → BDD
   | [], d => d
   | v::vs, d => fixBits a vs (cofactor v (a v) d)
 
-private theorem fixBits_spec (a : Env) (pre : List Var) (rd : Reduced d) :
+theorem fixBits_spec (a : Env) (pre : List Var) (rd : Reduced d) :
     Reduced (fixBits a pre d) ∧ count [fixBits a pre d] ≤ count [d] ∧
     ∀ b, eval (fixBits a pre d) b = eval d (mix pre a b) := by
   induction pre generalizing d with
@@ -79,10 +79,10 @@ private theorem fixBits_spec (a : Env) (pre : List Var) (rd : Reduced d) :
     funext i
     by_cases ne : i = v <;> simp [mix,assign,ne]
 
-private def branch (s : Bank) (ds : List BDD) (a : Env) :=
+def branch (s : Bank) (ds : List BDD) (a : Env) :=
   pickRoot s.tags a (cube s.tags) (ds ++ ds)
 
-private theorem branch_small (s : Bank) (live : Live ds xs) (a : Env) :
+theorem branch_small (s : Bank) (live : Live ds xs) (a : Env) :
     Reduced (branch s ds a) ∧ count [branch s ds a] ≤ count ds := by
   rcases pickRoot_mem s.tags a (cube s.tags) (ds ++ ds) with e|m
   · rw [branch,e]
@@ -95,7 +95,7 @@ private theorem branch_eval (h : s.Loaded ds xs z τ σ) (a : Env) :
   rw [branch,pickRoot_eval,h.label_at]
   simp [payload]
 
-private def attach (s : Bank) (ds : List BDD) (z : Var) (pre : List Var) (a : Env) : BDD :=
+def attach (s : Bank) (ds : List BDD) (z : Var) (pre : List Var) (a : Env) : BDD :=
   match s.words.find? (matchesAt s.core a) with
   | none => .leaf false
   | some c =>
@@ -103,7 +103,7 @@ private def attach (s : Bank) (ds : List BDD) (z : Var) (pre : List Var) (a : En
     else if c s.j && !a s.j && a z then fixBits a pre (branch s ds c)
     else .leaf false
 
-private theorem attach_small (s : Bank) (live : Live ds xs) (z : Var) (pre : List Var) (a : Env) :
+theorem attach_small (s : Bank) (live : Live ds xs) (z : Var) (pre : List Var) (a : Env) :
     Reduced (attach s ds z pre a) ∧ count [attach s ds z pre a] ≤ count ds := by
   unfold attach
   split
@@ -159,7 +159,7 @@ private theorem attach_eval (h : s.Loaded ds xs z τ σ) (live : Live ds xs) (hd
         grind
 
 
-private def expand (terminal : Env → BDD) : List Var → Env → BDD
+def expand (terminal : Env → BDD) : List Var → Env → BDD
   | [], a => terminal a
   | v::vs, a => ROBDD.mk v (expand terminal vs (assign a v false))
       (expand terminal vs (assign a v true))
@@ -177,7 +177,7 @@ private theorem expand_eval (terminal : Env → BDD) (pre : List Var) (a b : Env
     rw [expand,eval_mk,ih,ih,← e]
     cases b v <;> simp
 
-private theorem expand_reduced (terminal : Env → BDD) (red : ∀ a, Reduced (terminal a))
+theorem expand_reduced (terminal : Env → BDD) (red : ∀ a, Reduced (terminal a))
     (sorted : pre.Pairwise Before) (last : ∀ v ∈ pre, ∀ a, After v (terminal a)) (a : Env) :
     Reduced (expand terminal pre a) ∧
     ∀ u, (∀ v ∈ pre, Before u v) → (∀ a, After u (terminal a)) → After u (expand terminal pre a) := by
@@ -241,25 +241,33 @@ theorem root_eval (h : s.Loaded ds xs z τ σ) (live : Live ds xs) (hd : z ∈ p
   funext i
   by_cases m : i ∈ pre <;> simp [mix,m]
 
+theorem attach_after (h : s.Loaded ds xs z τ σ) (live : Live ds xs) (hd : z ∈ pre)
+    (incl : s.sel ⊆ pre) (perm : (pre ++ ys).Perm s.tests)
+    (sorted : (pre ++ ys).Pairwise Before) :
+    ∀ v ∈ pre, ∀ a, After v (attach s ds z pre a) := by
+  have red (a) := (attach_small s live z pre a).1
+  obtain ⟨_,_,before⟩ := List.pairwise_append.mp sorted
+  intro v mv a
+  cases eq : attach s ds z pre a with
+  | leaf => trivial
+  | node w l r stamp =>
+    have rd := red a
+    rw [eq] at rd
+    have dep := (depends_node rd w).mpr (.inl rfl)
+    rw [← eq] at dep
+    change uses (eval _) _ at dep
+    rw [attach_eval h live hd incl] at dep
+    obtain ⟨used,out⟩ := slice_uses dep
+    have mem := perm.mem_iff.mpr (h.good.output_local.mem used)
+    exact before _ mv _ ((List.mem_append.mp mem).resolve_left out)
+
 theorem root_spec (h : s.Loaded ds xs z τ σ) (live : Live ds xs) (hd : z ∈ pre)
     (incl : s.sel ⊆ pre) (perm : (pre ++ ys).Perm s.tests)
     (sorted : (pre ++ ys).Pairwise Before) :
     Reduced (s.root ds z pre) ∧ eval (s.root ds z pre) = s.output := by
   have red (a) := (attach_small s live z pre a).1
-  obtain ⟨order,_,before⟩ := List.pairwise_append.mp sorted
-  have last (v) (mv : v ∈ pre) (a) : After v (attach s ds z pre a) := by
-    cases eq : attach s ds z pre a with
-    | leaf => trivial
-    | node w l r stamp =>
-      have rd := red a
-      rw [eq] at rd
-      have dep := (depends_node rd w).mpr (.inl rfl)
-      rw [← eq] at dep
-      change uses (eval _) _ at dep
-      rw [attach_eval h live hd incl] at dep
-      obtain ⟨used,out⟩ := slice_uses dep
-      have mem := perm.mem_iff.mpr (h.good.output_local.mem used)
-      exact before _ mv _ ((List.mem_append.mp mem).resolve_left out)
+  have order := (List.pairwise_append.mp sorted).1
+  have last := attach_after h live hd incl perm sorted
   exact ⟨(expand_reduced _ red order last _).1,root_eval h live hd incl⟩
 
 

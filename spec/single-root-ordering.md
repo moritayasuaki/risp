@@ -9,9 +9,9 @@ Use ordinary reduced ordered binary decision diagrams with an explicit DAG, one 
 | Claim | Checked in Lean | Remaining input to the theorem |
 | --- | --- | --- |
 | No deterministic subexponential-time optimal ordering on all one-root inputs with at most `14n` nodes | [SAT to MaxCut](../compiler/lean/HandlerSCTSingleGraph.lean), [diagram budget and size](../compiler/lean/HandlerSCTSingleBound.lean), [time transfer](../compiler/lean/HandlerSCTSingleTime.lean) and [returning an order](../compiler/lean/HandlerSCTSingleOrder.lean) | SETH, the published sparsification and single-output MaxCut constructions, and polynomial implementations on the chosen encodings |
-| No fixed improvement below base two that works for every polynomial node bound | [Concrete selector and SAT equivalence](../compiler/lean/HandlerSCTSelectInstance.lean), [graph and test bounds](../compiler/lean/HandlerSCTSelectStore.lean), [time transfer](../compiler/lean/HandlerSCTSelectEncoding.lean) | SETH and `Selector.GraphTime`, the polynomial-time bit-stack implementation of the graph producer |
+| No fixed improvement below base two that works for every polynomial node bound | [Concrete selector and SAT equivalence](../compiler/lean/HandlerSCTSelectInstance.lean), [graph and test bounds](../compiler/lean/HandlerSCTSelectStore.lean), [stack producer and time transfer](../compiler/lean/HandlerSCTSelectGraph.lean) | Deterministic SETH in the stated machine model |
 
-The selector construction is now checked. The second lower bound still needs a proof of the [remaining machine-time obligation](#the-remaining-time-proof).
+For the second result, [`Selector.graphTime`](#the-stack-program) supplies the polynomial-time program required by the reduction. The two results use different reductions and have different hypotheses.
 
 ### Machine model
 
@@ -113,9 +113,9 @@ The guard accepts exactly the codewords. [The existing subset optimizer](../comp
 
 The parameters ensure 2^q > 8(M+1). The first two penalties exceed the price of placing the whole forest in storage order after the optimal guard. [The wrapper](../compiler/lean/HandlerSCTSelectWrap.lean) proves that optimal orders project to optimal forest orders and retain the pivot comparison. [The reduction theorem](../compiler/lean/HandlerSCTSelectInstance.lean) checks that pivot before flag is equivalent to satisfiability for every optimum.
 
-## The remaining time proof
+## The stack program
 
-The [CNF representation](../compiler/lean/HandlerSCTSelectSATBits.lean) uses length-delimited lists and signed unary indices. The [DAG representation](../compiler/lean/HandlerSCTSelectBits.lean) stores one support table, a budget, a root ID and one row per reachable decision. The budget is zero and unused for optimization. IDs zero and one are terminals. The encoder uses deterministic left-first depth-first postorder. Lean proves that every child ID precedes its parent, sharing is preserved and decoding recovers the diagram, tests and budget. For m decision nodes and n tests, traversal takes at most 2m+1 table lookups and traversal plus indexing takes at most (n+4m+2)m comparisons.
+The [CNF representation](../compiler/lean/HandlerSCTSelectSATBits.lean) uses length-delimited lists and signed unary indices. The [DAG representation](../compiler/lean/HandlerSCTSelectBits.lean) stores one support table, a budget, a root ID and one row per reachable decision. The budget is zero and unused for optimization. IDs zero and one are terminals. The encoder uses deterministic left-first depth-first postorder. Lean proves that every child ID precedes its parent, sharing is preserved and decoding recovers the diagram, tests and budget. For m decision nodes and n tests, the reference traversal takes at most 2m+1 table lookups and traversal plus indexing takes at most (n+4m+2)m comparisons.
 
 The full bit-string function is `Selector.reduceBits k`. Its graph stage `Selector.graphBits k` takes the marked CNF and emits the DAG. [`Selector.bit_reduction`](../compiler/lean/HandlerSCTSelectEncoding.lean) connects the raw input, the decoded graph, every optimal order and the stack program reading the answer. The following guarantees hold without a machine hypothesis.
 
@@ -128,17 +128,24 @@ The full bit-string function is `Selector.reduceBits k`. Its graph stage `Select
 | [`Selector.tree_size` and `table_bound`](../compiler/lean/HandlerSCTSelectEncoding.lean) | Even the unshared output tree has polynomial size. A polynomial bounds the cost measure charging a full structural scan per table comparison plus one per emitted bit. |
 | [`DedupMachine.prepare_run`](../compiler/lean/HandlerSCTSelectBitsDedup.lean) and [`SelectFlag.read_order`](../compiler/lean/HandlerSCTSelectFlag.lean) | Actual finite stack programs normalize and mark the input, and read the answer from the encoded order. The reader takes at most 8L+11 steps for L output bits. |
 
-**Open obligation.** [`Selector.GraphTime`](../compiler/lean/HandlerSCTSelectEncoding.lean) asks for a fixed finite bit-stack program and a polynomial for each width. Starting on the encoding of `boost f.eraseDups`, it must halt with exactly `Selector.encode h` on stack zero, clear the other stacks and meet the step bound. This includes compiling the pairs, building and numbering the tagged graph, searching for the code, optimizing the guard and serializing the result. The Lean functions specify the required output. Operation counts and output length do not supply an execution in `SingleTime.Exec`.
+[`Selector.graphTime`](../compiler/lean/HandlerSCTSelectGraph.lean) proves [`Selector.GraphTime`](../compiler/lean/HandlerSCTSelectEncoding.lean). For every width k there is one finite stack program and one polynomial. On the encoding of `boost f.eraseDups` the program halts with exactly `Selector.encode h` on stack zero and all other stacks empty. The width proof is a promise about the input. The machine receives only bits.
 
-[`Selector.compact_order`](../compiler/lean/HandlerSCTSelectEncoding.lean) still takes **SETH and GraphTime**. It avoids the old `Packaged` and `PolyPriceChecker` assumptions. For each integer d ≥ 2 there is a degree j for which no deterministic optimizer on all such inputs bounded by (n+2)^j runs in 2^floor((d−1)n/d) times a polynomial. The degree can depend on d. [The exponent transfer](../compiler/lean/HandlerSCTSingleTight.lean) absorbs the logarithmic test overhead in a polynomial factor. A fixed base smaller than two working for all polynomial degrees would violate the conclusion. The statement leaves base two with polynomial space open.
+1. [Parsing](../compiler/lean/HandlerSCTSelectParse.lean), [clause compilation](../compiler/lean/HandlerSCTSelectBlocks.lean) and [tagging](../compiler/lean/HandlerSCTSelectForest.lean) construct the marked forest. Trees are stored as postfix lists of leaf values and test names. [Equality of two such lists](../compiler/lean/HandlerSCTSelectTree.lean) implies equality of reduced trees even though stamps are omitted.
+2. The program counts shared nodes, [searches the code seeds](../compiler/lean/HandlerSCTSelectSeed.lean) and [optimizes the guard](../compiler/lean/HandlerSCTSelectStages.lean). A [list-based dynamic program](../compiler/lean/HandlerSCTSelectBellman.lean) yields the same order, including ties. The selector width grows logarithmically, so the exponential tables at this step are polynomial in the input size.
+3. For each prefix assignment the program [selects a root](../compiler/lean/HandlerSCTSelectAttach.lean), [restricts it](../compiler/lean/HandlerSCTSelectFix.lean) and [merges adjacent entries](../compiler/lean/HandlerSCTSelectExpand.lean) from the last test to the first. Prefix assignments include both the old tags and the new pins.
+4. [The postfix traversal](../compiler/lean/HandlerSCTSelectTraverse.lean) may revisit a shared subtree. It records each decision only once, in the reference traversal’s exact order. [The emitter](../compiler/lean/HandlerSCTSelectEmit.lean) writes the indexed rows, support table, bound and root ID.
+
+[Stack composition](../compiler/lean/HandlerSCTSelectProgram.lean) and [list loops](../compiler/lean/HandlerSCTSelectLists.lean) account for the steps of these programs in `SingleTime.Exec`. The loop proofs bound intermediate stack sizes even when the final result is small. The programs are witnesses in Lean existence proofs. The construction has very large polynomial degrees and is intended for the lower bound.
+
+[`Selector.encoderTime` and `Selector.compact_order`](../compiler/lean/HandlerSCTSelectGraph.lean) compose the graph program with normalization and the order reader. **The only complexity hypothesis is deterministic SETH.** For each integer d ≥ 2 there is a degree j for which no deterministic optimizer on all such inputs bounded by (n+2)^j runs in 2^floor((d−1)n/d) times a polynomial. The degree can depend on d. [The exponent transfer](../compiler/lean/HandlerSCTSingleTight.lean) absorbs the logarithmic test overhead in a polynomial factor. A fixed base smaller than two working for all polynomial degrees would violate the conclusion. The statement leaves base two with polynomial space open.
 
 ## Reproduction
 
 ```sh
 lake build HandlerSCT HandlerSCTWeighted HandlerSCTBarrier HandlerSCTProbe HandlerSCTOrderOracle \
-  HandlerSCTSingleCompose HandlerSCTSingleBound HandlerSCTSelectEncoding HandlerSCTSelectWork \
+  HandlerSCTSingleCompose HandlerSCTSingleBound HandlerSCTSelectGraph HandlerSCTSelectWork \
   HandlerGroupRead HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved
 lake env lean tools/verify/artifact/HandlerSCTTests.lean
 ```
 
-The [small regressions](../tools/verify/artifact/HandlerSCTTests.lean) check all 32 assignments of a two-word selector, a DAG round trip, a shared child with two parents, rejection of an oversized clause, the flag score, a generated tag bank, pair prices and all 120 permutations of a separate five-test fixture. The two-word fixture tests the wiring. The large code family is covered by the proofs.
+The [regressions](../tools/verify/artifact/HandlerSCTTests.lean) check the theorem types, agreement of the two traversals on a shared child, all 32 assignments of a two-word selector, a DAG round trip, rejection of an oversized clause, the flag score, a generated tag bank, pair prices and all 120 permutations of a separate five-test fixture. The two-word fixture tests the wiring. The large code family is covered by the proofs.

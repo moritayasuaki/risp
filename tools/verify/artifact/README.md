@@ -441,7 +441,7 @@ and exact ordering.
 ```sh
 lake build handlerCheck HandlerSCTExample HandlerSCTFamily HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved HandlerSCTPreservation \
   HandlerSCTWeighted HandlerSCTBarrier HandlerSCTProbe HandlerSCTOrderOracle HandlerSCTSingleCompose \
-  HandlerSCTSingleBound HandlerSCTSelectEncoding HandlerSCTSelectWork
+  HandlerSCTSingleBound HandlerSCTSelectGraph HandlerSCTSelectWork
 lake env lean tools/verify/artifact/HandlerSCTTests.lean
 ```
 
@@ -906,7 +906,7 @@ counts queries and verifies witnesses. It does not change the runtime optimizer.
 
 ```sh
 lake build HandlerSCT HandlerSCTWeighted HandlerSCTBarrier HandlerSCTProbe HandlerSCTOrderOracle \
-  HandlerSCTSingleCompose HandlerSCTSingleBound HandlerSCTSelectEncoding HandlerSCTSelectWork \
+  HandlerSCTSingleCompose HandlerSCTSingleBound HandlerSCTSelectGraph HandlerSCTSelectWork \
   HandlerGroupRead HandlerSCTSymbolicFamily HandlerSCTCompression HandlerSCTInterleaved
 lake env lean tools/verify/artifact/HandlerSCTTests.lean
 ```
@@ -918,8 +918,11 @@ MaxCut graph built for a formula containing an empty clause. They also
 check all 32 inputs to a small selector, a round trip through the shared
 DAG format, the marking step and a generated tag bank. The asymptotic
 proof establishes compactness and recovers SAT from every optimum.
-The time theorem assumes SETH and a polynomial-time stack program
-for constructing the graph. The production optimizer is unchanged.
+[The stack program](../../../compiler/lean/HandlerSCTSelectGraph.lean)
+constructs the graph in polynomial time. The tests check that
+`Selector.graphTime` has no premises and that `Selector.compact_order`
+requires only deterministic SETH and the choice of rate. The production
+optimizer is unchanged.
 
 Ordinary `terminates` and `trace` runs try uniform and lexicographic
 proofs first. Inside size-change analysis, each safety check uses exact

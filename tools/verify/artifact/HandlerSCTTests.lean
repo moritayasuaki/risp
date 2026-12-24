@@ -5,7 +5,7 @@ import HandlerSCTProbe
 import HandlerSCTOrderOracle
 import HandlerSCTSingleCompose
 import HandlerSCTSingleBound
-import HandlerSCTSelectEncoding
+import HandlerSCTSelectGraph
 import HandlerSCTSelectWork
 import HandlerGroupRead
 import HandlerSCTSymbolicFamily
@@ -595,6 +595,14 @@ open Exact in
 namespace SingleTests
 open Exact
 
+-- Freeze the hypotheses as well as the conclusion. An extra graph
+-- implementation or price-checking premise would fail to typecheck.
+example : Selector.GraphTime := Selector.graphTime
+example : Selector.EncoderTime := Selector.encoderTime
+example (hard : SingleTime.SETH SelectBits.sat) (d : Nat) (hd : d ≥ 2) :
+    ∃ degree, ¬SingleTime.FastOrderRate SelectBits.query SelectFlag.order degree d :=
+  Selector.compact_order hard d hd
+
 -- The same clause payment is computed by actual reduced pairs in
 -- two different orders. Repeated variables and constants are legal.
 private def pays (f : SingleSAT.CNF) (mask : Nat) :=
@@ -688,7 +696,9 @@ private def toyRoot := selector.root [Barrier.atom (addr 4)] (addr 0) pre
   let r := mk (addr 2) (.leaf true) child
   let d := mk (addr 0) l r
   let pool := SelectBits.postorder d
-  pool == [child,l,r,d] && SelectBits.ref pool child == 2 &&
+  let table := (Selector.Machine.tokens d).foldl Selector.Machine.process Selector.Machine.emptyTables
+  table.1 == [d] && table.2.reverse == pool &&
+    pool == [child,l,r,d] && SelectBits.ref pool child == 2 &&
     SelectBits.ref pool d == 5 && (SelectBits.visit [] d).calls == 9 &&
     Selector.graphBits 0 (SelectBits.sat [[(0,false),(0,true),(1,false)]]) == []
 

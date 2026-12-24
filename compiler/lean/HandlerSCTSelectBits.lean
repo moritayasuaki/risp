@@ -33,7 +33,7 @@ def readNum : Bits → Nat × Bits
     (num n s).length = n + 1 + s.length := by
   simp only [num,List.length_append,List.length_replicate,List.length_cons]; omega
 
-private def name (v : Var) (s : Bits) : Bits :=
+def name (v : Var) (s : Bits) : Bits :=
   num v.1 (match v.2 with
     | none => false :: s
     | some (i,b) => true :: b :: num i s)
@@ -92,7 +92,7 @@ structure Row where
   hi : Nat
   deriving Repr, DecidableEq
 
-private def entry (r : Row) (s : Bits) := num r.test (num r.lo (num r.hi s))
+def entry (r : Row) (s : Bits) := num r.test (num r.lo (num r.hi s))
 
 private def readEntry (s : Bits) : Row × Bits :=
   let t := readNum s
