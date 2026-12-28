@@ -65,7 +65,9 @@ fn global<'a>(form: &'a Tree, symbol: &str) -> Option<Declaration<'a>> {
             }
             (family, "effect")
         }
-        ("staged" | "base", forms) => return forms.iter().find_map(|f| global(f, symbol)),
+        ("staged" | "contextual" | "base", forms) => {
+            return forms.iter().find_map(|f| global(f, symbol))
+        }
         ("import", [_, items @ ..]) => {
             let local = symbol.split_once('.').map_or(symbol, |(family, _)| family);
             let name = items.iter().find_map(|item| {
@@ -122,9 +124,38 @@ fn local<'a>(form: &'a Tree, child: usize, symbol: &str, token: &Tree) -> Option
             .iter()
             .rev()
             .find_map(|s| binding(s, symbol)),
+        ("let", [binder, _, _]) if binder.list().is_ok() && (child == 1 || child == 3) => {
+            let name = binder.list().ok()?.first()?;
+            (name.atom().ok()? == symbol).then_some(Declaration {
+                name,
+                kind: op,
+                form,
+            })
+        }
         ("let" | "let-mut" | "let-ok" | "borrow", _) if child == 1 || child == 4 => {
             binding(form, symbol)
         }
+        ("contextual", _) if child > 0 => args[..child].iter().rev().find_map(|form| {
+            let ("letbox", [name, _]) = form.form().ok()? else {
+                return None;
+            };
+            (name.atom().ok()? == symbol && (name.start == token.start || form.end <= token.start))
+                .then_some(Declaration {
+                    name,
+                    kind: "letbox",
+                    form,
+                })
+        }),
+        ("ctx-lam", [_, params, _]) => params.list().ok()?.iter().find_map(|form| {
+            let name = form.list().ok()?.first()?;
+            (name.atom().ok()? == symbol && (child == 3 || token.start == name.start)).then_some(
+                Declaration {
+                    name,
+                    kind: "contextual parameter",
+                    form,
+                },
+            )
+        }),
         ("glet", [name, ..]) if child == 1 || child == 4 => (name.atom().ok()? == symbol)
             .then_some(Declaration {
                 name,
@@ -161,7 +192,9 @@ fn local<'a>(form: &'a Tree, child: usize, symbol: &str, token: &Tree) -> Option
                 })
             })
         }
-        ("lambda" | "cont" | "code", [params, ..]) => parameter(params, symbol, token, child == 3),
+        ("lambda" | "cont" | "code" | "box", [params, ..]) => {
+            parameter(params, symbol, token, child == 3)
+        }
         ("effect", _) if child >= 2 => {
             // An operation's unqualified declaration can share a spelling
             // with an ordinary function or built-in.
@@ -215,14 +248,38 @@ fn local<'a>(form: &'a Tree, child: usize, symbol: &str, token: &Tree) -> Option
 }
 
 fn lexical<'a>(parents: &[(&'a Tree, usize)], name: &str, token: &Tree) -> Option<Declaration<'a>> {
-    // Code starts a fresh environment. Each splice producer can see one
-    // stage farther out, while the splice's actuals remain in this stage.
+    // At runtime, box and clo are also legal function names. Only a
+    // typed interface or compact substitution changes the scope.
+    let bindings = |t: &Tree| {
+        t.list()
+            .is_ok_and(|rows| rows.iter().all(|r| matches!(r.list(), Ok([_, _]))))
+    };
+    // A box starts a fresh environment. Only the producer of a closure
+    // or splice sees the previous stage. Actuals stay in the caller's scope.
     let mut escapes = 0;
     for &(form, child) in parents.iter().rev() {
         match (form.form(), child) {
             (Ok(("splice", _)), 3) => escapes += 1,
-            (Ok(("code", _)), _) if escapes > 0 => escapes -= 1,
-            (Ok(("code", _)), _) => return local(form, child, name, token),
+            (Ok(("clo", [context, _, _, _])), 3) if bindings(context) => escapes += 1,
+            (Ok(("clo", [_, actuals])), 1)
+                if bindings(actuals) || matches!(actuals.form(), Ok(("wk", _))) =>
+            {
+                escapes += 1
+            }
+            (Ok(("box", [params, _, _])), _)
+                if !bindings(params)
+                    && !parents
+                        .iter()
+                        .any(|(p, _)| matches!(p.form(), Ok(("ctx-lam", _)))) =>
+            {
+                continue
+            }
+            (Ok(("code" | "box", [_, _, _])), _) => {
+                if escapes == 0 {
+                    return local(form, child, name, token);
+                }
+                escapes -= 1;
+            }
             _ if escapes == 0 => {
                 if let Some(site) = local(form, child, name, token) {
                     return Some(site);
@@ -283,6 +340,13 @@ fn help(name: &str) -> Option<String> {
         "Cont" => "(Cont A R) is a one-shot continuation accepting A and returning R.",
         "Copy" => "A type bound allowing values to be copied.",
         "staged" => "Check a module with a fixed number of code generation stages.",
+        "contextual" => "Generate functions from contextual code with explicit bindings.",
+        "phases" => "Set the number of build phases before runtime.",
+        "letbox" => "Bind contextual code for use in later boxes.",
+        "box" => "Package code over a typed context for the next phase.",
+        "clo" => "Use a box from the previous phase with named substitutions in this phase.",
+        "ctx-lam" => "Abstract a box over contexts and contextual parameters.",
+        "ctx-app" => "Instantiate a context abstraction with contexts and boxes.",
         "emit" => "Generate an exported function with the declared argument and result types.",
         "Code" | "code" => "Package code and its typed interface for a later stage.",
         "lift" => "Turn a build-time scalar into code that returns the computed value.",
@@ -328,15 +392,7 @@ pub fn lookup(source: &str, cursor: usize) -> Result<Symbol, Box<dyn std::error:
         })
         .ok_or(MISSING)?;
     let mut lexical = lexical(&ancestors, name, token);
-    if lexical.is_none()
-        && !matches!(
-            forms[root].form(),
-            Ok((
-                "def" | "view" | "effect" | "import" | "export" | "staged",
-                _
-            ))
-        )
-    {
+    if lexical.is_none() && !super::document_item(&forms[root]) {
         lexical = forms[..root].iter().rev().find_map(|f| binding(f, name));
     }
     // A named call resolves to a global even with a like-named parameter.
@@ -521,6 +577,42 @@ mod tests {
         );
         resolves("(staged 1 (base) (emit inc (U32) U32 (glet @x U32 1 (code ((x U32)) U32 (add x (splice () U32 (lift U32 |x)))))))", "glet");
         resolves("(fold-u32 3 (@k U32 0) (add |k 1))", "fold-u32");
+    }
+
+    #[test]
+    fn contextual_navigation_preserves_phase_and_binding_scope() {
+        resolves(
+            "(let inc 1) (contextual (phases 1) (base) (emit @inc (U32) U32 (box ((x U32)) U32 (add x 1)))) (lf (theorem ok (Returns (core |inc) 41 42) (by-run inc 41 32)))",
+            "generated function",
+        );
+        resolves(
+            "(contextual (phases 1) (base) (emit inc (U32) U32 (glet @x U32 1 (box ((x U32)) U32 (add x (clo () U32 (lift U32 |x) ()))))))",
+            "glet",
+        );
+        resolves(
+            "(contextual (phases 1) (base) (emit id (U32) U32 (box ((@x U32)) U32 (clo ((n U32)) U32 (box ((x U32)) U32 x) ((n |x))))))",
+            "parameter",
+        );
+        resolves(
+            "(contextual (letbox @n (box () U32 42)) (emit answer (box () U32 (clo |n ()))))",
+            "letbox",
+        );
+        resolves(
+            "(contextual (letbox id (ctx-lam G ((@p U32)) (box (G) U32 (clo |p (wk G))))) (emit answer (box () U32 42)))",
+            "contextual parameter",
+        );
+        resolves(
+            "(contextual (emit answer (box () U32 (let (@n U32) 42 |n))))",
+            "let",
+        );
+        resolves(
+            "(def f () ((@x U32)) U32 (box (add 0 1) 0 |x)) (def box () ((x U32) (y U32) (z U32)) U32 z)",
+            "parameter",
+        );
+        resolves(
+            "(def f () ((@x U32)) U32 (clo |x (add 0 1))) (def clo () ((x U32) (y U32)) U32 x)",
+            "parameter",
+        );
     }
 
     #[test]

@@ -50,7 +50,23 @@ The [input adapter](source.risp) preserves byte positions across shebangs and CR
 
 Editor review always uses the [restricted checker](#restricted-in-process-checking) on a complete, closed buffer. It never runs expressions or retries with host access. The same checker is available via `--in-process` for `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The script still reads its input and writes its response. `restricted FILE --` requires this closed subset before invoking the native restricted runtime. Grants cannot expand the checker's language.
 
-These entry points live in the checkout. Direct native commands such as `risp check` and the compiled desktop review worker retain their original staging behavior.
+### Direct CLI and desktop preparation
+
+The CLI and desktop workers embed the same [Risp bridge](../../interpreter/cmtt/bridge.risp) and [stage inspector](../../interpreter/cmtt/trace.risp). Both accept `staged` and `contextual`. Ordinary programs skip the bridge. The [module loader](../../interpreter/src/modules.rs) links the bridge from a fixed set of embedded sources. A document cannot import those private sources or redirect preparation to a file on disk.
+
+1. `cmtt-plan` normalizes the envelope, reserves names from inline LF and projects the byte locations of ordinary templates. The [host adapter](../../interpreter/src/stage.rs) checks every template in the ordinary kernel, including unreachable code. Analysis stops here. Compile-only metadata uses the written normalized envelope.
+2. `cmtt-build` specializes the checked plan once with a shared 1,000,000-tick budget. The editor shows reachable packages from this evaluation. Its stage report and the residual use the same private names.
+3. The [interpreter](../../interpreter/src/lib.rs) checks the residual definitions and checks the original LF blocks against the public interface. The desktop checker can inspect effects without running top-level expressions. Interactive calls cannot name private helpers.
+
+Both bridge entries have empty effect rows and run with no grants. They never dispatch the CLI or start another process. This path uses the regular kernel for ordinary code and LF. The restricted checker described below remains a separate option for Risp scripts.
+
+An executable built before this change still contains its previous evaluator. To exercise the Risp side with that executable, use the checkout commands above or run the bridge tests directly.
+
+```sh
+"$RISP" test interpreter/editor/tests/bridge.risp interpreter/editor/tests/trace.risp
+"$RISP" effects interpreter/cmtt/bridge.risp cmtt-plan
+"$RISP" effects interpreter/cmtt/bridge.risp cmtt-build
+```
 
 ## Choose a form
 
@@ -145,7 +161,7 @@ For staged files CMTT checks all written bodies, runs the generators once, check
 
 `cmtt-prepare-report` returns JSON directly. Success has `version: 1`, `ok: true` and `program` containing the image. Failure has `ok: false` and no partial program. The fields `code`, `class`, `message`, `file`, `offset`, `line` and `column` follow the interpreter's JSON format. The additional `phase` identifies `read`, `check`, `build`, `proof` or `host`. Offsets count bytes from zero. Lines and Unicode columns start at one. A build limit can include an exclusive `end` offset.
 
-The checker keeps type errors pending while resolving names, then checks unreachable runtime templates before generation. LF replay preserves byte offsets by replacing the single executable envelope with whitespace and appending the checked definitions. For synthesized nodes the location can be the enclosing source expression, including an `emit` or `splice` where native staging reports byte zero. Exact wording and the first error in a file with several faults can differ. The [whole-program tests](../tests/cmtt-program.risp) include comparisons with the existing interpreter.
+The checker keeps type errors pending while resolving names, then checks unreachable runtime templates before generation. LF replay preserves byte offsets by replacing the single executable envelope with whitespace and appending the checked definitions. For synthesized nodes the location can be the enclosing source expression, including an `emit` or `splice` where older interpreters reported byte zero. Exact wording and the first error in a file with several faults can differ. The [whole-program tests](../tests/cmtt-program.risp) include comparisons with the existing interpreter.
 
 ## Structured results
 

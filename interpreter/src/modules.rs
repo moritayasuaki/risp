@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 enum SourceId {
     File(PathBuf),
     Standard(&'static str),
+    Cmtt(String),
     Package(String, String),
     Stdin,
 }
@@ -25,6 +26,7 @@ impl SourceId {
         match self {
             Self::File(path) => path.display().to_string(),
             Self::Standard(name) => (*name).into(),
+            Self::Cmtt(path) => path.clone(),
             Self::Stdin => "<stdin>".into(),
             Self::Package(n, p) => format!("pkg/{n}/{p}"),
         }
@@ -49,6 +51,11 @@ impl SourceId {
             "std/test" => return Ok(Self::Standard("std/test")),
             _ if name.starts_with("std/") => return Err(format!("unknown standard module {name}")),
             _ => {}
+        }
+        // Only the private bridge has this identity. No guest import can
+        // select it, even with a path identical to an embedded module.
+        if let Self::Cmtt(owner) = self {
+            return crate::packages::relative_module(owner, name).map(Self::Cmtt);
         }
         if matches!(imports, Imports::EmbeddedOnly) {
             return Err("restricted source may import only embedded std/ modules".into());
@@ -81,7 +88,7 @@ impl SourceId {
                     .ok()
                     .filter(|p| p.is_file())
                     .map(Self::File),
-                Self::Standard(_) => None,
+                Self::Standard(_) | Self::Cmtt(_) => None,
             };
             return legacy.map(Ok).unwrap_or(package);
         }
@@ -89,6 +96,7 @@ impl SourceId {
             Self::File(p) => p.parent().unwrap_or(Path::new(".")),
             Self::Stdin => Path::new("."),
             Self::Standard(_) => return Err("standard modules import by their std/ name".into()),
+            Self::Cmtt(_) => unreachable!("embedded imports resolve before file lookup"),
             Self::Package(n, p) => {
                 return Ok(Self::Package(
                     n.clone(),
@@ -104,6 +112,7 @@ impl SourceId {
 
     fn read(&self, packages: &crate::packages::Resolver) -> Result<String> {
         match self {
+            Self::Cmtt(path) => cmtt_source(path),
             Self::File(path) => {
                 let bytes =
                     fs::read(path).map_err(|e| front(0, format!("{}: {e}", path.display())))?;
@@ -122,6 +131,49 @@ impl SourceId {
             _ => unreachable!("resolved standard module or file"),
         }
     }
+}
+
+// The staging engine uses the ordinary linker over a closed set of
+// sources. Paths are relative to the checkout, never the current directory.
+fn cmtt_source(path: &str) -> Result<String> {
+    macro_rules! embedded {
+        ($($file:literal),+ $(,)?) => {
+            match path {
+                $($file => Ok(include_str!(concat!("../../", $file)).into()),)+
+                _ => Err(front(0, format!("unknown embedded CMTT module {path}"))),
+            }
+        };
+    }
+    embedded!(
+        "interpreter/cmtt/bridge.risp",
+        "interpreter/cmtt/trace.risp",
+        "bootstrap/reader.risp",
+        "stdlib/cmtt/annotate.risp",
+        "stdlib/cmtt/binary.risp",
+        "stdlib/cmtt/compact-spans.risp",
+        "stdlib/cmtt/context.risp",
+        "stdlib/cmtt/diagnostics.risp",
+        "stdlib/cmtt/direct.risp",
+        "stdlib/cmtt/executable.risp",
+        "stdlib/cmtt/locations.risp",
+        "stdlib/cmtt/names.risp",
+        "stdlib/cmtt/origins.risp",
+        "stdlib/cmtt/phase-check.risp",
+        "stdlib/cmtt/phase-core.risp",
+        "stdlib/cmtt/phase-eval.risp",
+        "stdlib/cmtt/phases.risp",
+        "stdlib/cmtt/polymorphic.risp",
+        "stdlib/cmtt/reader.risp",
+        "stdlib/cmtt/syntax.risp",
+    )
+}
+
+/// Return ordinary linked source for the kernel. Calling interpreter
+/// preparation here would recursively enter the staging engine.
+pub(crate) fn embedded_cmtt() -> Result<String> {
+    let id = SourceId::Cmtt("interpreter/cmtt/bridge.risp".into());
+    let source = id.read(&Default::default())?;
+    Ok(load(id, source, Imports::EmbeddedOnly)?.text)
 }
 
 fn front(offset: usize, msg: impl Into<String>) -> Error {
@@ -259,18 +311,20 @@ type Edits = Vec<(usize, usize, String)>;
 
 fn reference(
     t: &Tree,
-    scope: &Scope,
+    scope: Option<&Scope>,
     root_names: &BTreeSet<String>,
     edits: &mut Edits,
 ) -> Result<()> {
     let key = t.atom()?;
-    match scope.get(key) {
+    match scope.and_then(|names| names.get(key)) {
         Some(mapped) if mapped != key => edits.push((t.start, t.end, mapped.clone())),
         None if root_names.contains(key) => {
-            return Err(front(
-                t.start,
-                format!("{key} is outside this module's imports"),
-            ))
+            let message = if scope.is_some() {
+                format!("{key} is outside this module's imports")
+            } else {
+                format!("{key} is private to the generated module")
+            };
+            return Err(front(t.start, message));
         }
         _ => {}
     }
@@ -279,7 +333,9 @@ fn reference(
 
 // Effect families participate in ordinary imports and aliases. Only the
 // prefix is a module name. The operation and clause binders stay local.
-fn operation_reference(t: &Tree, scope: &Scope, edits: &mut Edits) -> Result<()> {
+fn operation_reference(t: &Tree, scope: Option<&Scope>, edits: &mut Edits) -> Result<()> {
+    // The kernel resolves operation names in unlinked interaction probes.
+    let Some(scope) = scope else { return Ok(()) };
     let (family, _) = t
         .atom()?
         .split_once('.')
@@ -293,9 +349,20 @@ fn operation_reference(t: &Tree, scope: &Scope, edits: &mut Edits) -> Result<()>
     Ok(())
 }
 
+/// Apply module privacy to a REPL operand without rewriting it. The
+/// regular kernel checks all other names against the session declarations.
+pub(crate) fn check_interaction(t: &Tree, private: &BTreeSet<String>) -> Result<()> {
+    expression(t, None, private, &mut Edits::new())
+}
+
 // Only global reference positions are rewritten. A local binder, quoted data
 // or a same-spelled type parameter has independent lexical meaning.
-fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edits) -> Result<()> {
+fn expression(
+    t: &Tree,
+    scope: Option<&Scope>,
+    root: &BTreeSet<String>,
+    edits: &mut Edits,
+) -> Result<()> {
     let Node::List(parts) = &t.node else {
         return Ok(());
     };
@@ -332,7 +399,7 @@ fn expression(t: &Tree, scope: &Scope, root: &BTreeSet<String>, edits: &mut Edit
             }
             Ok(())
         }
-        ("ok" | "err", _) if !scope.contains_key(op) => {
+        ("ok" | "err", _) if scope.is_some_and(|names| !names.contains_key(op)) => {
             // Resolve these short constructor names in their own module.
             // A different module may define an ordinary function named ok or err.
             edits.push((head.start, head.end, format!("result-{op}")));
@@ -546,11 +613,13 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
         for form in &m.forms {
             match form.form().map_err(|e| at_module(e, m))? {
                 ("effect", [n, ..]) => {
-                    reference(n, &scope, &root_names, &mut edits).map_err(|e| at_module(e, m))?;
+                    reference(n, Some(&scope), &root_names, &mut edits)
+                        .map_err(|e| at_module(e, m))?;
                 }
                 ("def" | "view", [n, _, _, _, body]) => {
-                    reference(n, &scope, &root_names, &mut edits).map_err(|e| at_module(e, m))?;
-                    expression(body, &scope, &root_names, &mut edits)
+                    reference(n, Some(&scope), &root_names, &mut edits)
+                        .map_err(|e| at_module(e, m))?;
+                    expression(body, Some(&scope), &root_names, &mut edits)
                         .map_err(|e| at_module(e, m))?;
                 }
                 ("import" | "export", _) => {
@@ -728,4 +797,30 @@ pub(crate) fn editor_export(path: &Tree, name: &str) -> Option<String> {
         |t| matches!(t.form(), Ok(("def"|"view"|"effect",[n,..])) if n.atom().ok()==Some(name)),
     )?;
     Some(module.text[form.start..form.end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_identity_cannot_be_selected_by_a_restricted_document() {
+        let guest = load_restricted_buffer(
+            Path::new("interpreter/cmtt/bridge.risp"),
+            r#"(import "../../stdlib/cmtt/syntax.risp" atom)"#.into(),
+        );
+        assert!(matches!(guest, Err(e) if e.message.contains("may import only embedded")));
+        risp_kernel::prepare(&embedded_cmtt().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn generated_helpers_are_private_only_in_reference_positions() {
+        let private = BTreeSet::from(["hidden".to_string()]);
+        for form in read("(hidden 0) (fn-val hidden) ((inst hidden U32) 1)").unwrap() {
+            assert!(check_interaction(&form, &private).is_err());
+        }
+        for form in read("(quote (hidden 0)) (lambda ((hidden U32)) U32 hidden)").unwrap() {
+            check_interaction(&form, &private).unwrap();
+        }
+    }
 }

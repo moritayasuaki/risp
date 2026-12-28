@@ -299,3 +299,56 @@ fn every_cps_template_must_discharge_its_uninstantiated_continuation() {
         assert_eq!(prepare(&bad).unwrap_err().kind, Kind::StaticError);
     }
 }
+
+#[test]
+fn contextual_and_kernel_envelopes_share_the_preparation_boundary() {
+    let source = "(contextual (phases 1) (base)
+        (emit inc (U32) U32 (box ((x U32)) U32 (add x 1))))
+        (lf (theorem inc-at-41 (Returns (core inc) 41 42) (by-run inc 41 32)))";
+    let staged = source
+        .replace("contextual (phases 1)", "staged 1")
+        .replace("(box ", "(code ");
+    let ready = prepare(source).unwrap();
+    assert_eq!(analyze(source).unwrap(), ["inc"]);
+    assert_eq!(ready.residual(), prepare(&staged).unwrap().residual());
+    assert_eq!(ready.invoke("inc", &[], vec![w(41)]).unwrap(), w(42));
+    assert_eq!(
+        ready.emit_metadata().unwrap(),
+        risp_interpreter::comparison_image(source).unwrap()
+    );
+    let hidden = ready
+        .origins()
+        .iter()
+        .find(|o| o.kind == "template")
+        .unwrap();
+    assert_eq!(
+        &source[hidden.start..hidden.end],
+        "(box ((x U32)) U32 (add x 1))"
+    );
+    assert_eq!(
+        ready
+            .invoke(&hidden.name, &[], vec![w(0)])
+            .unwrap_err()
+            .kind,
+        Kind::InterfaceError
+    );
+    let false_claim = source.replace("41 42", "41 43");
+    assert_eq!(analyze(&false_claim).unwrap(), ["inc"]);
+    let err = prepare(&false_claim).unwrap_err();
+    assert_eq!(err.kind, Kind::StaticError);
+    assert!(err.offset >= source.find("(lf ").unwrap());
+    let mixed = format!("(def other () () U32 0)\n{source}");
+    assert_eq!(prepare(&mixed).unwrap_err().kind, Kind::FrontError);
+}
+
+#[test]
+fn compact_contexts_are_checked_before_execution() {
+    let program = include_str!("../../compiler/examples/open-code.risp");
+    let ready = prepare(program).unwrap();
+    assert_eq!(ready.public_names(), ["advance"]);
+    assert_eq!(ready.invoke("advance", &[], vec![w(39)]).unwrap(), w(42));
+    let bad = "(contextual (phases 1) (base)
+        (emit answer () U32 (if #t (lift U32 42) (box () U32 #f))))";
+    assert_eq!(analyze(bad).unwrap_err().kind, Kind::StaticError);
+    assert_eq!(prepare(bad).unwrap_err().kind, Kind::StaticError);
+}

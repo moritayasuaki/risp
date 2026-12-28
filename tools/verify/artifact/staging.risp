@@ -33,20 +33,20 @@
     (let-ok size (length-is (list-len sites) 1))
     (ok (list-get-or sites 0 ""))))
 
-(def wrapper () ((name String) (ts String) (ret String)) String
+(def wrapper () ((prefix String) (name String) (ts String) (ret String)) String
   (begin
     (let-mut params (list String))
     (let-mut args (list String))
     (for-each ty (children (string-concat ts ""))
       (begin
-        (let arg (string-concat "arg" (format-u32 (list-len args))))
+        (let arg (cat (list String (string-concat prefix "") "arg-" (format-u32 (list-len args)))))
         (assign-root params (list-push params (par (list String (string-concat arg "") ty))))
         (assign-root args (list-push args arg))
         (unit)))
     (let slot (cat (list String "( splice " ts " " (string-concat ret "") " _ " (string-join args " ") " )")))
     (template (par (list String "def" name "()" (par params) ret slot)))))
 
-(def expected-shape () ((kind String) (name String) (site String) (base String) (exports String)) (Result String)
+(def expected-shape () ((prefix String) (kind String) (name String) (site String) (base String) (exports String)) (Result String)
   (begin
     (let parts (children (string-concat site "")))
     (let op (list-get-or parts 0 ""))
@@ -72,7 +72,7 @@
             (let-ok tag (equal kind "export"))
             (let-ok emit (equal op "emit"))
             (let-ok exported (expect (string-contains exports site) "missing export"))
-            (ok (wrapper a b c)))))))))
+            (ok (wrapper prefix a b c)))))))))
 
 (def check-residual () ((source String) (residual String) (origins String) (ready String)
                         (damage Bool)) (Result String)
@@ -109,7 +109,12 @@
           (let-ok id (equal (member (list-get-or sites i (json-null)) "name") (string-concat name "")))
           (let private (if (string-equal kind "lift") #t (string-equal kind "template")))
           (let-ok fresh (expect (if private (if (string-contains source name) #f #t) #t) "stage name collision"))
-          (let-ok shape (expected-shape (string-concat kind "") (string-concat name "") site
+          (let obj (list-get-or sites i (json-null)))
+          (let-ok nodes (from-checked (json-get obj "calls") "missing call origins"))
+          (let-ok calls (from-checked (json-as-array nodes) "invalid call origins"))
+          (let target (call-target (list-get-or calls 0 (json-null))))
+          (let prefix (list-get-or (string-split target "package-") 0 ""))
+          (let-ok shape (expected-shape prefix (string-concat kind "") (string-concat name "") site
             (list-get-or bases i "") (string-concat exported "")))
           (let q (quote-lean (string-concat name "")))
           (assign-root expected (list-push expected (cat (list String "⟨" (string-concat q "") ", "
@@ -119,9 +124,6 @@
             (begin (assign-root signatures (map-put signatures (string-concat name "") sig)) (unit))))
           ;; Follow only backward edges. Rebuild the residual observation with
           ;; each concrete helper renamed to its slot's occurrence name.
-          (let obj (list-get-or sites i (json-null)))
-          (let-ok nodes (from-checked (json-get obj "calls") "missing call origins"))
-          (let-ok calls (from-checked (json-as-array nodes) "invalid call origins"))
           (let-mut captured (list String))
           (let-mut body (list-get-or parts 5 ""))
           (let-mut slot "h")
@@ -172,7 +174,14 @@
     (let-ok origins (command "target/debug/risp" (list String "origins" (string-concat file ""))))
     (let-ok ready (command "target/debug/risp" (list String "check" file)))
     (let-ok canonical (if (string-equal label "generated-inc")
-      (equal (string-concat residual "") (read-file "examples/generated-inc.residual.risp")) (ok (unit))))
+      ;; The archived proof fixes the old helper and wrapper names. The
+      ;; candidate must match the entire renamed reference byte for byte.
+      (begin
+        (let proved (read-file "examples/generated-inc.residual.risp"))
+        (let first (replace-all proved "__risp_stage_2" "__cm-package-0"))
+        (let second (replace-all first "__risp_stage_3" "__cm-package-1"))
+        (equal (string-concat residual "") (replace-all second "arg0" "__cm-arg-0")))
+      (ok (unit))))
     (let-ok body (check-residual source residual origins ready (string-equal label "specialize-three")))
     (let ns (replace-all label "-" "_"))
     (from-tagged (try-append-file lean (cat (list String "\nnamespace " (string-concat ns "") "\n" body "end " ns "\n"))))))

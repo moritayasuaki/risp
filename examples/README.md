@@ -128,7 +128,7 @@ target/debug/risp residual examples/generated-inc.risp
 target/debug/risp run examples/generated-inc.risp inc '(word 41)'
 ```
 
-The generator lifts the word `1` and splices it into the public function. Its LF declaration proves `inc(41) = 42` by replaying the generated program. The release suite checks the LF proof and compares the exact generated residual with the distributed file. Lean proves that for every 32-bit input, the public wrapper calls the template and its nullary lifted helper, finishes cleanup and returns the wrapping increment. [Staged source](generated-inc.risp) · [Generated residual](generated-inc.residual.risp) · [All-input residual proof](GeneratedExample.lean)
+The generator lifts the word `1` and splices it into the public function. Its LF declaration proves `inc(41) = 42` by replaying the generated program. The distributed residual preserves the names in the original all-input proof. The release suite checks the LF proof and compares CMTT output byte for byte with that file after renaming the two helpers and the wrapper parameter to their CMTT names. Lean proves that for every 32-bit input, the public wrapper calls the template and its nullary lifted helper, finishes cleanup and returns the wrapping increment. [Staged source](generated-inc.risp) · [Generated residual](generated-inc.residual.risp) · [All-input residual proof](GeneratedExample.lean)
 
 ## Count an improper list
 

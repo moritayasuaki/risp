@@ -1,0 +1,115 @@
+;; Run the worker protocol without a process grant. The restricted ordinary
+;; checker stands in for the kernel between the two pure entry points.
+(import "../../cmtt/bridge.risp" cmtt-plan cmtt-plan-source cmtt-build)
+(import "../../../stdlib/cmtt/reader.risp" core-valid-token)
+(import "../../../stdlib/cmtt.risp" cmtt-prepare-restricted)
+(import "../../../stdlib/cmtt/syntax.risp" items atom copy-map same-node)
+(import "../../../stdlib/cmtt/locations.risp" child)
+(import "../../../stdlib/cmtt/diagnostics.risp" start-of)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def value () ((fields (Map Json)) (key String)) String
+  (atom (map-get-or fields key (json-null))))
+
+(def checked () ((source String)) (Result Json)
+  (begin
+    (let request (copy-map (cmtt-plan-source source)))
+    (let-ok ordinary (cmtt-prepare-restricted (value (copy-map (json-object request)) "templates")))
+    (let-ok clear (expect (string-equal (json-kind (map-get-or request "pending" (json-null))) "null")
+      "unexpected deferred generator error"))
+    (let built (copy-map (cmtt-build (map-get-or request "plan" (json-null)) 1000000)))
+    (let-ok same (expect (same-node (map-get-or request "public" (json-null))
+      (map-get-or built "public" (json-null))) "analysis and preparation disagree"))
+    (let-ok core (cmtt-prepare-restricted (value (copy-map (json-object built)) "text")))
+    (ok (json-object built))))
+
+(def test-phases-and-private-names () () (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(lf (family Prop type) (rule __cm-package-0 Prop))"
+      "(contextual (phases 2) (base (def two () () U32 2))"
+      " (emit answer () U32 (box () (Code () U32) (box () U32 (add 40 (two))))))") "\n"))
+    (let-ok image (checked (string-concat source "")))
+    (let data (copy-map image))
+    (let-ok names (expect (same-node (map-get-or data "public" (json-null))
+      (json-array (list Json (json-string "two") (json-string "answer")))) "helper leaked"))
+    (let report (atom (map-get-or data "report" (json-null))))
+    (let-ok trace (expect (string-contains report "Stage 2\n  answer → __cm0-package-1") report))
+    (let text (atom (map-get-or data "text" (json-null))))
+    (let-ok same-name (expect (string-contains text "(def answer () () U32 (__cm0-package-1))") text))
+    (let-ok reference (cmtt-prepare-restricted source))
+    (expect (same-node (map-get-or data "origins" (json-null))
+      (map-get-or (copy-map reference) "origins" (json-null))) "inconsistent source or call spans")))
+
+(def test-projected-sites () () (Result Unit)
+  (begin
+    (let prefix "(staged 1 (base (def snow () () String \"雪\")) (emit f () U32 (code () U32 ")
+    (let request (copy-map (cmtt-plan-source (string-concat prefix "(add 1 2))))"))))
+    (let loc (child (child (map-get-or request "sites" (json-null)) 2) 5))
+    (let size (bytes-len (bytes-from-utf8 prefix)))
+    (expect (i64-equal (u32-to-i64 (start-of loc)) size) "lost UTF-8 template location")))
+
+(def test-check-before-generation () () (Result Unit)
+  (begin
+    (let invalid (cmtt-plan-source
+      "(staged 1 (base) (emit answer () U32 (if #t (lift U32 42) (code () U32 #f))))"))
+    (let templates (value (copy-map invalid) "templates"))
+    (let-ok rejected (match-result (cmtt-prepare-restricted templates)
+      (ok _ (err Unit "discarded template escaped validation"))
+      (err _ (ok (unit)))))
+    (let bad (copy-map (cmtt-plan-source "(staged 1 (base) (emit f () U32 (lift U32 #f)))")))
+    (let issue (copy-map (map-get-or bad "pending" (json-null))))
+    (let-ok mismatch (expect (string-equal (value issue "class") "StaticError") "missing deferred error"))
+    (let valid (copy-map (cmtt-plan-source
+      "(staged 1 (base) (emit f () U32 (fold-u32 4294967295 (a (Code () U32) (lift U32 0)) a)))")))
+    (let-ok public (expect (lex-equal (list-len (items (map-get-or valid "public" (json-null)))) 1)
+      "analysis ran the generator"))
+    (let limit (cmtt-build (map-get-or valid "plan" (json-null)) 0))
+    (expect (string-equal (value (copy-map limit) "class") "Limit") "budget was ignored")))
+
+(def test-compact-closure () () (Result Unit)
+  (begin
+    (let-ok image (checked (string-join (list String
+      "(contextual (letbox n (box () U32 21))"
+      "(emit answer (box () U32 (add (clo n ()) (clo n ())))))") " ")))
+    (let text (value (copy-map image) "text"))
+    (expect (string-contains text "(add (__cm-package-0) (__cm-package-0))") text)))
+
+(def test-quoted-tokens () () (Result Unit)
+  (begin
+    (let-ok raw (expect (core-valid-token "\"雪\"") "rejected raw UTF-8"))
+    (let-ok escaped (expect (core-valid-token "\"a\\\"b\\n\"") "rejected an escape"))
+    (list-fold (list String "\"x\" (extra)" "\"x\"\"y\"" "\"x\\\"" "\"x\"\n"
+        "\"a\nb\"" "\"a\u{7f}b\"" "\"a\u{80}b\"" "\"a\u{9f}b\"")
+      (ok (unit))
+      (lambda ((prior (Result Unit)) (text String)) (Result Unit)
+        (begin (let-ok previous prior)
+          (expect (if (core-valid-token text) #f #t) "accepted a malformed literal"))))))
+
+;; Simulate the kernel's parsed input. Inspecting a large template should
+;; never put part of a UTF-8 record in the bounded desktop reply.
+(def test-structured-plan () () (Result Unit)
+  (begin
+    (let-mut text "雪")
+    (for-each ignored (list U32 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)
+      (begin (assign-root text (string-concat (string-concat text "") text)) (unit)))
+    (let q (json-string (string-join (list String "\"" text "\"") "")))
+    (let box (json-array (list Json (json-string "code") (json-array (list Json)) (json-string "String") q)))
+    (let emit-row (json-array (list Json (json-string "emit") (json-string "text") (json-array (list Json))
+      (json-string "String") box)))
+    (let tree (json-array (list Json (json-string "staged") (json-string "1")
+      (json-array (list Json (json-string "base"))) emit-row)))
+    (let planned (copy-map (cmtt-plan tree (json-null) (json-array (list Json)))))
+    (let result (copy-map (cmtt-build (map-get-or planned "plan" (json-null)) 1000000)))
+    (expect (string-equal (value result "report") "Stage 1\n  text → __cm-package-0\n\n… Stage trace truncated.\n")
+      "truncated a package mid-record")))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok phases (test-phases-and-private-names))
+    (let-ok locations (test-projected-sites))
+    (let-ok checked-first (test-check-before-generation))
+    (let-ok compact (test-compact-closure))
+    (let-ok tokens (test-quoted-tokens))
+    (test-structured-plan)))

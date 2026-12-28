@@ -105,6 +105,8 @@ risp residual examples/generated-inc.risp
 risp check examples/generated-inc.risp
 ```
 
+The CLI and desktop editor use [CMTT preparation](stdlib/cmtt/README.md#direct-cli-and-desktop-preparation) for both staged and contextual code. The editor shows the same generated names and call sites that the checker used. The linked increment example retains the original helper names used by its proof.
+
 From the checkout, use the [CMTT front end](stdlib/cmtt/README.md#cli-compiler-and-editor) for both `staged` and `contextual` programs. It runs on an existing interpreter. The last command asks the editor to find the definition referenced in the LF theorem.
 
 ```sh
@@ -186,7 +188,7 @@ Run `cargo tasks bootstrap` to build the core compiler written in risp. It compi
 | Component | Specification | Implementation |
 |---|---|---|
 | Reader, core and ownership | [Kernel §§1–7, 10–11](spec/risp-kernel-spec.md) | [Kernel crate](kernel/src/lib.rs), [flow analysis](kernel/src/flow.rs), [runtime machine](kernel/src/runtime.rs) |
-| Staging and proofs | [Kernel §§13–18 and 23](spec/risp-kernel-spec.md), [canonical replay height](risp-replay-fuel.md) | [Staged preparation](interpreter/src/stage.rs), [LF checker](interpreter/src/lf.rs) |
+| Staging and proofs | [Kernel §§13–18 and 23](spec/risp-kernel-spec.md), [canonical replay height](risp-replay-fuel.md) | [CMTT preparation](interpreter/cmtt/bridge.risp), [kernel adapter](interpreter/src/stage.rs), [LF checker](interpreter/src/lf.rs) |
 | Interpreter and host calls | [Interpreter §§19–20](spec/risp-interpreter-spec.md) | [Preparation and invocation API](interpreter/src/lib.rs), [portable values](interpreter/src/host.rs) |
 | Compiler | [Compiler §§8–9](spec/risp-compiler-spec.md) | [Rust emitter](compiler/src/lib.rs), [verified translations and native checks](compiler/README.md) |
 | Editor | [Desktop walkthrough](spec/tooling.md#use-the-graphical-editor), [structural editing](spec/risp-editor-spec.md), [snapshot format](spec/risp-draft-interchange.md) | [Desktop editor in risp](interpreter/editor/editor.risp), [headless editor commands](draft/README.md) |

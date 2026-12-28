@@ -235,7 +235,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
     if op == "metadata" && argv.len() == 0 {
         print!(
             "{}",
-            risp_compiler::comparison_image(input.source()).map_err(|e| input.locate(e))?
+            risp_interpreter::comparison_image(input.source()).map_err(|e| input.locate(e))?
         );
         return Ok(0);
     }

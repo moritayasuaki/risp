@@ -230,3 +230,64 @@ fn staged_module_is_prepared_before_interactions() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "(word 42)\n");
 }
+
+#[test]
+fn contextual_editor_runs_share_the_checked_draft_with_interactions() {
+    let project = EditorProject::new();
+    for (mode, module) in [
+        (
+            "--editor-buffer",
+            include_str!("../../compiler/examples/advance.risp"),
+        ),
+        (
+            "--trusted-editor-buffer",
+            include_str!("../../compiler/examples/open-code.risp"),
+        ),
+    ] {
+        let source = format!("(let n (advance 36))\n{module}");
+        let output = project.run_mode(mode, &source, ":type (advance n)\n(advance n)\n");
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"U32\n(word 42)\n");
+    }
+}
+
+#[test]
+fn private_packages_are_visible_only_to_the_generated_definitions() {
+    let project = EditorProject::new();
+    let output = project.run(
+        "(contextual (phases 1) (base) (emit answer () U32 (box () U32 42)))",
+        ":type (__cm-package-0)\n\
+         (invoke (fn-val __cm-package-0))\n\
+         (def leak () () U32 (__cm-package-0))\n\
+         (def __cm-package-0 () () U32 0)\n\
+         (let __cm-package-0 1)\n\
+         (add (answer) __cm-package-0)\n",
+    );
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{errors}");
+    assert_eq!(
+        errors.matches("private to the generated module").count(),
+        4,
+        "{errors}"
+    );
+    assert_eq!(output.stdout, b"(word 43)\n");
+}
+
+#[test]
+fn contextual_wrappers_do_not_gain_file_access_in_the_console() {
+    let project = EditorProject::new();
+    let output = project.run(
+        r#"(contextual (phases 1) (base)
+            (emit save () Unit (box () Unit (write-file "notes.txt" "changed"))))"#,
+        ":effects (save)\n(save)\n",
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"(write-file)\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("permission denied: write-file"), "{errors}");
+    assert!(!project.0.join("project/notes.txt").exists());
+}

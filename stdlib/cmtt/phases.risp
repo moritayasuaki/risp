@@ -12,7 +12,7 @@
 (import "syntax.risp" items atom head tail render join-args copy-map)
 (import "std/test" expect)
 (import "diagnostics.risp" front problem during first-error is-front prepared check-result program-result start-of number)
-(export plan-stage stage-with stage-verdict stage-result check-phases run-phases run-linked residual-forms inspect-phases inspect-phase inspect-through)
+(export plan-templates stage-public finish-stage build-error plan-stage stage-with stage-verdict stage-result check-phases run-phases run-linked residual-forms inspect-phases inspect-phase inspect-through)
 
 ;; At every intermediate phase the export must be a nullary package
 ;; returning the package expected by the following phase.
@@ -44,8 +44,10 @@
 
 ;; Reserve the same private namespace for validation, evaluation and
 ;; linking. A whole program also reserves names occurring in its LF blocks.
-(def plan-stage () ((program Json) (imports (List Json)) (reserved Json) (span Json)
-    (check (Fn ((List Json) Json) Json)))
+;; Split at the ordinary checker boundary. Embedders can check these
+;; templates in process and stop here for analysis. A generator type
+;; mismatch stays deferred until the ordinary front end has succeeded.
+(def plan-templates () ((program Json) (imports (List Json)) (reserved Json) (span Json))
     (Result (Pair (Pair U32 String) Json))
   (begin
     (let rows (items program))
@@ -81,12 +83,36 @@
             (unit)))
         (let-ok aliases (phase-tokens (json-array imports)))
         (let prefix (fresh-prefix (json-array (list Json (json-array rows) (json-array imports) reserved))))
-        (let errors (list Json pending))
-        (let-ok core (if (is-front (list-get-or errors 0 (json-null))) (ok (json-null))
+        (let deferred (list Json pending))
+        (let-ok request (if (is-front (list-get-or deferred 0 (json-null)))
+          (ok (list-get-or deferred 0 (json-null)))
           (templates-with (string-concat prefix "") n (tail (list-get-or rows 2 (json-null)))
-            exports imports (json-array loc) check)))
-        (let issue (if (string-equal (json-kind core) "null") (list-get-or errors 0 (json-null)) core))
-        (ok (pair (pair n prefix) issue))))))
+            exports imports (json-array loc)
+            (lambda ((defs (List Json)) (sites Json)) Json
+              (begin
+                (let data (map-put (map-empty Json) "definitions" (json-array defs)))
+                (let located (map-put data "sites" sites))
+                (json-object (map-put located "pending" (list-get-or deferred 0 (json-null)))))))))
+        (ok (pair (pair n prefix) request))))))
+
+(def plan-stage () ((program Json) (imports (List Json)) (reserved Json) (span Json)
+    (check (Fn ((List Json) Json) Json))) (Result (Pair (Pair U32 String) Json))
+  (begin
+    (let-ok plan (plan-templates program imports reserved span))
+    (let data (copy-map (field plan 1)))
+    (let issue (if (map-has data "definitions")
+      (begin
+        (let defs (items (map-get-or data "definitions" (json-null))))
+        (let core (invoke check defs (map-get-or data "sites" (json-null))))
+        (if (string-equal (json-kind core) "null") (map-get-or data "pending" (json-null)) core))
+      (json-object data)))
+    (ok (pair (field plan 0) issue))))
+
+(def stage-public () ((rows (List Json))) (List Json)
+  (begin
+    (let base (list-filter (tail (list-get-or rows 2 (json-null)))
+      (lambda ((entry Json)) Bool (string-equal (head entry) "def"))))
+    (export-names (join-args base (after-fields rows 3)))))
 
 ;; Slots are the only occurrences of private package names. Mark reachable
 ;; packages in one backward pass since every slot predates its containing

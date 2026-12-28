@@ -1,0 +1,100 @@
+;; Private in-process ABI for the CLI and desktop editor. Only plain
+;; definitions cross the ordinary checker boundary. The host retains the
+;; original LF trees and never evaluates a generator before that check.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "../../stdlib/cmtt/reader.risp" core-read-spans core-error-site)
+(import "../../stdlib/cmtt/syntax.risp" items head atom render copy-map)
+(import "../../stdlib/cmtt/diagnostics.risp" front problem number index-of)
+(import "../../stdlib/cmtt/executable.risp" normalize)
+(import "../../stdlib/cmtt/annotate.risp" check-sites)
+(import "../../stdlib/cmtt/phases.risp" plan-templates stage-public finish-stage build-error)
+(import "trace.risp" stage-report)
+(export cmtt-plan cmtt-build cmtt-plan-source)
+
+(def source-text () ((forms Json)) Json
+  (json-string (string-join (list-map (items forms) (fn-val render)) "\n")))
+
+;; The host has already read the module. Token strings preserve literal
+;; spellings and the parallel span tree preserves the editor coordinates.
+(def cmtt-plan () ((tree Json) (span Json) (blocks Json)) Json
+  (begin
+    (let src (items tree))
+    (let loc (items span))
+    (match-result (normalize (json-array src))
+      (ok normalized
+        (begin
+          (let rows (items normalized))
+          (let sites (check-sites (json-array src) (json-array loc) (json-array rows)))
+          (match-result (plan-templates (json-array rows) (list Json) blocks sites)
+            (ok checked
+              (begin
+                (let data (copy-map (field checked 1)))
+                (if (map-has data "definitions")
+                  (begin
+                    (let names (json-array (stage-public (items (json-array rows)))))
+                    (let raw (map-put (map-empty Json) "input" (json-array src)))
+                    (let written (map-put (map-put raw "spans" (json-array loc)) "staged" (json-array rows)))
+                    (let params (map-put written "depth" (number (field (field checked 0) 0))))
+                    (let plan (map-put params "prefix" (json-string (field (field checked 0) 1))))
+                    (let defs (source-text (map-get-or data "definitions" (json-null))))
+                    (let check (map-put (map-put (map-empty Json) "templates" defs) "public" names))
+                    (let request (map-put check "sites" (map-get-or data "sites" (json-null))))
+                    (let deferred (map-put request "pending" (map-get-or data "pending" (json-null))))
+                    (let info (map-put deferred "metadata" (json-string (render (json-array rows)))))
+                    (json-object (map-put info "plan" (json-object plan))))
+                  (json-object data))))
+            (err why (front why (json-array loc))))))
+      (err why (front why (json-array loc))))))
+
+;; The same entry is testable from a source checkout on older binaries.
+(def cmtt-plan-source () ((source String)) Json
+  (match-result (core-read-spans (string-concat source ""))
+    (ok parsed
+      (begin
+        (let-mut blocks (list Json))
+        (let-mut code (list Json))
+        (let-mut sites (list Json))
+        (let-mut i 0)
+        (for-each form (field parsed 0)
+          (begin
+            (let row (items form))
+            (drop (if (string-equal (head (json-array row)) "lf")
+              (begin (assign-root blocks (list-push blocks (json-array row))) (unit))
+              (begin
+                (assign-root code (list-push code (json-array row)))
+                (assign-root sites (list-push sites (list-get-or (field parsed 1) i (json-null))))
+                (unit))))
+            (assign-root i (add i 1))
+            (unit)))
+        (let span (list-get-or sites 0 (json-null)))
+        (if (lex-equal (list-len code) 1)
+          (cmtt-plan (list-get-or code 0 (json-null)) span (json-array blocks))
+          (front "expected one staged envelope" span))))
+    (err why
+      (begin
+        (let kind (if (string-equal why "source nesting exceeds 256") "Limit" "ReadError"))
+        (let pos (core-error-site source (string-concat why "")))
+        (problem kind why pos)))))
+
+;; Only the host supplies this continuation, from its checked request.
+;; No source path, environment, process or user-provided callback is used.
+(def cmtt-build () ((continuation Json) (budget U32)) Json
+  (begin
+    (let plan (copy-map continuation))
+    (let depth (index-of (map-get-or plan "depth" (json-null))))
+    (let prefix (atom (map-get-or plan "prefix" (json-null))))
+    (let src (map-get-or plan "input" (json-null)))
+    (let stage (map-get-or plan "staged" (json-null)))
+    (if (if (is-zero depth) #t (i64-gt (u32-to-i64 depth) +128))
+      (problem "HostError" "invalid CMTT continuation" 0)
+      (match-result (finish-stage stage src (map-get-or plan "spans" (json-null))
+        (list Json) budget (pair depth prefix))
+        (ok image
+          (begin
+            (let data (copy-map image))
+            (let text (source-text (map-get-or data "residual" (json-null))))
+            (let output (map-put (map-empty Json) "text" text))
+            (let named (map-put output "public" (map-get-or data "public" (json-null))))
+            (let info (map-put named "origins" (map-get-or data "origins" (json-null))))
+            (json-object (map-put info "report" (json-string (stage-report (json-object data)))))))
+        (err why (build-error why (map-get-or plan "spans" (json-null))))))))

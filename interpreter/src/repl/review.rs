@@ -83,10 +83,7 @@ fn check_effects(document: &Path, snapshot: String) -> Result<(String, String)> 
         let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
         let mut check = || -> Result<()> {
             let (expr, binding) = form_parts(&t, &source)?;
-            let (probe, entry, ty) = session.probe(
-                &source[expr.start..expr.end],
-                Some((document, &source, expr.start)),
-            )?;
+            let (probe, entry, ty) = session.probe(expr, &source, Some(document))?;
             let spelling = host::encode_type(&ty);
             validate_binding(&ty, &binding)?;
             // The initial probe drops its operand. Check an expression that
@@ -148,16 +145,11 @@ pub fn inspect_editor(
             &crate::modules::mask_shebang(source),
         )?),
         "stages" => {
-            let (_, ready, source, _) = editor_source(document, source, Access::Console)?;
-            let mut report = String::new();
-            for t in risp_kernel::read(&source)? {
-                if matches!(t.form(), Ok(("staged", _))) {
-                    report.push_str(&crate::stage::inspect(&t)?);
-                }
-            }
-            if report.is_empty() {
-                report.push_str("No staged envelope in this draft.\n");
-            }
+            let (_, ready, _, _) = editor_source(document, source, Access::Console)?;
+            let mut report = ready
+                .stage_report()
+                .unwrap_or("No staged envelope in this draft.\n")
+                .to_owned();
             report.push_str("\nResidual definitions\n\n");
             let text = ready.residual();
             let mut end = (256 * 1024usize)

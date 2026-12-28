@@ -252,7 +252,7 @@ fn scenario(name: &str, steps: &[&str]) {
                 wait_for(&mut editor, |v| {
                     let r = v.review.borrow();
                     r.contains("Stage 1")
-                        && r.contains("(add x (__risp_stage_")
+                        && r.contains("(add x (__cm-package-")
                         && r.contains("Residual")
                         && r.contains("(def inc")
                 })

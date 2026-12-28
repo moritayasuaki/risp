@@ -1,0 +1,96 @@
+;; Inspect the already prepared image, including intermediate allocations
+;; that are no longer present in the ordinary linked program.
+(import "../../cmtt/trace.risp" stage-report stage-view)
+(import "../../../stdlib/cmtt.risp" cmtt-prepare-restricted)
+(import "std/test" expect)
+
+(def test-ordinary-module () () (Result Unit)
+  (begin
+    (let-ok program (cmtt-prepare-restricted "(def answer () () U32 42)"))
+    (let image (json-as-object program))
+    (let trace (stage-report (json-object (field image 1))))
+    (let listing (stage-view (json-object (field image 1))))
+    (let-ok empty (expect (string-equal trace "") "ordinary programs must not invent a stage"))
+    (let-ok hint (expect (string-contains listing "No staged envelope") "missing ordinary module hint"))
+    (expect (string-contains listing "(def answer () () U32 42)") "lost ordinary definitions")))
+
+(def test-shared-package () () (Result Unit)
+  (begin
+    (let-ok image (cmtt-prepare-restricted
+      "(staged 1 (base) (emit f () U32 (glet k (Code () U32) (lift U32 21) (code () U32 (add (splice () U32 k) (splice () U32 k))))))"))
+    (let trace (stage-report image))
+    (expect (string-equal trace (string-join (list String
+      "Stage 1\n  f → __cm-package-1\n"
+      "\n__cm-package-0 · lift\n(code () U32 21)\n"
+      "\n__cm-package-1 · template\n(code () U32 (add (__cm-package-0) (__cm-package-0)))\n\n") ""))
+      trace)))
+
+(def roots () ((text String)) (Result Unit)
+  (begin
+    (let-ok next (expect (string-contains text "  next → ") "missing next"))
+    (expect (string-contains text "  zero → ") "missing zero")))
+
+(def test-active-packages () () (Result Unit)
+  (begin
+    (let-ok image (cmtt-prepare-restricted (string-join (list String
+      "(staged 2 (base)"
+      "(emit next () U32 (code () (Code () U32)"
+      "  (glet unused (Code () U32) (lift U32 9876)"
+      "    (code () U32 (splice () U32 (lift U32 (add 2 3)))))))"
+      "(emit zero () U32 (code () (Code () U32) (lift U32 0))))") "\n")))
+    (let parts (string-split (stage-report image) "Stage 2\n"))
+    (let first (list-get-or parts 0 ""))
+    (let last (list-get-or parts 1 ""))
+    (let-ok a (roots (string-concat first "")))
+    (let-ok b (roots (string-concat last "")))
+    (let-ok nested (expect (string-contains first "(splice () U32 (lift U32 (add 2 3)))") first))
+    (let-ok five (expect (string-contains last "(code () U32 5)") (string-concat last "")))
+    (let-ok zero (expect (string-contains last "(code () U32 0)") (string-concat last "")))
+    (let-ok dead (expect (if (string-contains last "9876") #f #t) "unused lift in the second stage"))
+    (expect (if (string-contains last "splice") #f #t) "obsolete template in the second stage")))
+
+;; Snapshot definitions are deltas. A later root may refer to a slot
+;; allocated before the start of its own snapshot.
+(def history () ((body String)) (Result Json)
+  (begin
+    (let value (json-stringify (json-string body)))
+    (let-ok graph (json-parse (string-join (list String
+      "{\"phases\":[[\"phase\",\"0\",[\"packages\",[\"def\",\"prior\",[],[],\"U32\","
+      (string-concat value "") "]],[\"roots\",[\"answer\",\"prior\"]]],"
+      "[\"phase\",\"1\",[\"packages\",[\"def\",\"next\",[],[],\"U32\",[\"prior\"]]],"
+      "[\"roots\",[\"answer\",\"next\"]]]],\"phaseOrigins\":["
+      "[{\"name\":\"prior\",\"kind\":\"lift\",\"calls\":[]}],"
+      "[{\"name\":\"next\",\"kind\":\"template\",\"calls\":[{\"target\":\"prior\"}]}]],"
+      "\"forms\":[" value "]}") "")))
+    (ok graph)))
+
+(def test-previous-allocations () () (Result Unit)
+  (begin
+    (let-ok graph (history "42"))
+    (let parts (string-split (stage-report graph) "Stage 2\n"))
+    (let last (list-get-or parts 1 ""))
+    (expect (string-equal last
+      "  answer → next\n\nprior · lift\n(code () U32 42)\n\nnext · template\n(code () U32 (prior))\n\n") last)))
+
+(def large () ((text String)) String
+  (if (i64-gt (bytes-len (bytes-from-utf8 (string-concat text ""))) +262144) text
+    (large (string-concat (string-concat text "") text))))
+
+(def test-utf8-limits () () (Result Unit)
+  (begin
+    (let-ok graph (history (large "雪")))
+    (let image (json-as-object graph))
+    (let trace (stage-report (json-object (field image 1))))
+    (let listing (stage-view (json-object (field image 1))))
+    (let-ok whole (expect (string-equal trace "Stage 1\n  answer → prior\n\n… Stage trace truncated.\n")
+      "trace cut a package or missed the byte limit"))
+    (let-ok notice (expect (string-contains listing "Residual truncated") "missing truncation notice"))
+    (expect (i64-le (bytes-len (bytes-from-utf8 listing)) +262144) "stage view too large")))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok ordinary (test-ordinary-module))
+    (let-ok reused (test-shared-package))
+    (let-ok phases (test-active-packages))
+    (let-ok prior (test-previous-allocations))
+    (test-utf8-limits)))

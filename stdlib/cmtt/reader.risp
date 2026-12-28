@@ -38,10 +38,16 @@
 ;; comment. Re-scan string literals and insist on exactly the input bytes.
 (def core-valid-token () ((token String)) Bool
   (if (string-contains token "\"")
-    (match-result (lex-tokens (string-concat token "") "")
-      (ok words (if (lex-equal (list-len words) 1)
-        (string-equal (list-get-or words 0 "") token) #f))
-      (err _ #f))
+    (begin
+      ;; The kernel regex primitive can check an entire unescaped literal
+      ;; without allocating a list of boxed bytes for each template pass.
+      ;; Escapes and any nonmatch still go through the full token reader.
+      (let raw (regex-test "^\"[^\"\\\\\u{0}-\u{1f}\u{7f}-\u{9f}]*\"$" (string-concat token "")))
+      (if (if (field raw 0) (field (field raw 1) 0) #f) #t
+        (match-result (lex-tokens (string-concat token "") "")
+          (ok words (if (lex-equal (list-len words) 1)
+            (string-equal (list-get-or words 0 "") token) #f))
+          (err _ #f))))
     (core-atom token)))
 
 (def core-read () ((source String)) (Result (List Json))
