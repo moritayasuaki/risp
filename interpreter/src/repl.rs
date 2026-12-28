@@ -11,7 +11,7 @@ pub mod symbols;
 pub mod views;
 use crate::{host, modules, HostIo, ProcessHost, Ready, Type, Value};
 use risp_kernel::{binding_name, read, ExprNode, Stmt, Tree};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -49,6 +49,7 @@ impl Access {
 
 struct Session {
     declarations: Vec<(Option<String>, String)>,
+    private_helpers: BTreeSet<String>,
     bindings: BTreeMap<String, (Type, Value)>,
     host: ProcessHost,
     access: Access,
@@ -104,6 +105,7 @@ impl Session {
     fn new(access: Access) -> Self {
         Self {
             declarations: Vec::new(),
+            private_helpers: BTreeSet::new(),
             bindings: BTreeMap::new(),
             host: ProcessHost::default(),
             access,
@@ -146,9 +148,20 @@ impl Session {
 
     fn probe(
         &self,
-        expr: &str,
-        origin: Option<(&Path, &str, usize)>,
+        operand: &Tree,
+        text: &str,
+        document: Option<&Path>,
     ) -> Result<(Ready, String, Type)> {
+        if !self.private_helpers.is_empty() {
+            modules::check_interaction(operand, &self.private_helpers).map_err(|err| {
+                if let Some(file) = document {
+                    crate::diagnostic::annotate(err, &file.to_string_lossy(), text)
+                } else {
+                    err
+                }
+            })?;
+        }
+        let expr = &text[operand.start..operand.end];
         let mut entry = "__risp_repl".to_owned();
         // Dropping an expression accepts every result type, including closures.
         // Inspect the checked operand without evaluating it.
@@ -181,8 +194,7 @@ impl Session {
                 Err(mut e) => {
                     // Only translate offsets in the original operand. Imported
                     // definitions retain their own source coordinates.
-                    if let (Some((file, text, start)), Some(error)) =
-                        (origin, e.downcast_mut::<crate::Error>())
+                    if let (Some(file), Some(error)) = (document, e.downcast_mut::<crate::Error>())
                     {
                         if error
                             .location
@@ -190,7 +202,7 @@ impl Session {
                             .is_some_and(|loc| loc.file == "<repl>")
                             && (expr_start..expr_start + expr.len()).contains(&error.offset)
                         {
-                            error.offset = start + (error.offset - expr_start);
+                            error.offset = operand.start + (error.offset - expr_start);
                             *error = crate::diagnostic::annotate(
                                 error.clone(),
                                 &file.to_string_lossy(),
@@ -213,8 +225,15 @@ impl Session {
         Ok((probe, entry, ty))
     }
 
-    fn expression(&mut self, expr: &str, mode: Mode, binding: Binding) -> Result<()> {
-        let (probe, entry, ty) = self.probe(expr, None)?;
+    fn expression(
+        &mut self,
+        operand: &Tree,
+        text: &str,
+        mode: Mode,
+        binding: Binding,
+    ) -> Result<()> {
+        let (probe, entry, ty) = self.probe(operand, text, None)?;
+        let expr = &text[operand.start..operand.end];
         let spelling = host::encode_type(&ty);
         match mode {
             Mode::Type => {
@@ -254,16 +273,25 @@ impl Session {
         let source = |t: &Tree| &text[t.start..t.end];
         if mode == Mode::Evaluate {
             match t.form() {
-                Ok(("def" | "view" | "effect", [name, ..])) => {
-                    return self.declare(Some(binding_name(name)?), source(t))
+                Ok((kind @ ("def" | "view" | "effect"), [name, rest @ ..])) => {
+                    let name = binding_name(name)?;
+                    if self.private_helpers.contains(&name) {
+                        return Err(format!("{name} is private to the generated module").into());
+                    }
+                    if !self.private_helpers.is_empty() {
+                        if let ("def" | "view", [_, _, _, body]) = (kind, rest) {
+                            modules::check_interaction(body, &self.private_helpers)?;
+                        }
+                    }
+                    return self.declare(Some(name), source(t));
                 }
                 Ok(("import", _)) => return self.declare(None, source(t)),
                 _ => {}
             }
             let (expr, binding) = form_parts(t, text)?;
-            return self.expression(source(expr), mode, binding);
+            return self.expression(expr, text, mode, binding);
         }
-        self.expression(source(t), mode, None)
+        self.expression(t, text, mode, None)
     }
 }
 
@@ -337,6 +365,14 @@ fn run_buffer(source_name: &Path, snapshot: String, access: Access) -> Result<()
     interactions(session)
 }
 
+fn document_item(t: &Tree) -> bool {
+    crate::envelope(t)
+        || matches!(
+            t.form(),
+            Ok(("def" | "view" | "effect" | "import" | "export" | "lf", _))
+        )
+}
+
 fn editor_source(
     source_name: &Path,
     source: String,
@@ -347,15 +383,7 @@ fn editor_source(
     let (declarations, expressions): (Vec<_>, Vec<_>) = read(&source)
         .map_err(|e| crate::diagnostic::annotate(e, &label, &source))?
         .into_iter()
-        .partition(|t| {
-            matches!(
-                t.form(),
-                Ok((
-                    "def" | "view" | "effect" | "import" | "export" | "lf" | "staged",
-                    _
-                ))
-            )
-        });
+        .partition(document_item);
 
     // Preserve byte positions and line breaks so the module checker reports
     // errors against the document even when expressions precede its definitions.
@@ -373,10 +401,16 @@ fn editor_source(
     // Staged definitions become ordinary functions only after preparation.
     // For ordinary programs keep the import declarations, including aliases,
     // so expressions in the editor share the document's vocabulary.
-    let (declaration_text, forms) = if declarations
-        .iter()
-        .any(|t| matches!(t.form(), Ok(("staged", _))))
-    {
+    let (declaration_text, forms) = if ready.stage_report().is_some() {
+        // The synthetic probe links all residual definitions so generated
+        // wrappers can call their helpers. Only the wrappers and base names
+        // should be visible to expressions and later user definitions.
+        session.private_helpers = ready
+            .origins()
+            .iter()
+            .filter(|origin| matches!(origin.kind, "lift" | "template"))
+            .map(|origin| origin.name.clone())
+            .collect();
         (ready.residual(), read(ready.residual())?)
     } else {
         (source.as_str(), declarations)

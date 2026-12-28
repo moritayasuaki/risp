@@ -4,6 +4,7 @@
 (import "../../stdlib/cmtt.risp" cmtt-prepare-restricted-report)
 (import "../../stdlib/cmtt/syntax.risp" items atom copy-map render)
 (import "../../stdlib/cmtt/diagnostics.risp" diagnostic problem during)
+(import "../cmtt/trace.risp" stage-view)
 (import "editor.risp" editor-action)
 (import "symbols.risp" editor-symbol)
 (export editor-review)
@@ -31,16 +32,6 @@
         (unit)))
     (let n (list-len (items (map-get-or data "proofs" (json-null)))))
     (string-join (list-push lines (string-concat "Checked LF blocks  " (format-u32 n))) "\n")))
-
-(def stages () ((image Json)) String
-  (begin
-    (let data (copy-map image))
-    (let history (items (map-get-or data "phases" (json-null))))
-    (let trace (if (is-zero (list-len history)) "No staged envelope in this draft."
-      (string-join (list-map history (fn-val render)) "\n\n")))
-    (let forms (items (map-get-or data "forms" (json-null))))
-    (let linked (string-join (list-map forms (fn-val render)) "\n"))
-    (string-join (list String trace "Residual definitions" linked) "\n\n")))
 
 (def syntax-help () ((name String)) String
   (if (string-equal name "add") "Adds two U32 values, wrapping modulo 2^32."
@@ -97,7 +88,7 @@
                     (let selected (map-put tagged "symbol" (json-object info)))
                     (json-object (map-put selected "text" (json-string text))))))
               (begin
-                (let text (if check (signatures image) (if trace (stages image)
+                (let text (if check (signatures image) (if trace (stage-view image)
                   (begin
                     (let data (copy-map image))
                     (string-concat "No imports in this closed module.\nPublic functions  "

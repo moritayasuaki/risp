@@ -1,0 +1,98 @@
+;; Presentation of a checked CMTT image. No generator, compiler or host
+;; calls are needed to inspect the snapshot that produced the residual.
+(import "../../bootstrap/reader.risp" lex-sub)
+(import "../../stdlib/cmtt/syntax.risp" atom items copy-map tail render join-args)
+(export stage-report stage-view)
+
+;; Keep whole UTF-8 records and reserve space for the truncation notice.
+;; A negative remainder stops all subsequent formatting.
+(def append-record () ((output (Pair I64 (List String))) (text String)) (Pair I64 (List String))
+  (begin
+    (let left (i64-sub (field output 0) (bytes-len (bytes-from-utf8 (string-concat text "")))))
+    (pair left (if (i64-lt left +0) (field output 1) (list-push (field output 1) text)))))
+
+(def finish () ((output (Pair I64 (List String))) (notice String)) String
+  (string-join (if (i64-lt (field output 0) +0)
+    (list-push (field output 1) notice) (field output 1)) ""))
+
+(def package () ((decl Json) (kind String)) String
+  (begin
+    (let row (items decl))
+    (string-join (list String "\n" (atom (list-get-or row 1 (json-null))) " · " kind "\n(code "
+      (render (list-get-or row 3 (json-null))) " " (render (list-get-or row 4 (json-null))) " "
+      (render (list-get-or row 5 (json-null))) ")\n") "")))
+
+;; A snapshot lists allocations, including dead packages. The call edges
+;; refer only to earlier slots. Scan the accumulated table backwards to
+;; find dependencies and forwards to print them in allocation order.
+(def stage-report () ((program Json)) String
+  (begin
+    (let image (copy-map program))
+    (let groups (items (map-get-or image "phaseOrigins" (json-null))))
+    (let-mut records (list Json))
+    (let-mut defs (list Json))
+    (let-mut stage 0)
+    (let notice "\n… Stage trace truncated.\n")
+    (let budget (i64-sub +261120 (bytes-len (bytes-from-utf8 (string-concat notice "")))))
+    (let-mut out (pair budget (list String)))
+    (for-each phase (items (map-get-or image "phases" (json-null)))
+      (if (i64-lt (field out 0) +0) (unit)
+        (begin
+          (let xs (items phase))
+          (assign-root records (join-args records (items (list-get-or groups stage (json-null)))))
+          (assign-root defs (join-args defs (tail (list-get-or xs 2 (json-null)))))
+          (assign-root stage (add stage 1))
+          (assign-root out (append-record out (string-join (list String "Stage " (format-u32 stage) "\n") "")))
+          (let-mut seen (map-empty Bool))
+          (for-each binding (tail (list-get-or xs 3 (json-null)))
+            (if (i64-lt (field out 0) +0) (unit)
+              (begin
+                (let pair-row (items binding))
+                (let target (atom (list-get-or pair-row 1 (json-null))))
+                (let name (atom (list-get-or pair-row 0 (json-null))))
+                (assign-root seen (map-put seen (string-concat target "") #t))
+                (assign-root out (append-record out (string-join (list String "  " name " → " target "\n") "")))
+                (unit))))
+          (let-mut i (list-len records))
+          (for-each ignored (list-map records (lambda ((record Json)) Unit (unit)))
+            (begin
+              (assign-root i (lex-sub i 1))
+              (let origin (copy-map (list-get-or records i (json-null))))
+              (if (map-has seen (atom (map-get-or origin "name" (json-null))))
+                (for-each call (items (map-get-or origin "calls" (json-null)))
+                  (begin
+                    (let target (atom (map-get-or (copy-map call) "target" (json-null))))
+                    (assign-root seen (map-put seen target #t))
+                    (unit)))
+                (unit))))
+          (for-each origin (list-map records (fn-val copy-map))
+            (begin
+              (drop (if (if (i64-lt (field out 0) +0) #f (map-has seen (atom (map-get-or origin "name" (json-null)))))
+                (begin
+                  (let kind (atom (map-get-or origin "kind" (json-null))))
+                  (assign-root out (append-record out (package (list-get-or defs i (json-null)) kind)))
+                  (unit))
+                (unit)))
+              (assign-root i (add i 1))
+              (unit)))
+          (if (i64-lt (field out 0) +0) (unit)
+            (begin (assign-root out (append-record out "\n")) (unit))))))
+    (finish out notice)))
+
+;; The source editor also shows the linked ordinary forms, including
+;; the final export list. Bound the entire text pane to 256 KiB.
+(def stage-view () ((program Json)) String
+  (begin
+    (let image (copy-map program))
+    (let trace (stage-report (json-object image)))
+    (let header (if (string-equal trace "") "No staged envelope in this draft.\n" trace))
+    (let notice "\n… Residual truncated. Check a smaller module.\n")
+    (let budget (i64-sub +262144 (bytes-len (bytes-from-utf8 (string-concat notice "")))))
+    (let-mut out (append-record (pair budget (list String))
+      (string-concat header "\nResidual definitions\n\n")))
+    (for-each decl (items (map-get-or image "forms" (json-null)))
+      (if (i64-lt (field out 0) +0) (unit)
+        (begin
+          (assign-root out (append-record out (string-concat (render decl) "\n")))
+          (unit))))
+    (finish out notice)))

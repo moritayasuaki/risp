@@ -22,7 +22,12 @@ pub struct Ready {
     public: Vec<String>,
     residual: String,
     metadata_source: Option<String>,
+    stage_report: Option<String>,
     origins: Vec<Origin>,
+}
+
+fn envelope(tree: &Tree) -> bool {
+    matches!(tree.form(), Ok(("staged" | "contextual", _)))
 }
 
 fn split_module(input: &str) -> Result<(Vec<Tree>, Vec<Tree>)> {
@@ -30,7 +35,7 @@ fn split_module(input: &str) -> Result<(Vec<Tree>, Vec<Tree>)> {
         .into_iter()
         .partition(|t| matches!(t.form(), Ok(("lf", _))));
     if items.len() > 1 {
-        if let Some(t) = items.iter().find(|t| matches!(t.form(), Ok(("staged", _)))) {
+        if let Some(t) = items.iter().find(|t| envelope(t)) {
             return Err(tree::error(
                 t,
                 Kind::FrontError,
@@ -43,11 +48,9 @@ fn split_module(input: &str) -> Result<(Vec<Tree>, Vec<Tree>)> {
 
 /// Check all written executable bodies without evaluating generators or replaying proofs.
 pub fn analyze(input: &str) -> Result<Vec<String>> {
-    let (_, items) = split_module(input)?;
-    if let [t] = items.as_slice() {
-        if matches!(t.form(), Ok(("staged", _))) {
-            return Ok(stage::check(t)?.public);
-        }
+    let (blocks, items) = split_module(input)?;
+    if items.first().is_some_and(envelope) {
+        return stage::analyze(input, &items[0], &blocks);
     }
     Ok(risp_kernel::prepare_trees(&items)?.public_names().to_vec())
 }
@@ -84,22 +87,41 @@ fn item_origins(items: &[Tree]) -> Result<Vec<Origin>> {
         })
         .collect()
 }
+/// Compile-only comparison uses written templates, including rejected
+/// programs. CMTT normalizes the envelope without executing its generators.
+pub fn comparison_image(input: &str) -> Result<String> {
+    let (blocks, items) = split_module(input)?;
+    if items.first().is_some_and(envelope) {
+        risp_compiler::comparison_image(&stage::written(input, &items[0], &blocks)?)
+    } else {
+        risp_compiler::comparison_image(input)
+    }
+}
+
 pub fn prepare(input: &str) -> Result<Ready> {
     let (blocks, items) = split_module(input)?;
-    let staged = matches!(
-        items.first().and_then(|t| t.form().ok()),
-        Some(("staged", _))
-    );
-    let (core, public, residual, metadata, origins) = if staged {
-        let image = stage::check(&items[0])?.build()?;
-        let residual = tree::source(&image.residual);
-        (
-            risp_kernel::prepare_trees(&image.residual)?,
-            image.public,
-            residual,
-            Some(input.to_owned()),
-            image.origins,
-        )
+    let ready = if items.first().is_some_and(envelope) {
+        let image = stage::prepare(input, &items[0], &blocks)?;
+        let core = risp_kernel::prepare_trees(&image.residual)?;
+        if !image
+            .public
+            .iter()
+            .all(|n| core.functions().contains_key(n))
+        {
+            return Err(Error::new(
+                Kind::HostError,
+                0,
+                "invalid CMTT public interface",
+            ));
+        }
+        Ready {
+            core,
+            public: image.public,
+            residual: tree::source(&image.residual),
+            metadata_source: Some(image.metadata),
+            stage_report: Some(image.report),
+            origins: image.origins,
+        }
     } else {
         // Mask proof blocks so ordinary source diagnostics retain byte offsets.
         let mut erased = input.as_bytes().to_vec();
@@ -113,19 +135,25 @@ pub fn prepare(input: &str) -> Result<Ready> {
         let residual = String::from_utf8(erased).expect("masked whole UTF-8 source spans");
         let core = risp_kernel::prepare_trees(&items)?;
         let public = core.public_names().to_vec();
-        (core, public, residual, None, item_origins(&items)?)
+        Ready {
+            core,
+            public,
+            residual,
+            metadata_source: None,
+            stage_report: None,
+            origins: item_origins(&items)?,
+        }
     };
-    lf::check(&blocks, &core, &public)?;
-    Ok(Ready {
-        core,
-        public,
-        residual,
-        metadata_source: metadata,
-        origins,
-    })
+    lf::check(&blocks, &ready.core, &ready.public)?;
+    Ok(ready)
 }
 
 impl Ready {
+    /// Recorded in the same evaluation as the executable and its origins.
+    pub(crate) fn stage_report(&self) -> Option<&str> {
+        self.stage_report.as_deref()
+    }
+
     /// Check a separate, assumption-free LF contract against the prepared public functions.
     pub fn prove_contract(&self, source: &str) -> Result<Vec<String>> {
         lf::contract(source, &self.core, &self.public)

@@ -72,8 +72,13 @@ def call(runner, cmd, text):
 def checked(name, source, runner, corrupt=False):
     residual_text = call(runner, "residual", source)
     if name in {"generated-inc", "generated-inc.risp"} and source == (ROOT / "examples/generated-inc.risp").read_text():
-        if residual_text != (ROOT / "examples/generated-inc.residual.risp").read_text():
-            raise ValueError("generated increment residual differs from its proved source bytes")
+        # The archived proof fixes two private names and one wrapper binder.
+        # Apply that one fixed renaming to the reference, never the candidate.
+        proved = (ROOT / "examples/generated-inc.residual.risp").read_text()
+        expected = (proved.replace("__risp_stage_2", "__cm-package-0")
+                    .replace("__risp_stage_3", "__cm-package-1").replace("arg0", "__cm-arg-0"))
+        if residual_text != expected:
+            raise ValueError("generated increment differs from the renamed reference")
     residual = forms(residual_text)
     origins = json.loads(call(runner, "origins", source))
     public = re.fullmatch(r"Ready \(([^()]*)\)\s*", call(runner, "check", source))[1].split()
@@ -119,7 +124,8 @@ def checked(name, source, runner, corrupt=False):
             emit, expected_name, ts, ret, _ = src
             if emit != "emit" or src not in exports:
                 raise ValueError("wrapper origin differs from source")
-            formals = [[f"arg{j}",ty] for j,ty in enumerate(ts)]
+            prefix = o["calls"][0]["target"].split("package-")[0]
+            formals = [[f"{prefix}arg-{j}",ty] for j,ty in enumerate(ts)]
             shape = template(["def", expected_name, [], formals, ret, Slot(ts,ret,[n for n,_ in formals])])
             public_entry = True
         else:

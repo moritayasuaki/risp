@@ -27,6 +27,65 @@ fn check(source: &str) -> Output {
 }
 
 #[test]
+fn contextual_inspection_uses_the_same_hygienic_names_as_the_checked_residual() {
+    // The LF declaration forces a fresh prefix. Generating the envelope in
+    // isolation would display different names in the trace and residual.
+    let source = r#"(let n (inc 41))
+        (lf (family Prop type) (rule __cm-package-0 Prop))
+        (contextual (phases 2) (base)
+          (emit inc (U32) U32 (box () (Code (U32) U32)
+            (box ((x U32)) U32 (add x 1)))))
+        (lf (theorem fact (Returns (core inc) 41 42) (by-run inc 41 32)))"#;
+    let inspect = |text: &str| {
+        risp_interpreter::repl::review::inspect_editor(
+            Path::new("draft.risp"),
+            text.to_owned(),
+            "stages",
+            0,
+        )
+    };
+    let report = inspect(source).unwrap();
+    let (trace, residual) = report.split_once("Residual definitions").unwrap();
+    assert_eq!(trace.matches("Stage 1\n").count(), 1, "{report}");
+    assert_eq!(trace.matches("Stage 2\n").count(), 1, "{report}");
+    assert!(trace.contains("inc → __cm0-package-1"), "{report}");
+    assert!(residual.contains("(def __cm0-package-1 "), "{report}");
+    let error = inspect(&source.replace("41 42", "41 43"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("draft.risp:6:") && error.contains("LF type mismatch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn contextual_check_reports_effects_without_running_and_hides_helpers() {
+    let module = r#"(contextual (phases 1) (base)
+        (emit save () Unit (box () Unit (write-file "notes.txt" "changed"))))"#;
+    let output = check(&format!("(save)\n{module}"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Top-level only  (write-file)"), "{report}");
+    assert!(
+        report.contains("save () → Unit") && !report.contains("__cm-package"),
+        "{report}"
+    );
+
+    let bad = check(&format!("{module}\n(let hidden (__cm-package-0))"));
+    let error = String::from_utf8(bad.stderr).unwrap();
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(
+        error.contains("雪.risp:3:14") && error.contains("private to the generated module"),
+        "{error}"
+    );
+}
+
+#[test]
 fn check_reports_the_unsaved_factory_and_both_effect_rows_without_running_it() {
     // Given a saved definition and a different unsaved buffer with I/O.
     let source = r#"(def writer () ((path String)) (Fn (String) Unit)

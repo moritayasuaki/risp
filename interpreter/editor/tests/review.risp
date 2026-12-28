@@ -39,8 +39,8 @@
       "the stage inspector and the check report disagree"))
     (let-ok sig (expect (string-contains (text (json-object a) "text") "inc ((") "missing public signature"))
     (let listing (text (json-object b) "text"))
-    (let-ok outer (expect (string-contains listing "(phase 0 (packages") "missing first phase"))
-    (let-ok inner (expect (string-contains listing "(phase 1 (packages") "missing second phase"))
+    (let-ok outer (expect (string-contains listing "Stage 1\n") "missing first phase"))
+    (let-ok inner (expect (string-contains listing "Stage 2\n") "missing second phase"))
     (let-ok linked (expect (string-contains listing "(export inc)") "lost public boundary"))
     (expect (string-contains (text modules "text") "(inc)") "missing exported name")))
 

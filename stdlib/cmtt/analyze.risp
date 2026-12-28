@@ -3,13 +3,13 @@
 ;; may be false without affecting this operation.
 (import "../../bootstrap/reader.risp" lex-equal)
 (import "reader.risp" core-read-spans core-error-site)
-(import "syntax.risp" atom items head tail copy-map join-args)
+(import "syntax.risp" items head copy-map)
 (import "locations.risp" project-site)
 (import "diagnostics.risp" problem front issue-text)
 (import "executable.risp" normalize)
 (import "annotate.risp" check-sites)
-(import "phase-core.risp" after-fields host-forms)
-(import "phases.risp" plan-stage)
+(import "phase-core.risp" host-forms)
+(import "phases.risp" plan-stage stage-public)
 (import "prepare.risp" ordinary-image)
 (export analyze-source analyze-with)
 
@@ -27,12 +27,7 @@
         (begin
           (let issue (field plan 1))
           (if (string-equal (json-kind issue) "null")
-            (begin
-              (let base (list-filter (tail (list-get-or rows 2 (json-null)))
-                (lambda ((entry Json)) Bool (string-equal (head entry) "def"))))
-              (let public (join-args base (after-fields rows 3)))
-              (ok (list-map public (lambda ((entry Json)) Json
-                (list-get-or (items entry) 1 (json-null))))))
+            (ok (stage-public rows))
             (err (List Json) (issue-text issue)))))
       (err why (err (List Json) (issue-text (front why (json-array loc))))))))
 
