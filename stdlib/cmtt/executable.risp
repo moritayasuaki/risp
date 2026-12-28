@@ -1,14 +1,13 @@
 ;; Executable CMTT is shared by the public API and proof generation.
 ;; Keep it independent of the dependent checker, which itself uses tactics.
-(import "../../../bootstrap/reader.risp" lex-equal)
-(import "../tactic/syntax.risp" items atom head tail copy-map)
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
 (import "context.risp" bindings ordered-arguments)
 (import "direct.risp" types lower-box)
 (import "phase-core.risp" phase-tokens after-fields)
-(import "phases.risp" run-linked)
 (import "polymorphic.risp" expand-contexts)
+(import "syntax.risp" items atom head tail copy-map validate-tree)
 (import "std/test" expect)
-(export source-names single-stage explicit-phases phase-module cmtt-link)
+(export boxes normalize single-stage explicit-phases phase-module)
 
 ;; Each entry in the modal context is the original box. A box cannot
 ;; reference itself, a later stage binding, or another box's parameters.
@@ -41,59 +40,85 @@
     (let stage (list Json (json-string "staged") (json-string "1") base (json-array entry)))
     (ok (json-array stage))))
 
-;; Source terms must not be able to mention private globals or the
-;; ordinary binders generated for a context abstraction.
-(def source-names () ((tree Json)) (Result Unit)
-  (if (string-equal (json-kind tree) "array")
-    (list-fold (items tree) (ok (unit))
-      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
-        (begin (let-ok valid prior) (source-names child))))
-    (expect (if (string-equal (list-get-or (string-split (atom tree) "__cm-") 0 "") "") #f #t)
-      "reserved contextual name")))
-
-(def phase-terms () ((prefix (List Json)) (xs (List Json))) (Result Json)
+(def phase-terms () ((depth U32) (prefix (List Json)) (xs (List Json))) (Result Json)
   (begin
     (let-ok parts (list-fold xs (ok prefix)
       (lambda ((prior (Result (List Json))) (child Json)) (Result (List Json))
         (begin
           (let-ok before prior)
-          (let-ok term (phase-expr child))
+          (let-ok term (phase-expr depth child))
           (ok (list-push before term))))))
     (ok (json-array parts))))
 
 ;; The producer can be computed, so the named interface is given at the
 ;; call site. Order the actuals before visiting any of their expressions.
-(def phase-closure () ((xs (List Json))) (Result Json)
+(def phase-closure () ((depth U32) (xs (List Json))) (Result Json)
   (begin
     (let-ok shape (expect (lex-equal (list-len xs) 5)
       "expected (clo context result producer substitution)"))
     (let-ok names (bindings (list-get-or xs 1 (json-null))))
     (let-ok args (ordered-arguments (list-get-or xs 1 (json-null)) (list-get-or xs 4 (json-null))))
-    (let-ok producer (phase-expr (list-get-or xs 3 (json-null))))
+    (let-ok producer (phase-expr (add depth 1) (list-get-or xs 3 (json-null))))
     (let prefix (list Json (json-string "splice") (types (list-get-or xs 1 (json-null)))
       (list-get-or xs 2 (json-null)) producer))
-    (phase-terms prefix args)))
+    (phase-terms depth prefix args)))
 
-(def phase-expr () ((expr Json)) (Result Json)
+;; Recurse through the initializer and step, preserving the accumulator
+;; declaration even if its name is box, contextual or clo.
+(def phase-fold () ((depth U32) (xs (List Json))) (Result Json)
+  (begin
+    (let binder (items (list-get-or xs 2 (json-null))))
+    (let-ok shape (expect (if (lex-equal (list-len xs) 4) (lex-equal (list-len binder) 3) #f)
+      "expected a count, accumulator and fold step"))
+    (let-ok n (phase-expr depth (list-get-or xs 1 (json-null))))
+    (let-ok seed (phase-expr depth (list-get-or binder 2 (json-null))))
+    (let-ok step (phase-expr depth (list-get-or xs 3 (json-null))))
+    (let binding (json-array (list Json (list-get-or binder 0 (json-null)) (list-get-or binder 1 (json-null)) seed)))
+    (ok (json-array (list Json (json-string "fold-u32") n binding step)))))
+
+;; A named escape carries a list of (label type) pairs. Ordinary calls
+;; named clo can take four runtime arguments as well.
+(def named-interface () ((xs (List Json))) Bool
+  (if (lex-equal (list-len xs) 5)
+    (begin
+      (let raw (json-as-array (list-get-or xs 1 (json-null))))
+      (if (field raw 0)
+        (list-fold (field raw 1) #t (lambda ((valid Bool) (entry Json)) Bool
+          (if valid (lex-equal (list-len (items entry)) 2) #f)))
+        #f))
+    #f))
+
+;; Depth counts the remaining build phases. At runtime box and contextual
+;; are ordinary function names. Escape producers go back one phase, while
+;; their actual arguments belong to the current one.
+(def phase-expr () ((depth U32) (expr Json)) (Result Json)
   (if (string-equal (json-kind expr) "string") (ok expr)
     (begin
       (let xs (items expr))
       (let op (atom (list-get-or xs 0 (json-null))))
+      (let build (if (is-zero depth) #f #t))
       (if (if (string-equal op "quote") #t (string-equal op "symbol")) (ok (json-array xs))
-      (if (string-equal op "contextual")
+      (if (if build (string-equal op "contextual") #f)
         (begin
-          ;; An embedded module's emit supplies a code value locally.
           (let-ok boxes (expand-contexts #f (tail (json-array xs))))
           (let-ok entry (assemble boxes 0 (map-empty Json)))
           (ok (list-get-or entry 4 (json-null))))
-      (if (string-equal op "clo") (phase-closure xs)
-      (if (if (string-equal op "box") #t (string-equal op "code"))
+      (if (if build (string-equal op "fold-u32") #f) (phase-fold depth xs)
+      (if (if (string-equal op "clo") (if build #t (named-interface (items (json-array xs)))) #f)
+        (phase-closure depth xs)
+      (if (string-equal op "splice")
+        (begin
+          (let-ok producer (phase-expr (add depth 1) (list-get-or xs 3 (json-null))))
+          (let prefix (list Json (json-string "splice") (list-get-or xs 1 (json-null))
+            (list-get-or xs 2 (json-null)) producer))
+          (phase-terms depth prefix (after-fields xs 4)))
+      (if (if build (if (string-equal op "box") #t (string-equal op "code")) #f)
         (begin
           (let-ok shape (expect (lex-equal (list-len xs) 4) "expected a box context, type and body"))
-          (let-ok body (phase-expr (list-get-or xs 3 (json-null))))
+          (let-ok body (phase-expr (lex-sub depth 1) (list-get-or xs 3 (json-null))))
           (ok (json-array (list Json (json-string "code") (list-get-or xs 1 (json-null))
             (list-get-or xs 2 (json-null)) body))))
-        (phase-terms (list Json) xs))))))))
+        (phase-terms depth (list Json) xs))))))))))
 
 (def explicit-phases () ((forms (List Json))) Bool
   (if (string-equal (atom (list-get-or forms 0 (json-null))) "staged") #t
@@ -105,11 +130,11 @@
     (if (string-equal op "staged") (ok (json-array forms))
       (begin
         (let-ok tokens (phase-tokens (json-array forms)))
-        (let-ok safe (source-names (json-array forms)))
         (let header (items (list-get-or forms 1 (json-null))))
         (let-ok shape (expect (if (string-equal op "contextual")
           (if (lex-equal (list-len header) 2) (string-equal (atom (list-get-or header 0 (json-null))) "phases") #f) #f)
           "expected (contextual (phases N) (base ...) (emit ...))"))
+        (let-ok depth (from-checked (parse-u32 (atom (list-get-or header 1 (json-null)))) "invalid phase depth"))
         (let prefix (list Json (json-string "staged") (list-get-or header 1 (json-null))
           (list-get-or forms 2 (json-null))))
         (let exports (after-fields forms 3))
@@ -117,13 +142,23 @@
           (lambda ((prior (Result (List Json))) (entry Json)) (Result (List Json))
             (begin
               (let-ok acc prior)
-              (let-ok row (phase-expr entry))
+              (let-ok row (phase-expr depth entry))
               (ok (list-push acc row))))))
         (ok (json-array entries))))))
 
-;; Only the caller chooses runtime imports. Use the same imports when
-;; checking unreachable templates and when linking the final module.
-(def cmtt-link () ((program Json) (imports (List Json))) (Result String)
+(def boxes () ((program Json)) (Result (List Json))
   (begin
-    (let-ok stage (phase-module (items program)))
-    (run-linked stage 1000000 imports)))
+    (let forms (items program))
+    (let-ok tokens (validate-tree (json-array forms)))
+    (let-ok tag (expect (string-equal (head (json-array forms)) "contextual") "expected a contextual module"))
+    (let-ok ordinary (expect (if (string-equal (head (list-get-or forms 1 (json-null))) "dependent") #f #t)
+      "dependent replay is outside the generator budget"))
+    (expand-contexts #f (tail (json-array forms)))))
+
+;; Syntax normalization only. Compiler clients may select their own
+;; checker or inspection boundary without evaluating the generators twice.
+(def normalize () ((program Json)) (Result Json)
+  (begin
+    (let forms (items program))
+    (if (explicit-phases (items (json-array forms))) (phase-module forms)
+      (begin (let-ok rows (boxes (json-array forms))) (single-stage rows)))))

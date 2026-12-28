@@ -1,0 +1,120 @@
+;; Structured CMTT results use original source coordinates, even when
+;; contextual elaboration changes the order and number of source forms.
+(import "../cmtt.risp" cmtt-read stage-contextual cmtt-stage cmtt-stage-source
+  cmtt-stage-linked cmtt-stage-source-linked)
+(import "../cmtt/phases.risp" inspect-phases)
+(import "../cmtt/reader.risp" core-read)
+(import "../cmtt/syntax.risp" atom items render same-node copy-map)
+(import "../cmtt/binary.risp" risp-path risp-output)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def part () ((obj Json) (key String)) Json
+  (map-get-or (copy-map obj) key (json-null)))
+
+(def at () ((xs Json) (i U32)) Json
+  (list-get-or (items xs) i (json-null)))
+
+(def slice () ((text String) (site Json) (expected String)) (Result Unit)
+  (begin
+    (let fields (copy-map site))
+    (let-ok lo (from-checked (parse-u32 (json-stringify (map-get-or fields "start" (json-null)))) "missing start"))
+    (let-ok hi (from-checked (parse-u32 (json-stringify (map-get-or fields "end" (json-null)))) "missing end"))
+    (let-ok raw (bytes-slice (bytes-from-utf8 text) (u32-to-i64 lo) (u32-to-i64 hi)))
+    (let-ok actual (bytes-to-utf8 raw))
+    (expect (string-equal actual expected) (string-join (list String "expected" expected "got" actual) " "))))
+
+(def run-answer () ((forms Json)) (Result Unit)
+  (begin
+    (let code (string-join (list-map (items forms) (fn-val render)) "\n"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer") code "invalid linked forms"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def test-structured-budget-and-views () () (Result Unit)
+  (begin
+    (let src "(contextual (phases 2) (base) (emit answer () U32 (box () (Code () U32) (lift U32 42))))")
+    (let-ok exhausted (match-result (cmtt-stage-source (string-concat src "") 6)
+      (ok _ (err Unit "returned a partial result"))
+      (err why (expect (string-contains why "budget exhausted") why))))
+    (let-ok result (cmtt-stage-source (string-concat src "") 7))
+    (let data (copy-map result))
+    (let-ok raw (cmtt-read (string-concat src "")))
+    (let-ok input (expect (same-node raw (map-get-or data "input" (json-null))) "changed source syntax"))
+    (let-ok stage (stage-contextual (map-get-or data "input" (json-null))))
+    (let-ok checked (inspect-phases stage 7))
+    (let-ok same (expect (same-node (json-array (field checked 0)) (map-get-or data "phases" (json-null)))
+      "phase mismatch"))
+    (let-ok linked (expect (same-node (json-array (field checked 1)) (map-get-or data "forms" (json-null)))
+      "residual mismatch"))
+    (let-ok gen (slice (string-concat src "") (at (at (map-get-or data "phaseOrigins" (json-null)) 0) 0)
+      "(box () (Code () U32) (lift U32 42))"))
+    (let-ok lift (slice src (at (map-get-or data "origins" (json-null)) 0) "(lift U32 42)"))
+    (run-answer (map-get-or data "forms" (json-null)))))
+
+;; The expression for b comes first in the source but second in the call.
+(def test-named-actuals () () (Result Unit)
+  (begin
+    (let src (string-join (list String
+      "(contextual (phases 1) (base)"
+      "(emit answer () U32 (box () U32 (clo ((a U32) (b U32)) U32"
+      "(box ((x U32) (y U32)) U32 (add x y))"
+      "((b (clo () U32 (lift U32 2) ())) (a (clo () U32 (lift U32 40) ())))))))") "\n"))
+    (let-ok result (cmtt-stage-source (string-concat src "") 200))
+    (let data (copy-map result))
+    (let edges (items (part (at (map-get-or data "origins" (json-null)) 3) "calls")))
+    (let-ok count (expect (lex-equal (list-len edges) 3) "expected three calls"))
+    (let-ok first (slice (string-concat src "") (list-get-or edges 1 (json-null)) "(clo () U32 (lift U32 40) ())"))
+    (let-ok second (slice src (list-get-or edges 2 (json-null)) "(clo () U32 (lift U32 2) ())"))
+    (run-answer (map-get-or data "forms" (json-null)))))
+
+(def test-compact-let-and-context-application () () (Result Unit)
+  (begin
+    (let src (string-join (list String
+      "(contextual (letbox k (box () U32 21))"
+      "(letbox twice (ctx-lam G ((p U32)) (box (G) U32 (add (clo p (wk G)) (clo p (wk G))))))"
+      "(letbox applied (ctx-app twice () ((p k))))"
+      "(emit answer (box () U32 (let (y U32) (clo applied ()) y))))") "\n"))
+    (let-ok result (cmtt-stage-source (string-concat src "") 200))
+    (let data (copy-map result))
+    (let records (items (map-get-or data "origins" (json-null))))
+    (let-ok generic (slice (string-concat src "") (list-get-or records 1 (json-null))
+      "(box (G) U32 (add (clo p (wk G)) (clo p (wk G))))"))
+    (let app (items (part (list-get-or records 2 (json-null)) "calls")))
+    (let-ok instance (slice (string-concat src "") (list-get-or app 0 (json-null)) "(ctx-app twice () ((p k)))"))
+    (let-ok actual (slice (string-concat src "") (list-get-or app 1 (json-null)) "(p k)"))
+    (let-ok call (slice src (at (part (list-get-or records 3 (json-null)) "calls") 0) "(clo applied ())"))
+    (run-answer (map-get-or data "forms" (json-null)))))
+
+(def test-unlocated-tree () () (Result Unit)
+  (begin
+    (let-ok tree (cmtt-read "(contextual (letbox k (box () U32 42)) (emit answer (box () U32 (clo k ()))))"))
+    (let-ok result (cmtt-stage tree 100))
+    (let data (copy-map result))
+    (let-ok empty (expect (same-node (map-get-or data "spans" (json-string "missing")) (json-null)) "invented source"))
+    (let edge (copy-map (at (part (at (map-get-or data "origins" (json-null)) 1) "calls") 0)))
+    (let-ok target (expect (string-equal (atom (map-get-or edge "target" (json-null))) "__cm-package-0")
+      "lost a call without source bytes"))
+    (let-ok absent (expect (same-node (map-get-or edge "start" (json-string "missing")) (json-null)) "invented offset"))
+    (run-answer (map-get-or data "forms" (json-null)))))
+
+(def test-runtime-import-and-visibility () () (Result Unit)
+  (begin
+    (let src "(staged 1 (base (def bump () ((n U32)) U32 (add n 2))) (emit answer () U32 (code () U32 (bump 40))))")
+    (let-ok imports (core-read "(import \"std/test\" (expect as __cm-package-0))"))
+    (let-ok tree (cmtt-read (string-concat src "")))
+    (let-ok plain (cmtt-stage-linked tree (items (json-array imports)) 100))
+    (let-ok result (cmtt-stage-source-linked src imports 100))
+    (let data (copy-map result))
+    (let-ok same (expect (same-node (part plain "forms") (map-get-or data "forms" (json-null))) "import mismatch"))
+    (let-ok names (expect (string-equal (render (map-get-or data "public" (json-null))) "(bump answer)") "wrong interface"))
+    (let-ok count (expect (lex-equal (list-len (items (map-get-or data "residual" (json-null)))) 3)
+      "linked imports or exports in residual"))
+    (let-ok name (expect (string-equal (atom (part (at (map-get-or data "origins" (json-null)) 1) "name"))
+      "__cm0-package-0") "wrong fresh name"))
+    (run-answer (map-get-or data "forms" (json-null)))))
+
+(def test-check-before-recording () () (Result Unit)
+  (match-result (cmtt-stage-source
+    "(staged 1 (base) (emit bad () U32 (if #t (lift U32 42) (code () U32 #f))))" 0)
+    (ok _ (err Unit "accepted a bad unreachable template"))
+    (err why (expect (string-contains why "expected U32") why))))

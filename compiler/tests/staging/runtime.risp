@@ -1,0 +1,77 @@
+(import "../../pipeline.risp" compile-forms)
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../../../lf/library/binary.risp" risp-path risp-output)
+(import "../../../lf/library/tactic/syntax.risp" render)
+(import "std/test" expect)
+
+;; Ordinary input has no generator to evaluate, so zero ticks must suffice.
+(def runtime-source () ((input String) (stop String)) (Result String)
+  (begin
+    (let-ok forms (boot-read input))
+    (let-ok result (compile-forms forms 0 stop))
+    (ok (string-join (list-map result (fn-val render)) " "))))
+
+(def run-answer () ((code String) (arg String) (expected String)) (Result Unit)
+  (begin
+    (let-ok result (risp-output
+      (list String (risp-path) "run" "-" "answer" "--steps" "1024" arg)
+      code "failed to run projected code"))
+    (expect (string-equal (string-trim result) expected) result)))
+
+;; Keep an alias of the original parameter across a dropped call and
+;; shadowing. Hoisting spin out of the untaken branch exhausts the bound.
+(def check-projection () ((stop String)) (Result Unit)
+  (begin
+    (let input (string-join (list String
+      "(def answer () ((__anf-0 U32)) U32 (begin"
+      "(let x U32 (add (add 4294967295 1) __anf-0)) (drop (step 7))"
+      "(let __anf-0 U32 (step x))"
+      "(if (is-zero x) 0 (if #t (add (step __anf-0) x) (spin)))))"
+      "(def step () ((x U32)) U32 (if (is-zero (add 4294967295 1)) (add x 1) 123))"
+      "(def spin () () U32 (spin)) (export answer)") " "))
+    (let-ok code (runtime-source input (string-concat stop "")))
+    (let-ok names (risp-output (list String (risp-path) "check" "-")
+      (string-concat code "") "failed to check projected module"))
+    (let-ok exports (expect (string-equal (string-trim names) "Ready (answer)") names))
+    (let-ok strict (expect (string-contains code "(step 7)") "lost a strict call"))
+    (let-ok folded (expect (if (string-equal stop "residual")
+      (string-contains code "(add 4294967295 1)")
+      (if (string-contains code "4294967295") #f
+        (if (string-contains code "123") #f #t))) "unexpected folding result"))
+    (let nested (string-contains code "(add (step __anf-0) x)"))
+    (let-ok lowered (expect (if (string-equal stop "lowered") (if nested #f #t) nested)
+      "only lowering should name the nested call result"))
+    (let-ok ordinary (run-answer (string-concat code "") "(word 20)" "(word 42)"))
+    (let-ok zero (run-answer (string-concat code "") "(word 0)" "(word 0)"))
+    (run-answer code "(word 4294967295)" "(word 0)")))
+
+(def test-executable-projections () () (Result Unit)
+  (begin
+    (let-ok original (check-projection "residual"))
+    (let-ok optimized (check-projection "optimized"))
+    (check-projection "lowered")))
+
+(def test-opaque-data-and-effects () () (Result Unit)
+  (begin
+    (let input (string-join (list String
+      "(def payload () () Datum (quote (add 1 1)))"
+      "(def tag () () Symbol (symbol if))"
+      "(def choose () ((f (Fn () Unit)) (g (Fn () Unit))) (Fn () Unit) (if #t f g))"
+      "(def quiet () () Unit (if #f (print \"never\") (unit)))"
+      "(export payload tag choose quiet)") " "))
+    (let-ok code (runtime-source (string-concat input "") "optimized"))
+    (let-ok same (expect (string-equal code input) "changed a quote, symbol or effect row"))
+    (let-ok row (risp-output (list String (risp-path) "effects" "-" "quiet") code "missing row"))
+    (expect (string-equal (string-trim row) "(print)") row)))
+
+(def rejects () ((input String) (stop String) (reason String)) (Result Unit)
+  (match-result (runtime-source input stop)
+    (ok code (err Unit (string-concat "unexpectedly compiled " code)))
+    (err message (expect (string-contains message reason) message))))
+
+(def test-check-before-rewriting () () (Result Unit)
+  (begin
+    (let-ok bad (rejects "(def bad () () U32 (if #t 1 #f)) (export bad)"
+      "optimized" "Risp rejected"))
+    (rejects "(def data () () Datum (quote (add 1 1))) (export data)"
+      "lowered" "lowering expects")))

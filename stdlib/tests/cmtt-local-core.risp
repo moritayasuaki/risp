@@ -1,0 +1,79 @@
+;; Ordinary checking must work with no ambient files, commands or env.
+(import "../cmtt/local-core.risp" local-core)
+(import "../cmtt/reader.risp" core-read-spans)
+(import "../cmtt/syntax.risp" atom copy-map)
+(import "std/test" expect)
+
+(def check () ((source String) (wanted String)) (Result Unit)
+  (begin
+    (let-ok parsed (core-read-spans (string-concat source "")))
+    (let result (local-core (field parsed 0) (field parsed 1)))
+    (let message (string-concat source (json-stringify result)))
+    (let actual (if (string-equal (json-kind result) "null") "ok"
+      (atom (map-get-or (copy-map result) "class" (json-null)))))
+    (expect (string-equal actual wanted) message)))
+
+(def cases () ((wanted String) (inputs (List String))) (Result Unit)
+  (list-fold inputs (ok (unit))
+    (lambda ((prior (Result Unit)) (source String)) (Result Unit)
+      (begin (let-ok earlier prior) (check source (string-concat wanted ""))))))
+
+(def test-closed-first-order () () (Result Unit)
+  (cases "ok" (list String ""
+    "(def a () () U32 (b 42)) (def b () ((x U32)) U32 (if (is-zero x) (a) x))"
+    "(def f () ((x U32)) U32 (begin (let f U32 x) (drop (unit)) (let x (add f x)) x))"
+    "(def s () ((x Symbol)) Bool (symbol-equal x (symbol add)))"
+    "(def d () ((x Symbol)) Datum (cons (symbol->datum x) (quote (hello #f 42))))"
+    "(def compose () () Datum (cons (u32->datum 1) (bool->datum #t)))")))
+
+(def test-validate-signatures-and-bodies () () (Result Unit)
+  (begin
+    (let-ok fronts (cases "FrontError" (list String
+      "(def f () () Bool 1) (def g () () U32 (unknown))"
+      "(def f () () U32 (if 1 2 missing))"
+      "(def f () ((x U32) (x U32)) U32 x)"
+      "(def f () () U32 1) (def f () () U32 2)"
+      "(def f () () U32 (add 1))"
+      "(def f () () U32 (begin (let x x) 0))"
+      "(def f () () U32 (begin (drop (begin (let x 1) x)) x))"
+      "(def f () () Datum (quote (+1)))")))
+    (cases "StaticError" (list String
+      "(def f () () U32 (if #t 1 #f))"
+      "(def f () () U32 (begin (let x U32 #f) 1))"
+      "(def f () ((x Bool)) Bool (f 0))"
+      "(def f () ((x Bool)) Bool (f))"))))
+
+(def test-datum-use-on-each-path () () (Result Unit)
+  (begin
+    (let-ok valid (cases "ok" (list String
+      "(def f () ((d Datum)) Datum (if #t d d))"
+      "(def f () ((d Datum)) Datum (begin (let d Datum d) d))"
+      "(def f () ((d Datum)) Datum (begin (drop (quote (d d))) d))"
+      "(def f () ((d Datum)) Datum (begin (drop (begin (let d (quote ())) d)) d))")))
+    (cases "StaticError" (list String
+      "(def f () ((d Datum)) Datum (cons d d))"
+      "(def f () ((d Datum)) Datum (begin (drop (if #t d (quote ()))) d))"
+      "(def f () () Datum (begin (let d (quote ())) (let y d) (cons d y)))"
+      "(def f () ((d Datum)) Datum (begin (drop d) (let d d) d))"
+      "(def f () ((d Datum)) Datum (if (begin (drop d) #t) d (quote ())))"))))
+
+(def test-fail-closed () () (Result Unit)
+  (cases "FrontError" (list String
+    "(def try-run-process () () U32 0)"
+    "(def f () ((json-number U32)) U32 json-number)"
+    "(def f () () U32 (begin (let try-csv-each 42) 0))"
+    "(def f () () Unit (if #t (unit) (print 0)))"
+    "(def f () () U32 +1)"
+    "(def f ((A)) ((x A)) A x)"
+    "(def f () ((mut x U32)) U32 x)"
+    "(def f () () U32 (begin (let-mut x 1) x))"
+    "(view x () () U32 0)"
+    "(def f () () String \"x\")")))
+
+(def test-earliest-move-location () () (Result Unit)
+  (begin
+    (let-ok parsed (core-read-spans
+      "(def f () ((d Datum)) Datum (if (begin (drop d) #t) d (cons d d)))"))
+    (let issue (local-core (field parsed 0) (field parsed 1)))
+    (let offset (map-get-or (copy-map issue) "offset" (json-null)))
+    (expect (string-equal (json-stringify offset) "52") "expected the second read of d")))

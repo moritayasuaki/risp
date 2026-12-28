@@ -1,0 +1,33 @@
+;; Byte offsets established by the kernel reader, including multi-byte
+;; characters before and within the malformed token.
+(import "../cmtt/reader.risp" core-read-spans core-error-site)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def rejected-at () ((source String) (expected U32)) (Result Unit)
+  (match-result (core-read-spans (string-concat source ""))
+    (ok _ (err Unit (string-concat "accepted malformed source " source)))
+    (err message
+      (begin
+        (let actual (core-error-site source (string-concat message "")))
+        (expect (lex-equal actual expected)
+          (string-join (list String message "expected" (format-u32 expected) "got" (format-u32 actual)) " "))))))
+
+(def test-cmtt-reader-token-errors () () (Result Unit)
+  (begin
+    (let-ok token (rejected-at " ; abc?\n (\"雪\" abc?)" 16))
+    (let-ok bare (rejected-at "  xy雪z" 4))
+    (let-ok comment (rejected-at "  ; x雪" 5))
+    (let-ok open (rejected-at " ( (foo (bar)  " 3))
+    (let-ok close (rejected-at "(\")\") ; )\n )" 11))
+    (let opens (string-join (list-map (list U32 1 2 3 4 5 6 7 8)
+      (lambda ((n U32)) String "((((((((((((((((((((((((((((((((")) ""))
+    (rejected-at (string-join (list String " (\n" opens) "") 258)))
+
+(def test-cmtt-reader-string-errors () () (Result Unit)
+  (begin
+    (let-ok escaped (rejected-at "  \"雪\\u{10ffff}\\x\"" 16))
+    (let-ok control (rejected-at "  \"abc\\nxyz\n\"" 11))
+    (let-ok c1 (rejected-at "  \"é\\n\\t\\rabc\u{85}\"" 14))
+    (let-ok invalid (rejected-at "  \"bad\\u{d800}\"" 6))
+    (rejected-at "  \"a\\u{ffff}" 2)))

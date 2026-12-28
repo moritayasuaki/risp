@@ -85,5 +85,7 @@
     (let types (string-concat " " (string-concat (editor-types) " ")))
     (let-ok definition (expect (string-contains keywords " def ") "A definition begins with a keyword"))
     (let-ok binding (expect (string-contains keywords " let-ok ") "Preserve hyphenated keywords"))
+    (let-ok contextual (expect (string-contains keywords " contextual ") "Highlight the CMTT envelope"))
+    (let-ok code (expect (string-contains types " Code ") "Highlight the staged code type"))
     (let-ok result (expect (string-contains types " Unit ") "Recognize the starter's return type"))
     (expect (if (string-contains types " let-ok ") #f #t) "Keywords have their own style")))

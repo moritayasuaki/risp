@@ -5,7 +5,7 @@
 (import "../tactic/syntax.risp" atom head items copy-map telescope unapply)
 (import "../data/terms.risp" refs)
 (import "code.risp" literal tree-expr string-expr)
-(import "executable.risp" cmtt-link)
+(import "../../../stdlib/cmtt.risp" cmtt-link)
 (import "../binary.risp" risp-path risp-output)
 (import "std/test" expect)
 (export stage-source staged-rewrite)

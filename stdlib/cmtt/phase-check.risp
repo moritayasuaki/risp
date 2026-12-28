@@ -1,10 +1,11 @@
 ;; A build expression always has an expected type. Each quotation pushes
 ;; a fresh scope. A splice producer sees exactly the preceding scope.
-(import "../../../bootstrap/reader.risp" lex-equal lex-identifier lex-sub)
-(import "../tactic/syntax.risp" atom items tail copy-map render)
-(import "../data/terms.risp" join-args)
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier lex-sub)
+(import "syntax.risp" atom items tail copy-map render join-args)
 (import "std/test" expect)
-(export check-build check-type check-stage-name)
+(import "diagnostics.risp" first-error front problem start-of check-result)
+(import "locations.risp" child)
+(export analyze-build check-build check-type check-stage-name)
 
 (def member () ((set String) (name String)) Bool
   (if (string-contains name " ") #f
@@ -63,10 +64,6 @@
             (begin (let-ok valid prior) (check-type next arg)))))
         (check-type next (list-get-or xs 2 (json-null))))))))))
 
-(def require-type () ((expected Json) (actual Json)) (Result Unit)
-  (if (string-equal (json-stringify expected) (json-stringify actual)) (ok (unit))
-    (err Unit (string-join (list String "expected" (render expected) "but got" (render actual)) " "))))
-
 (def parameters () ((depth U32) (params Json)) (Result (Pair (Map Json) (List Json)))
   (begin
     (let-ok entries (from-checked (json-as-array params) "expected a parameter list"))
@@ -89,43 +86,73 @@
           (ok (pair (map-put scope name (list-get-or xs index (json-null)))
             (list-push (field state 1) (list-get-or xs index (json-null))))))))))
 
+;; Inference returns a type and the earliest diagnostic. A mismatch is
+;; deferred until all names, splices and ordinary bodies have been checked.
+(def mismatch () ((expected Json) (actual Json) (span Json)) Json
+  (if (string-equal (json-stringify expected) (json-stringify actual)) (json-null)
+    (problem "StaticError" (string-join (list String "expected" (render expected) "but got" (render actual)) " ")
+      (start-of span))))
+
+(def expect-build () ((depth U32) (envs (List Json)) (expr Json) (expected Json) (span Json)) Json
+  (begin
+    (let site (items span))
+    (let found (infer depth envs expr (json-array site)))
+    (first-error (field found 1) (mismatch expected (field found 0) (json-array site)))))
+
 ;; The ordinary checker validates final templates with a call at each
-;; splice. Here we also check the producer, even in unreachable syntax.
-(def core () ((envs (List Json)) (term Json)) (Result Unit)
+;; splice. Check the producer here, even in unreachable syntax.
+(def core () ((envs (List Json)) (term Json) (span Json)) Json
   (if (string-equal (json-kind term) "array")
     (begin
       (let xs (items term))
       (let op (atom (list-get-or xs 0 (json-null))))
-      (if (member " quote symbol " (string-concat op "")) (ok (unit))
-        (if (string-equal op "splice")
-          (check-splice 0 envs xs (json-null))
-          (list-fold xs (ok (unit))
-            (lambda ((prior (Result Unit)) (node Json)) (Result Unit)
-              (begin (let-ok valid prior) (core (items (json-array envs)) node)))))))
-    (expect (if (stage-word (atom term)) #f #t) "staging keyword in runtime code")))
+      (if (member " quote symbol " (string-concat op "")) (json-null)
+      (if (string-equal op "splice") (begin (let slot (infer 0 envs (json-array xs) span)) (field slot 1))
+        (begin
+          (let-mut issue (json-null))
+          (let-mut i 0)
+          (let loc (items span))
+          (for-each node xs
+            (begin
+              (let next (core (items (json-array envs)) node (child (json-array loc) i)))
+              (assign-root issue (first-error issue next))
+              (assign-root i (add i 1))
+              (unit)))
+          issue))))
+    (if (stage-word (atom term)) (front "staging keyword in runtime code" span) (json-null))))
 
-(def check-splice () ((depth U32) (envs (List Json)) (xs (List Json)) (expected Json)) (Result Unit)
+(def check-splice () ((depth U32) (envs (List Json)) (xs (List Json)) (loc (List Json)))
+    (Result (Pair Json Json))
   (begin
     (let outer (tail (json-array envs)))
     (let-ok parent (expect (if (is-zero (list-len outer)) #f #t) "splice outside a quotation"))
-    (let inputs (list-get-or xs 1 (json-null)))
-    (let output (list-get-or xs 2 (json-null)))
-    (let signature (code-type (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null))))
-    (let args (items inputs))
-    (let-ok arity (expect (lex-equal (add 4 (list-len args)) (list-len xs)) "wrong splice argument count"))
-    (let-ok typed (if (is-zero depth) (ok (unit)) (require-type expected output)))
-    (let-ok producer (check-build (add depth 1) outer (list-get-or xs 3 (json-null)) signature))
-    (let-ok next (list-fold args (ok 4)
-      (lambda ((prior (Result U32)) (ty Json)) (Result U32)
-        (begin
-          (let-ok i prior)
-          (let arg (list-get-or xs i (json-null)))
-          (let-ok checked (if (is-zero depth) (core (items (json-array envs)) arg)
-            (build depth (items (json-array envs)) arg ty)))
-          (ok (add 1 i))))))
-    (ok (unit))))
+    (let-ok shape (expect (i64-ge (u32-to-i64 (list-len xs)) +4) "malformed splice"))
+    (let-ok args (from-checked (json-as-array (list-get-or xs 1 (json-null))) "expected splice inputs"))
+    (let signature (code-type (json-array args) (list-get-or xs 2 (json-null))))
+    (let producer (child (json-array loc) 3))
+    (let-ok checked (analyze-build (add depth 1) outer (list-get-or xs 3 (json-null)) signature
+      (child (json-array loc) 3)))
+    (let arity (if (lex-equal (add 4 (list-len args)) (list-len xs)) (json-null)
+      (problem "StaticError" "wrong splice argument count" (start-of producer))))
+    (let-mut issue (first-error checked arity))
+    (let-mut i 0)
+    (for-each arg (items (json-array xs))
+      (begin
+        (drop (if (i64-ge (u32-to-i64 i) +4)
+          (begin
+            (let site (child (json-array loc) i))
+            (let local (items (json-array envs)))
+            (let next (if (is-zero depth) (core local arg site)
+              (expect-build depth local arg (list-get-or args (lex-sub i 4) (json-null)) site)))
+            (assign-root issue (first-error issue next))
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (ok (pair (list-get-or xs 2 (json-null)) issue))))
 
-(def check-code () ((depth U32) (envs (List Json)) (xs (List Json)) (expected Json)) (Result Unit)
+(def check-code () ((depth U32) (envs (List Json)) (xs (List Json)) (loc (List Json)))
+    (Result (Pair Json Json))
   (begin
     (let-ok shape (expect (lex-equal (list-len xs) 4) "expected code parameters, type and body"))
     (let next (lex-sub depth 1))
@@ -133,15 +160,15 @@
     (let output (list-get-or xs 2 (json-null)))
     (let-ok result (check-type next (list-get-or xs 2 (json-null))))
     (let signature (code-type (json-array (field params 1)) (list-get-or xs 2 (json-null))))
-    (let-ok typed (require-type expected signature))
     (let local (join-args (list Json (json-object (field params 0))) envs))
     (let body (list-get-or xs 3 (json-null)))
-    (if (is-zero next) (core local body) (build next local body output))))
+    (let site (child (json-array loc) 3))
+    (ok (pair signature (if (is-zero next) (core local body site) (expect-build next local body output site))))))
 
 ;; Both binding forms check the initializer in the old scope. A fold
 ;; checks its step even when the count is statically zero.
-(def check-binding () ((depth U32) (envs (List Json)) (xs (List Json)) (expected Json) (fold Bool))
-    (Result Unit)
+(def check-binding () ((depth U32) (envs (List Json)) (xs (List Json)) (loc (List Json)) (fold Bool))
+    (Result (Pair Json Json))
   (begin
     (let-ok form (expect (lex-equal (list-len xs) (if fold 4 5)) "malformed build binding"))
     (let parts (if fold (items (list-get-or xs 2 (json-null)))
@@ -151,83 +178,100 @@
     (let ty (list-get-or parts 1 (json-null)))
     (let-ok valid (check-stage-name (string-concat name "")))
     (let-ok typed (check-type depth (list-get-or parts 1 (json-null))))
-    (let-ok count (if fold
-      (begin
-        (let-ok result (expect (string-equal (json-stringify expected) (json-stringify ty))
-          "fold must return its accumulator type"))
-        (build depth (items (json-array envs)) (list-get-or xs 1 (json-null)) (json-string "U32")))
-      (ok (unit))))
-    (let-ok init (build depth (items (json-array envs))
-      (list-get-or parts 2 (json-null)) (list-get-or parts 1 (json-null))))
+    (let count (if fold (expect-build depth (items (json-array envs))
+      (list-get-or xs 1 (json-null)) (json-string "U32") (child (json-array loc) 1)) (json-null)))
+    (let site (if fold (child (child (json-array loc) 2) 2) (child (json-array loc) 3)))
+    (let init (expect-build depth (items (json-array envs))
+      (list-get-or parts 2 (json-null)) (list-get-or parts 1 (json-null)) site))
     (let scope (map-put (copy-map (list-get-or envs 0 (json-null))) name ty))
     (let local (join-args (list Json (json-object scope)) (tail (json-array envs))))
-    (build depth local (list-get-or xs (if fold 3 4) (json-null)) expected)))
+    (let body (list-get-or xs (if fold 3 4) (json-null)))
+    (let at (child (json-array loc) (if fold 3 4)))
+    (let result (if fold (pair (list-get-or parts 1 (json-null))
+      (expect-build depth local body (list-get-or parts 1 (json-null)) at)) (infer depth local body at)))
+    (ok (pair (field result 0) (first-error (first-error count init) (field result 1))))))
 
-(def check-primitive () ((depth U32) (envs (List Json)) (xs (List Json)) (expected Json)) (Result Unit)
+(def check-primitive () ((depth U32) (envs (List Json)) (xs (List Json)) (loc (List Json)))
+    (Result (Pair Json Json))
   (begin
     (let op (atom (list-get-or xs 0 (json-null))))
     (let n (list-len xs))
     (if (string-equal op "unit")
       (begin
         (let-ok shape (expect (lex-equal n 1) "unit takes no arguments"))
-        (require-type expected (json-string "Unit")))
+        (ok (pair (json-string "Unit") (json-null))))
     (if (string-equal op "symbol")
       (begin
         (let-ok shape (expect (if (lex-equal n 2)
           (lex-identifier (atom (list-get-or xs 1 (json-null)))) #f) "expected a symbol literal"))
-        (require-type expected (json-string "Symbol")))
+        (ok (pair (json-string "Symbol") (json-null))))
     (if (string-equal op "lift")
       (begin
         (let ty (list-get-or xs 1 (json-null)))
         (let-ok valid (expect (if (lex-equal n 3) (scalar (atom (list-get-or xs 1 (json-null)))) #f)
           "lift requires a scalar type and value"))
-        (let-ok typed (require-type expected (code-type (json-array (list Json)) (list-get-or xs 1 (json-null)))))
-        (build depth envs (list-get-or xs 2 (json-null)) ty))
+        (let issue (expect-build depth envs (list-get-or xs 2 (json-null)) ty (child (json-array loc) 2)))
+        (ok (pair (code-type (json-array (list Json)) (list-get-or xs 1 (json-null))) issue)))
       (begin
         (let-ok allowed (expect (member " add is-zero symbol-equal " (string-concat op ""))
           (string-concat "unsupported build operation " op)))
         (let unary (string-equal op "is-zero"))
         (let-ok arity (expect (lex-equal n (if unary 2 3)) "wrong build primitive arity"))
         (let kind (if (string-equal op "symbol-equal") "Symbol" "U32"))
-        (let-ok typed (require-type expected (json-string (if (string-equal op "add") "U32" "Bool"))))
-        (let-ok left (build depth (items (json-array envs))
-          (list-get-or xs 1 (json-null)) (json-string (string-concat kind ""))))
-        (if unary (ok (unit)) (build depth envs (list-get-or xs 2 (json-null)) (json-string kind)))))))))
+        (let left (expect-build depth (items (json-array envs))
+          (list-get-or xs 1 (json-null)) (json-string (string-concat kind "")) (child (json-array loc) 1)))
+        (let right (if unary (json-null) (expect-build depth envs
+          (list-get-or xs 2 (json-null)) (json-string kind) (child (json-array loc) 2))))
+        (ok (pair (json-string (if (string-equal op "add") "U32" "Bool")) (first-error left right)))))))))
 
-(def check-atom () ((envs (List Json)) (name String) (expected Json)) (Result Unit)
+(def check-atom () ((envs (List Json)) (name String)) (Result (Pair Json Json))
   (begin
     (let parsed (parse-u32 (string-concat name "")))
-    (if (member " #t #f " (string-concat name "")) (require-type expected (json-string "Bool"))
+    (if (member " #t #f " (string-concat name "")) (ok (pair (json-string "Bool") (json-null)))
     (if (if (field parsed 0) (if (string-contains name "+") #f #t) #f)
-      (require-type expected (json-string "U32"))
+      (ok (pair (json-string "U32") (json-null)))
       (begin
         (let local (copy-map (list-get-or envs 0 (json-null))))
         (let-ok known (expect (map-has local name) (string-concat "unbound build variable " name)))
-        (require-type expected (map-get-or local name (json-null))))))))
+        (ok (pair (map-get-or local name (json-null)) (json-null))))))))
 
-(def build () ((depth U32) (envs (List Json)) (expr Json) (expected Json)) (Result Unit)
-  (if (string-equal (json-kind expr) "string") (check-atom envs (atom expr) expected)
+(def infer-step () ((depth U32) (envs (List Json)) (expr Json) (loc (List Json))) (Result (Pair Json Json))
+  (if (string-equal (json-kind expr) "string") (check-atom envs (atom expr))
     (begin
       (let xs (items expr))
       (let op (atom (list-get-or xs 0 (json-null))))
-      (if (string-equal op "code") (check-code depth envs xs expected)
-      (if (string-equal op "splice") (check-splice depth envs xs expected)
-      (if (string-equal op "glet") (check-binding depth envs xs expected #f)
-      (if (string-equal op "fold-u32") (check-binding depth envs xs expected #t)
+      (if (string-equal op "code") (check-code depth envs xs loc)
+      (if (string-equal op "splice") (check-splice depth envs xs loc)
+      (if (string-equal op "glet") (check-binding depth envs xs loc #f)
+      (if (string-equal op "fold-u32") (check-binding depth envs xs loc #t)
       (if (string-equal op "if")
         (begin
           (let-ok shape (expect (lex-equal (list-len xs) 4) "expected test and both branches"))
-          (let-ok test (build depth (items (json-array envs)) (list-get-or xs 1 (json-null)) (json-string "Bool")))
-          (let branches (list Json expected))
-          (let-ok yes (build depth (items (json-array envs))
-            (list-get-or xs 2 (json-null)) (list-get-or branches 0 (json-null))))
-          (build depth envs (list-get-or xs 3 (json-null)) (list-get-or branches 0 (json-null))))
-        (check-primitive depth envs xs expected)))))))))
+          (let test (expect-build depth (items (json-array envs)) (list-get-or xs 1 (json-null))
+            (json-string "Bool") (child (json-array loc) 1)))
+          (let yes (infer depth (items (json-array envs)) (list-get-or xs 2 (json-null)) (child (json-array loc) 2)))
+          (let ty (list Json (field yes 0)))
+          (let no (expect-build depth envs (list-get-or xs 3 (json-null)) (list-get-or ty 0 (json-null))
+            (child (json-array loc) 3)))
+          (ok (pair (list-get-or ty 0 (json-null)) (first-error (first-error test (field yes 1)) no))))
+        (check-primitive depth envs xs loc)))))))))
 
-(def check-build () ((depth U32) (envs (List Json)) (expr Json) (expected Json)) (Result Unit)
+(def infer () ((depth U32) (envs (List Json)) (expr Json) (span Json)) (Pair Json Json)
+  (begin
+    (let loc (items span))
+    (match-result (infer-step depth envs expr (items (json-array loc)))
+      (ok info info)
+      (err why (pair (json-null) (front why (json-array loc)))))))
+
+(def analyze-build () ((depth U32) (envs (List Json)) (expr Json) (expected Json) (span Json)) (Result Json)
   (begin
     (let-ok phase (expect (if (is-zero depth) #f (if (is-zero (list-len envs)) #f #t))
       "expected an active build phase"))
     (let target (list Json expected))
     (let-ok ty (check-type depth (list-get-or target 0 (json-null))))
-    (build depth envs expr (list-get-or target 0 (json-null)))))
+    (ok (expect-build depth envs expr (list-get-or target 0 (json-null)) span))))
+
+(def check-build () ((depth U32) (envs (List Json)) (expr Json) (expected Json)) (Result Unit)
+  (begin
+    (let-ok issue (analyze-build depth envs expr expected (json-null)))
+    (check-result issue)))

@@ -108,8 +108,9 @@
   (begin
     (let-ok input (sample "simple"))
     (let source (items input))
-    (let-ok forged (replace-one (json-array source) (json-string "f") (json-string "__cm-package-0")))
-    (let-ok reserved (reject forged "reserved"))
+    (let-ok collision (replace-one (json-array source) (json-string "f") (json-string "__cm-package-0")))
+    (let-ok linked (contextual-direct collision))
+    (let-ok public (expect (string-contains linked "(export __cm-package-0)") linked))
     (let-ok injection (replace-one (json-array source) (json-string "42")
       (json-string "\"first\" \"second\"")))
     (let-ok safe (reject injection "invalid string token"))

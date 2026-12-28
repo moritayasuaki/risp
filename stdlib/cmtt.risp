@@ -1,0 +1,133 @@
+;; Executable contextual code. Check written templates before evaluating
+;; generators. The restricted entry points use only in-process Risp code.
+(import "../bootstrap/reader.risp" lex-equal)
+(import "cmtt/reader.risp" core-read core-read-spans)
+(import "cmtt/datum.risp" read-program)
+(import "cmtt/syntax.risp" head items)
+(import "cmtt/context.risp" map-boxes)
+(import "cmtt/direct.risp" direct-source)
+(import "cmtt/executable.risp" boxes normalize single-stage explicit-phases)
+(import "cmtt/phases.risp" check-phases run-phases run-linked stage-result)
+(import "cmtt/restricted.risp" restricted-report check-restricted verify-lf)
+(import "std/test" expect)
+(import "cmtt/prepare.risp" prepare-program)
+(import "cmtt/diagnostics.risp" program-result)
+(export cmtt-prepare cmtt-prepare-bounded cmtt-prepare-report
+  cmtt-check-restricted cmtt-verify-lf-restricted cmtt-prepare-restricted cmtt-prepare-restricted-report
+  cmtt-read cmtt-link cmtt-stage-source cmtt-stage cmtt-stage-linked cmtt-stage-source-linked
+  read-contextual elaborate-contextual stage-contextual
+  contextual-direct contextual-bounded contextual-residual map-contextual map-contextual-direct)
+
+;; Full source syntax, including string, signed and floating-point literals.
+(def cmtt-read () ((source String)) (Result Json)
+  (begin (let-ok forms (core-read source)) (one-module forms)))
+
+(def one-module () ((forms (List Json))) (Result Json)
+  (begin
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one contextual or staged module"))
+    (let tag (head (list-get-or forms 0 (json-null))))
+    (let-ok valid (expect (if (string-equal tag "contextual") #t (string-equal tag "staged"))
+      "expected a contextual or staged module"))
+    (ok (list-get-or forms 0 (json-null)))))
+
+;; A trusted producer can also supply the compact quoted Datum syntax.
+(def read-contextual () ((file String) (producer String)) (Result Json)
+  (read-program file producer))
+
+(def elaborate-contextual () ((program Json)) (Result Json)
+  (normalize program))
+
+(def stage-contextual () ((program Json)) (Result Json)
+  (begin
+    (let-ok tree (elaborate-contextual program))
+    (let forms (items tree))
+    (let-ok checked (check-phases (json-array forms)))
+    (ok (json-array forms))))
+
+(def contextual-bounded () ((program Json) (budget U32)) (Result String)
+  (begin (let-ok stage (elaborate-contextual program)) (run-phases stage budget)))
+
+(def contextual-residual () ((program Json)) (Result String)
+  (contextual-bounded program 1000000))
+
+;; Only the caller chooses runtime imports. Use the same imports when
+;; checking unreachable templates and when linking the final module.
+(def cmtt-link () ((program Json) (imports (List Json))) (Result String)
+  (begin
+    (let-ok stage (elaborate-contextual program))
+    (run-linked stage 1000000 imports)))
+
+(def contextual-direct () ((program Json)) (Result String)
+  (begin
+    (let forms (items program))
+    (if (explicit-phases (items (json-array forms))) (contextual-residual (json-array forms))
+      (begin (let-ok rows (boxes (json-array forms))) (direct-source rows)))))
+
+(def cmtt-prepare-report () ((source String) (budget U32)) Json
+  (prepare-program source budget (fn-val elaborate-contextual)))
+
+(def cmtt-prepare-bounded () ((source String) (budget U32)) (Result Json)
+  (program-result (cmtt-prepare-report source budget)))
+
+(def cmtt-prepare () ((source String)) (Result Json)
+  (cmtt-prepare-bounded source 1000000))
+
+(def cmtt-check-restricted () ((source String)) Json
+  (check-restricted source))
+
+(def cmtt-verify-lf-restricted () ((blocks (List Json))) (Result Unit)
+  (verify-lf blocks))
+
+(def cmtt-prepare-restricted-report () ((source String) (budget U32)) Json
+  (restricted-report source budget))
+
+(def cmtt-prepare-restricted () ((source String)) (Result Json)
+  (program-result (cmtt-prepare-restricted-report source 1000000)))
+
+;; Structured staging retains the public boundary separately from the
+;; residual definitions. Only original source text has byte coordinates.
+(def cmtt-stage-source () ((source String) (budget U32)) (Result Json)
+  (cmtt-stage-source-linked source (list Json) budget))
+
+(def cmtt-stage-source-linked () ((source String) (imports (List Json)) (budget U32)) (Result Json)
+  (begin
+    (let-ok parsed (core-read-spans source))
+    (let-ok tree (one-module (field parsed 0)))
+    (image tree (list-get-or (field parsed 1) 0 (json-null)) imports budget)))
+
+(def cmtt-stage () ((program Json) (budget U32)) (Result Json)
+  (cmtt-stage-linked program (list Json) budget))
+
+(def cmtt-stage-linked () ((program Json) (imports (List Json)) (budget U32)) (Result Json)
+  (image program (json-null) imports budget))
+
+(def image () ((program Json) (spans Json) (imports (List Json)) (budget U32)) (Result Json)
+  (begin
+    (let raw (items program))
+    (let-ok stage (elaborate-contextual (json-array raw)))
+    (stage-result stage (json-array raw) spans imports budget)))
+
+;; Visitors operate on compact boxes and see only the lexical context.
+;; Check both the original and transformed syntax without running a fold.
+(def check-map () ((program Json) (direct Bool)) (Result Unit)
+  (begin
+    (let-ok rows (boxes program))
+    (if direct
+      (begin (let-ok checked (direct-source rows)) (ok (unit)))
+      (begin (let-ok stage (single-stage rows))
+        (let-ok checked (check-phases stage)) (ok (unit))))))
+
+(def transform () ((program Json) (visit (Fn (Json Json) (Result Json))) (direct Bool)) (Result Json)
+  (begin
+    (let forms (items program))
+    (let-ok original (check-map (json-array forms) direct))
+    (let-ok result (map-boxes (json-array forms) visit))
+    (let changed (items result))
+    (let-ok valid (check-map (json-array changed) direct))
+    (ok (json-array changed))))
+
+(def map-contextual () ((program Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (transform program visit #f))
+
+(def map-contextual-direct () ((program Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (transform program visit #t))

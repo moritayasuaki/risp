@@ -3,7 +3,7 @@
 (import "../data/terms.risp" refs)
 (import "../tactic/syntax.risp" render)
 (import "code.risp" tree-expr string-expr)
-(import "executable.risp" cmtt-link)
+(import "../../../stdlib/cmtt.risp" cmtt-link)
 (export bundle-template bundle-source)
 
 (def entry-type () () Json

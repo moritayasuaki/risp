@@ -1,0 +1,109 @@
+;; A Risp program that prints the intermediate program at a compiler boundary.
+(import "std/cli" cli-flag cli-argument cli-option cli-checked-option cli-parse cli-help)
+(import "std/test" expect)
+(import "../bootstrap/reader.risp" lex-equal lex-sub lex-identifier)
+(import "../stdlib/cmtt/reader.risp" core-read)
+(import "../stdlib/cmtt/syntax.risp" items copy-map)
+(import "proofs/bundle.risp" certify-source check-certificate-source)
+(import "../stdlib/cmtt/datum.risp" read-program read-datum)
+(import "../stdlib/cmtt/source.risp" read-source prepare-input module-text has-import)
+(import "../stdlib/cmtt/diagnostics.risp" program-result)
+(import "../stdlib/cmtt/binary.risp" risp-output risp-path)
+(import "pipeline.risp" compile-phase compile-source source-text compiler-input)
+(import "print.risp" show-forms)
+
+(def options () () (List (List String))
+  (list (List String)
+    (cli-checked-option "--emit" "STAGE" "pipeline" "pipeline|staged|residual|optimized|lowered"
+      "pipeline, staged, residual, optimized or lowered")
+    (cli-option "--phase" "N" "" "Stop after generator phase N (zero-based)")
+    (cli-checked-option "--budget" "N" "1000000" "[0-9]+" "Shared generator step budget")
+    (cli-checked-option "--view" "STYLE" "sexpr" "sexpr|compact|outline"
+      "sexpr, compact or outline")
+    (cli-flag "--proof" "Emit LF proofs for unary affine U32 functions")
+    (cli-option "--check-proof" "PATH" "" "Replay a proof bundle against FILE and the same options")
+    (cli-option "--producer" "NAME" "" "Run a trusted Datum producer in FILE")
+    (cli-argument "FILE" "Raw Risp forms, or - for stdin")))
+
+;; A trusted producer may itself be staged. Only invoke the prepared
+;; residual. Ordinary imported producers need their original import root.
+(def produce () ((file String) (producer String) (budget U32)) (Result String)
+  (begin
+    (let-ok named (expect (if (string-equal file "-") #f #t) "--producer needs a file"))
+    (let-ok valid (expect (if (string-equal producer "--") #f (lex-identifier (string-concat producer "")))
+      "--producer needs a function name"))
+    (let-ok source (read-source (string-concat file "")))
+    (let-ok image (program-result (prepare-input (string-concat file "") (string-concat source "") budget #f)))
+    (let data (copy-map image))
+    (let-ok tree (if (has-import (items (map-get-or data "forms" (json-null))))
+      (read-program file producer)
+      (begin
+        (let text (module-text source (json-object data)))
+        (let-ok output (risp-output (list String (risp-path) "run" "-" producer)
+          text "could not run prepared producer"))
+        (read-datum output))))
+    (source-text (list Json tree))))
+
+(def with-proof () ((source String) (budget U32) (stop String) (index U32)
+                    (style String) (path String)) (Result Unit)
+  (if (string-equal path "")
+    (begin
+      (let-ok proof (certify-source source budget stop index))
+      (ok (print (show-forms (list Json proof) style))))
+    (begin
+      (let-ok text (read-source path))
+      (let-ok rows (core-read text))
+      (let-ok single (expect (lex-equal (list-len rows) 1) "expected one proof bundle"))
+      (let-ok valid (check-certificate-source source budget stop index (list-get-or rows 0 (json-null))))
+      (let size (list-len (items (list-get-or rows 0 (json-null)))))
+      (ok (print (string-join (list String "Verified" (format-u32 (lex-sub size 1)) "stages") " "))))))
+
+(def compile-file () ((file String) (flags (Map String))) (Result Unit)
+  (begin
+    (let stop (map-get-or flags "--emit" "pipeline"))
+    (let phase (map-get-or flags "--phase" ""))
+    (let style (map-get-or flags "--view" "sexpr"))
+    (let full (string-equal phase ""))
+    (let-ok valid (expect (if full #t (string-equal stop "pipeline"))
+      "choose one of --phase or --emit"))
+    (let-ok index (from-checked (parse-u32 (if full "0" phase)) "expected a U32 phase index"))
+    (let-ok budget (from-checked (parse-u32 (map-get-or flags "--budget" "")) "expected a U32 budget"))
+    (let path (map-get-or flags "--check-proof" ""))
+    (let create (map-has flags "--proof"))
+    (let proving (if (string-equal path "") create #t))
+    (let-ok distinct (expect (if create (string-equal path "") #t) "choose --proof or --check-proof"))
+    (let-ok streams (expect (if (string-equal path "-") (if (string-equal file "-") #f #t) #t)
+      "source and certificate cannot both use stdin"))
+    (let-ok readable (expect (if proving
+      (if (string-equal style "sexpr") #t (string-equal style "compact")) #t)
+      "proof bundles require --view sexpr or compact"))
+    (let producer (map-get-or flags "--producer" ""))
+    (let-ok source (if (string-equal producer "") (read-source file)
+      (produce file producer budget)))
+    (if proving
+      (with-proof source budget (if full stop "phase") index style path)
+      (begin
+        (let-ok output (if full (compile-source source budget stop)
+          (begin
+            (let-ok forms (compiler-input source))
+            (let-ok tree (compile-phase forms budget index))
+            (ok (list Json tree)))))
+        (ok (print (show-forms output style)))))))
+
+(def main () ((args (List String))) (Result Unit)
+  (begin
+    ;; std/cli fills an omitted option with its default. An explicitly
+    ;; empty proof path must never silently select ordinary compilation.
+    (let requested (list-fold args #f
+      (lambda ((seen Bool) (arg String)) Bool
+        (if seen #t (string-equal (list-get-or (string-split arg "=") 0 "") "--check-proof")))))
+    (let-ok parsed (cli-parse (options) args))
+    (let flags (field parsed 0))
+    (if (map-has flags "--help")
+      (ok (print (cli-help "risp compiler/compile.risp"
+        "Inspect contextual generators and runtime programs as Risp S-expressions." (options))))
+      (begin
+        (let-ok path (expect (if requested
+          (if (string-equal (map-get-or flags "--check-proof" "") "") #f #t) #t)
+          "--check-proof requires a nonempty path"))
+        (compile-file (list-get-or (field parsed 1) 0 "") flags)))))

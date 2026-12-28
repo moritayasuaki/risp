@@ -1,7 +1,7 @@
 ;; Work under open binders, then specialize and run with the same Risp.
-(import "../contextual.risp" read-contextual contextual-residual map-contextual)
-(import "../binary.risp" risp-path risp-output)
-(import "../tactic/syntax.risp" atom)
+(import "../../../stdlib/cmtt.risp" read-contextual contextual-residual map-contextual)
+(import "../../../stdlib/cmtt/binary.risp" risp-path risp-output)
+(import "../../../stdlib/cmtt/syntax.risp" atom)
 (import "std/test" expect)
 (export declarations fold-add main)
 

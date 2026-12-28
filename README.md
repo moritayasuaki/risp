@@ -70,6 +70,15 @@ risp residual examples/generated-inc.risp
 risp check examples/generated-inc.risp
 ```
 
+From the checkout, use the [CMTT front end](stdlib/cmtt/README.md#cli-compiler-and-editor) for both `staged` and `contextual` programs. It runs on an existing interpreter. The last command asks the editor to find the definition referenced in the LF theorem.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" tasks cmtt check examples/generated-inc.risp
+"$RISP" tasks cmtt run examples/generated-inc.risp inc '(word 41)'
+"$RISP" tasks cmtt editor definition examples/generated-inc.risp 146
+```
+
 ## Everyday scripts
 
 To run a script with access to selected files, use `risp restricted`. Run the [staged contracts](lf/contracts) as Risp scripts. For a contract already in plain LF, use `risp prove PROGRAM CONTRACT.lf`. The walkthrough includes a CSV conversion, a denied write, and a theorem covering every 32-bit input. [Restricted scripts and function proofs](spec/restricted-scripts.md)

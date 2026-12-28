@@ -1,0 +1,112 @@
+;; Attach positions to checked operators, before evaluation can select,
+;; duplicate or discard syntax. Pair by occurrence, never by spelling.
+(import "syntax.risp" items head atom same-node)
+(import "locations.risp" child located plain offsets project-site)
+(import "compact-spans.risp" compact-generator actuals)
+(import "std/test" expect)
+(export annotate compact-module check-sites)
+
+(def compact-module () ((source Json)) Bool
+  (begin
+    (let xs (items source))
+    (if (string-equal (atom (list-get-or xs 0 (json-null))) "contextual")
+      (if (string-equal (head (list-get-or xs 1 (json-null))) "phases") #f #t)
+      #f)))
+
+;; A named substitution has already been checked and sorted into formal
+;; order. Reorder its locations in exactly the same way.
+(def closure () ((src (List Json)) (where (List Json)) (dst (List Json)) (sites Bool)) Json
+  (begin
+    (let args (actuals (list-get-or src 4 (json-null)) (child (json-array where) 4) #f))
+    (let producer (annotate-expr (list-get-or src 3 (json-null)) (child (json-array where) 3)
+      (list-get-or dst 3 (json-null)) sites))
+    (let-mut out (if sites
+      (list Json (child (json-array where) 0) (child (json-array where) 1) (child (json-array where) 2) producer)
+      (list Json (located (list-get-or dst 0 (json-null)) (json-array where))
+        (list-get-or dst 1 (json-null)) (list-get-or dst 2 (json-null)) producer)))
+    (for-each formal (items (list-get-or src 1 (json-null)))
+      (begin
+        (let arg (items (map-get-or args (head formal) (json-null))))
+        (let part (annotate-expr (list-get-or arg 0 (json-null)) (list-get-or arg 1 (json-null))
+          (list-get-or dst (list-len out) (json-null)) sites))
+        (assign-root out (list-push out part))
+        (unit)))
+    (if sites (project-site (json-array where) out) (json-array out))))
+
+;; A fold can run out of ticks before its next iteration begins. Keep
+;; the step site even when it is just a single accumulator variable.
+(def operator () ((part Json) (span Json) (fold Bool)) Json
+  (if fold
+    (begin
+      (let loc (items span))
+      (let next (json-object (offsets (child (json-array loc) 3))))
+      (let site (map-put (offsets (json-array loc)) "step" next))
+      (json-object (map-put site "token" part)))
+    (located part span)))
+
+;; The checker needs a parallel span tree. Evaluation needs only marked
+;; operators. Share the traversal so reordered arguments agree in both.
+(def annotate-expr () ((source Json) (span Json) (term Json) (sites Bool)) Json
+  (if (string-equal (json-kind term) "string") (if sites span term)
+    (begin
+      (let src (items source))
+      (let dst (items term))
+      (let where (items span))
+      (let op (atom (list-get-or dst 0 (json-null))))
+      (let written (atom (list-get-or src 0 (json-null))))
+      (let fold (string-equal op "fold-u32"))
+      (let marked (if (string-equal op "") #f
+        (string-contains " code lift splice glet if fold-u32 add is-zero symbol-equal "
+          (string-join (list String " " (string-concat op "") " ") ""))))
+      (let splice (string-equal op "splice"))
+      (if (if (string-equal op "quote") #t (string-equal op "symbol"))
+        (if sites (json-array where) (json-array dst))
+      (if (if (string-equal written "contextual")
+            (if (string-equal op "code") #t (string-equal op "glet")) #f)
+        (if sites (project-site (json-array where) (list Json))
+          (compact-generator (json-array src) (json-array where) (json-array dst)))
+      (if (if splice (string-equal written "clo") #f) (closure src where dst sites)
+        (begin
+          (let-mut out (list Json))
+          (for-each part dst
+            (begin
+              (let i (list-len out))
+              (let next (if (if sites #f (if (is-zero i) marked #f))
+                (operator part (json-array where) fold)
+                (annotate-expr (list-get-or src i (json-null)) (child (json-array where) i) part sites)))
+              (assign-root out (list-push out next))
+              (unit)))
+          (if sites (project-site (json-array where) out) (json-array out)))))))))
+
+(def check-sites () ((source Json) (span Json) (term Json)) Json
+  (begin
+    (let src (items source))
+    (let loc (items span))
+    (if (if (is-zero (list-len loc)) #t (string-equal (head (json-array src)) "staged"))
+      (json-array loc)
+      (if (compact-module (json-array src)) (project-site (json-array loc) (list Json))
+        (annotate-expr (json-array src) (json-array loc) term #t)))))
+
+(def annotate () ((source Json) (span Json) (exports (List Json))) (Result (List Json))
+  (begin
+    (let src (items source))
+    (let compact (compact-module (json-array src)))
+    (let where (items span))
+    (let-mut rows (list Json))
+    (for-each entry (items (json-array exports))
+      (begin
+        (let xs (items entry))
+        (let i (add 3 (list-len rows)))
+        (let raw (items (list-get-or src i (json-null))))
+        (let gen (list-get-or xs 4 (json-null)))
+        (let mapped (if compact
+          (compact-generator (json-array src) (json-array where) gen)
+          (annotate-expr (list-get-or raw 4 (json-null)) (child (child (json-array where) i) 4) gen #f)))
+        (let row (json-array (list Json (list-get-or xs 0 (json-null)) (list-get-or xs 1 (json-null))
+          (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null)) mapped)))
+        (assign-root rows (list-push rows row))
+        (unit)))
+    ;; The annotations must erase to exactly the syntax we typechecked.
+    (let-ok equal (expect (same-node (plain (json-array rows)) (json-array exports))
+      "source locations changed the checked generator"))
+    (ok rows)))

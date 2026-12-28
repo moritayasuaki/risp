@@ -1,0 +1,198 @@
+# Executable contextual code in Risp
+
+Import [cmtt.risp](../cmtt.risp) by file path. Paths in an import are relative to the importing file. The existing binary has a fixed table of embedded modules, so this source library uses `stdlib/cmtt.risp` from the checkout root. It only needs Risp, the bootstrap reader and the standard library.
+
+## Try it
+
+Run this from the checkout root to generate ordinary Risp that exports `answer`.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" - <<'RISP'
+(import "stdlib/cmtt.risp" cmtt-read contextual-bounded)
+(def main () () (Result Unit)
+  (begin
+    (let-ok tree (cmtt-read
+      "(contextual (phases 1) (base) (emit answer () U32 (box () U32 (add 40 2))))"))
+    (let-ok code (contextual-bounded tree 100))
+    (ok (print code))))
+RISP
+```
+
+For structured declarations, [the two-phase example](../../lf/library/examples/nested-context.risp) defines a quoted `Datum` producer and uses `read-contextual`. The producer is an ordinary trusted Risp function. For source including string and numeric literals, pass its text to `cmtt-read`. It reads exactly one module as arrays and token strings, preserving literal spelling. Hand-built trees pass the same token checks before rendering.
+
+## CLI, compiler and editor
+
+Run the [source CLI](../../interpreter/cli.risp) from the checkout root. The [workspace command](../../tasks.risp) `risp tasks cmtt` forwards arguments, streams and exit status to the same script without starting a build. Set `RISP` to select the interpreter for child processes. It defaults to `target/debug/risp`.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+"$RISP" tasks cmtt --help
+"$RISP" tasks cmtt analyze examples/generated-inc.risp
+"$RISP" tasks cmtt run examples/generated-inc.risp inc '(word 41)'
+"$RISP" tasks cmtt compile examples/generated-inc.risp --emit lowered
+"$RISP" interpreter/cli.risp --in-process prepare examples/generated-inc.risp
+"$RISP" interpreter/cli.risp editor stages - < compiler/examples/advance.risp
+```
+
+The example returns `(word 42)` after replaying the inline proof. Use `-` as the source path to read a buffer from stdin. Place `--budget N` before the command to bound generator evaluation.
+
+| Request | Preparation and result |
+|---|---|
+| `analyze FILE` | [Static analysis](analyze.risp) checks the written program and templates and lists public names. It skips generation and LF replay. |
+| `check [--json] FILE`, `prepare FILE` | Check the whole program. `prepare` gives the entire JSON image. A rejected check returns status 1. |
+| `describe`, `origins`, `stages`, `residual` | Select the public summary, origin table, phase history or runnable ordinary module. Generated helpers stay private behind an explicit export. |
+| `run`, `trace`, `effects`, `prove`, emission and certificate commands | [Runtime dispatch](../../interpreter/commands.risp) passes the prepared module to the existing interpreter. Use `run FILE -- ARGS...` for a script. The `prove` command expects a separate native LF contract. |
+| `compile FILE ...` | The [Risp compiler](../../compiler/STAGING.md) consumes the normalized tree, phases and executable forms from one full preparation. Partial views such as `--phase 0` reject inline proofs. |
+| `editor MODE FILE [BYTE]` | [Editor review](../../interpreter/editor/review.risp) returns JSON for `check`, `stages`, `modules`, `definition` or `explain`. The cursor is a zero-based UTF-8 byte offset in the original buffer. |
+
+The [input adapter](source.risp) preserves byte positions across shebangs and CRLF. Named ordinary imports use the native linker at the file's original location. Standard input resolves imports from the working directory. The compiler accepts closed compilation units. The [draft editor](../../draft/README.md) uses the CLI for static analysis, preparation and checking candidate completions.
+
+Editor review always uses the [restricted checker](#restricted-in-process-checking) on a complete, closed buffer. It never runs expressions or retries with host access. The same checker is available via `--in-process` for `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The script still reads its input and writes its response. `restricted FILE --` requires this closed subset before invoking the native restricted runtime. Grants cannot expand the checker's language.
+
+These entry points live in the checkout. Direct native commands such as `risp check` and the compiled desktop review worker retain their original staging behavior.
+
+## Choose a form
+
+- Use `(contextual (phases N) (base ...) (emit name (inputs ...) result generator) ...)` for the full staged language. A `box` moves forward one phase, and a `clo` computes its producer in the preceding phase. Its named arguments are evaluated in declared order in the caller's phase. Runtime templates use ordinary Risp, including effects and handlers where supported by the host.
+- The [kernel staging syntax](../../spec/risp-kernel-spec.md#s13) with `staged`, `code` and positional `splice` is also accepted. Both forms use the same Risp evaluator.
+- Compact `(contextual (letbox ...) ... (emit name (box ...)))` supports typed visitors and context abstraction over the smaller `U32`, `Bool`, `Datum` language. A compact module can supply a box inside a phased generator. The [proof adapter](../../lf/library/contextual.risp) adds dependent checking and erasure for proof clients.
+
+## API
+
+| Procedure | Result |
+|---|---|
+| `cmtt-read source` / `read-contextual file producer` | One structured module from source or a trusted producer |
+| `elaborate-contextual tree` | Normalized staging syntax for compiler clients, before validation |
+| `stage-contextual tree` | Statically checked syntax, without generator evaluation |
+| `contextual-bounded tree ticks` | Checked ordinary source with a shared evaluation budget |
+| `contextual-residual tree` | The phased result with 1,000,000 ticks |
+| `contextual-direct tree` | Direct function calls for compact boxes, phased evaluation for explicit phases |
+| `cmtt-check-restricted source` | In-process JSON verdict for closed ordinary code and inline LF, with staging disabled |
+| `cmtt-prepare-restricted source` | In-process `(Result Json)` for a whole program, including CMTT staging |
+| `cmtt-prepare-restricted-report source ticks` | In-process preparation with a build budget and structured diagnostics |
+| `cmtt-verify-lf-restricted blocks` | In-process `(Result Unit)` for a list of structured LF blocks without executable definitions |
+| `cmtt-prepare source` | Complete program checked with the default build budget, including inline LF replay |
+| `cmtt-prepare-bounded source ticks` | The same preparation with an explicit build budget |
+| `cmtt-prepare-report source ticks` | JSON success or structured diagnostic |
+| `cmtt-stage-source source ticks` | Checked structured result with byte offsets in the original text |
+| `cmtt-stage tree ticks` | The same structure for a token tree, with unavailable coordinates set to JSON `null` |
+| `cmtt-stage-source-linked source imports ticks` / `cmtt-stage-linked tree imports ticks` | Structured staging with caller-supplied runtime imports |
+| `cmtt-link tree imports` | Checked source with caller-supplied runtime import forms |
+| `map-contextual tree visitor` / `map-contextual-direct tree visitor` | Compact boxes checked before and after traversal |
+
+The [phase API](phases.risp) provides `inspect-phase`, `inspect-through`, `inspect-phases` and `residual-forms` on normalized trees. Phase indices start at zero. Inspection and linking use the same fresh names.
+
+## Restricted in-process checking
+
+The four restricted entry points use a [checker implemented in Risp](restricted.risp). Each has an empty host-effect row. They use no child processes, environment variables, filesystem access or native checker calls. The caller supplies all input. The regular `cmtt-prepare` entry points retain the full native checker.
+
+Use `cmtt-check-restricted` to validate ordinary definitions and LF without running a generator. Use `cmtt-prepare-restricted` to handle `staged` or `contextual` envelopes too. The same in-process checker validates every written template before evaluation and the reachable definitions and wrappers after linking. Proofs may name public functions only. Replay follows internal calls in the checked residual. The report and any returned image carry `"checker":"risp-restricted"` to distinguish their trust boundary. An error never triggers a retry through the native checker.
+
+| Area | Accepted fragment |
+|---|---|
+| [Ordinary code](local-core.risp) | Monomorphic first-order `def`, immutable owned parameters, forward and recursive calls, `if`, `begin`, `let` and `drop`. The types are `Unit`, `Bool`, `U32`, `Symbol` and `Datum`. Operations include `add`, `is-zero`, `symbol-equal`, literals, quotation, `cons` and the three Datum conversions. Ownership checking tracks moves in both branches and respects shadowing. |
+| [LF](local-lf.risp) | Ordered `family`, `rule` and `theorem` declarations, dependent `Pi`, `lam`, `app`, `the`, and [capture-avoiding normalization](local-lf-normal.risp). Rules may conclude only in user families. Inline rules are assumptions. |
+| [Word evidence](local-word.risp) | `core`, `by-run` with the written derivation height, and `by-affine` over literals, the parameter and `add` modulo 2^32. Reflected functions have a public, owned `U32` to `U32` signature. |
+
+The checker rejects imports, effects, mutable or borrowed parameters, higher-order code, Datum pattern matching, file contracts and induction evidence. Explicit local exports are allowed on ordinary files without LF. For structured LF clients, pass a `(List Json)` of complete `(lf ...)` trees to `cmtt-verify-lf-restricted`. This path validates tokens directly and has no executable environment.
+
+Preparation uses the same [build limits](#safety-and-limits) as the other CMTT APIs. Restricted LF checking and conversion share 1,000,000 visits with a depth limit of 256 and a 16,384-byte limit on individual encoded normal forms. Each word replay or affine check allows 10,000 visits and 256 levels. Exhausting a local safeguard gives `Limit` in the proof phase, even for some proofs the native checker accepts. Exceeding a written `by-run` height gives `StaticError`.
+
+### Run without grants
+
+The current `risp restricted` loader accepts only embedded standard imports. First use `residual` to link the [test script](../tests/cmtt-restricted.risp) and its checkout-relative imports into one ordinary source file. This step requires no compilation. Then run the resulting script under the restricted host with no grants.
+
+```sh
+export RISP="${RISP:-target/debug/risp}"
+script="$(mktemp)"
+"$RISP" residual stdlib/tests/cmtt-restricted.risp > "$script" &&
+  "$RISP" effects "$script" main &&
+  "$RISP" restricted "$script" --json --
+```
+
+The expected effect row is `()`. A successful restricted invocation exits with status zero and prints nothing. The script checks ordinary and staged examples, verifies and rejects proofs, and exercises the visibility, ownership and resource checks.
+
+## Whole-program preparation
+
+Use [`cmtt-prepare`](prepare.risp) for a complete source file. For example, [generated-inc.risp](../../examples/generated-inc.risp) stages a function and proves its result at 41. This command prints the public signature only after checking the proof.
+
+```sh
+"$RISP" - <<'RISP'
+(import "stdlib/cmtt.risp" cmtt-prepare)
+(def main () () (Result Unit)
+  (begin
+    (let-ok source (try-read-file "examples/generated-inc.risp"))
+    (let-ok image (cmtt-prepare source))
+    (let-ok public (from-checked (json-get image "signatures") "missing interface"))
+    (ok (print (json-stringify public)))))
+RISP
+```
+
+`cmtt-prepare` and `cmtt-prepare-bounded` return a [structured image](#structured-results) with three additional fields.
+
+| Field | Contents |
+|---|---|
+| `signatures` | Public function names mapped to `typeParameters`, `parameters` and `result` from the checked definitions |
+| `proofs` | Top-level `(lf ...)` trees in source order, excluded from executable `forms` |
+| `proofSpans` | Original span trees parallel to `proofs` |
+
+A file can contain ordinary declarations, a single `staged` or `contextual` envelope, or just LF. LF blocks can precede, follow or separate ordinary declarations. Mixing an envelope with another executable item fails. In ordinary programs `input` and `spans` are arrays of executable forms and their locations, and the phase arrays are empty. Ordinary imports resolve as for `risp check --json -`, relative to the current directory. The existing linker rejects inline LF in files using `import` or `export`.
+
+For staged files CMTT checks all written bodies, runs the generators once, checks the linked module and replays the LF blocks together. The native LF checker sees the ordinary residual definitions, including public wrappers. This preserves `by-run` derivation heights. The replay input omits the generated `export`. Private names are chosen against *every* executable and LF token, so no proof can refer to a private helper. The runnable `forms` retain the export boundary. Inline LF permits declared rules as assumptions. Use the [proof library](../../lf/library/README.md#the-native-proof-foundation) for stricter rule policies.
+
+### Diagnostics
+
+`cmtt-prepare-report` returns JSON directly. Success has `version: 1`, `ok: true` and `program` containing the image. Failure has `ok: false` and no partial program. The fields `code`, `class`, `message`, `file`, `offset`, `line` and `column` follow the interpreter's JSON format. The additional `phase` identifies `read`, `check`, `build`, `proof` or `host`. Offsets count bytes from zero. Lines and Unicode columns start at one. A build limit can include an exclusive `end` offset.
+
+The checker keeps type errors pending while resolving names, then checks unreachable runtime templates before generation. LF replay preserves byte offsets by replacing the single executable envelope with whitespace and appending the checked definitions. For synthesized nodes the location can be the enclosing source expression, including an `emit` or `splice` where native staging reports byte zero. Exact wording and the first error in a file with several faults can differ. The [whole-program tests](../tests/cmtt-program.risp) include comparisons with the existing interpreter.
+
+## Structured results
+
+Use `cmtt-stage-source` when presenting generated code alongside its source. The reader takes one executable module. This example prints the source locations and call targets of a lift, its enclosing template and the exported wrapper.
+
+```sh
+"$RISP" - <<'RISP'
+(import "stdlib/cmtt.risp" cmtt-stage-source)
+(def main () () (Result Unit)
+  (begin
+    (let src "(contextual (phases 1) (base) (emit answer () U32 (box () U32 (clo () U32 (lift U32 42) ()))))")
+    (let-ok image (cmtt-stage-source src 100))
+    (let-ok origins (from-checked (json-get image "origins") "missing origins"))
+    (ok (print (json-stringify origins)))))
+RISP
+```
+
+All four structured entry points return `(Result Json)`. The [evaluator](phase-eval.risp) runs once, with a single budget across all phases. A failed check or exhausted budget returns an error without a partial result.
+
+| Field | Contents |
+|---|---|
+| `input` | The input token tree before elaborating contextual syntax |
+| `staged` | The normalized generator used for this run, present only for staged or contextual input |
+| `spans` | A tree parallel to `input`. Each node is `[start, end, children]`, with an empty children array for an atom |
+| `residual` | Base declarations, one definition per reachable private package, then wrappers, in link order |
+| `public` | The names of base functions and explicit exports in declaration order |
+| `origins` | One record per residual declaration in the same order |
+| `phases` | Zero-based `(phase index (packages ...) (roots (name helper) ...))` trees. Each snapshot includes all packages allocated in that phase, even those later discarded |
+| `phaseOrigins` | One array per phase, aligned with the package definitions in that snapshot |
+| `forms` | Runnable ordinary module forms, including any runtime imports and the closing `export` |
+
+Render `forms` to keep helpers private. Use `residual` and `public` together for consumers that manage visibility themselves.
+
+Each [origin](origins.risp) contains `name`, `kind` (`base`, `template`, `lift` or `export`), `start`, `end` and `calls`. All ranges are zero-based UTF-8 byte intervals with an exclusive end. Index the original bytes, including comments and whitespace. Tree-only inputs have `null` for `spans` and each byte offset. They still carry kinds and targets.
+
+Each generated call has `target`, `start` and `end`. A wrapper points to its generator expression. A slot call points to the original `splice` or `clo`. The array follows residual expression order, including repeated calls to the same helper. Direct source calls and quoted data contribute no edges. A compact `ctx-app` supplies the location for its synthesized template and schema call, with each argument binding supplying its own call location. The [differential tests](../tests/cmtt-origins.risp) compare these records for kernel syntax with native origins after aligning fresh helper names.
+
+## Safety and limits
+
+All written templates, including unused branches, undergo ordinary Risp type and ownership checking before evaluation. [Private names](names.risp) are chosen against source identifiers and explicit imports. Names beginning with `__cm-` are legal. Quoted data, symbols, string literals and public names keep their original values.
+
+The [build limits](../tests/cmtt-limits.risp) are 1 to 128 phases, 96 simultaneously active package calls and at most 1,000,000 evaluation or quotation visits. A smaller explicit budget applies across all exports, arguments, folds and phases. Entering a phase root charges its body without an extra call-expression tick. The reader allows 256 nested lists. Parsing, checking, linking, trusted producers, visitors and runtime execution are outside the build budget. The native and restricted LF checkers have separate proof limits. Exhaustion is inconclusive.
+
+The default [host adapter](direct.risp) requires child-process access to `risp check --json` for ordinary code and LF checking. The library performs staging itself.
+
+```sh
+"$RISP" test stdlib/tests/cmtt*.risp bootstrap/tests/reader.risp
+"$RISP" test interpreter/tests/cmtt_cli.risp interpreter/editor/tests compiler/tests/staging
+"$RISP" test lf/library/tests/phase_parity.risp
+```

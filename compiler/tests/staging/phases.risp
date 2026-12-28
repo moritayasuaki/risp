@@ -1,0 +1,107 @@
+(import "../../pipeline.risp" compile-forms compile-phase)
+(import "../../print.risp" show-forms)
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../../../lf/library/binary.risp" risp-path risp-output)
+(import "../../../lf/library/tactic/syntax.risp" head items render tail)
+(import "std/test" expect)
+
+(def two-builds () () (Result (List Json))
+  (boot-read "(contextual (phases 2) (base) (emit answer () U32 (box () (Code () U32) (lift U32 42))))"))
+
+(def check-tree () ((tree Json) (expected String)) (Result Unit)
+  (begin
+    (let text (render tree))
+    (expect (string-equal text expected) text)))
+
+;; The first package is a generator. The second snapshot adds only the
+;; runtime package, retaining the ID assigned by the shared evaluator.
+(def test-phase-views () () (Result Unit)
+  (begin
+    (let-ok forms (two-builds))
+    (let-ok outer (compile-phase (items (json-array forms)) 5 0))
+    (let-ok inner (compile-phase (items (json-array forms)) 7 1))
+    (let-ok history (compile-forms forms 7 "pipeline"))
+    (let-ok root (expect (string-equal (head (list-get-or history 0 (json-null))) "compilation")
+      "expected a compilation tree"))
+    (let steps (tail (list-get-or history 0 (json-null))))
+    (let order (string-join (list-map steps (fn-val head)) " "))
+    (let-ok sequence (expect (string-equal order "source staged phase phase residual optimized") order))
+    (let-ok first (check-tree (list-get-or steps 2 (json-null)) (render outer)))
+    (let-ok second (check-tree (list-get-or steps 3 (json-null)) (render inner)))
+    (let-ok generator (check-tree (list-get-or steps 2 (json-null))
+      "(phase 0 (packages (def __cm-package-0 () () (Code () U32) (lift U32 42))) (roots (answer __cm-package-0)))"))
+    (check-tree (list-get-or steps 3 (json-null))
+      "(phase 1 (packages (def __cm-package-1 () () U32 42)) (roots (answer __cm-package-1)))")))
+
+(def reject-phase () ((forms (List Json)) (budget U32) (index U32) (reason String)) (Result Unit)
+  (match-result (compile-phase forms budget index)
+    (ok tree (err Unit (string-concat "unexpected phase " (render tree))))
+    (err message (expect (string-contains message reason) message))))
+
+;; Five visits construct the outer code. Running it and lifting 42 costs
+;; two more, drawn from the same budget in both inspection modes.
+(def test-phase-limits () () (Result Unit)
+  (begin
+    (let-ok forms (two-builds))
+    (let-ok early (reject-phase (items (json-array forms)) 4 0 "build budget exhausted"))
+    (let-ok late (reject-phase (items (json-array forms)) 6 1 "build budget exhausted"))
+    (let-ok beyond (reject-phase (items (json-array forms)) 8 2 "phase index out of range"))
+    (let-ok max (reject-phase (items (json-array forms)) 0 4294967295 "phase index out of range"))
+    (match-result (compile-forms forms 6 "pipeline")
+      (ok _ (err Unit "reset budget between phases"))
+      (err message (expect (string-contains message "build budget exhausted") message)))))
+
+(def test-staged-round-trip () () (Result Unit)
+  (begin
+    (let-ok forms (two-builds))
+    (let-ok staged (compile-forms (items (json-array forms)) 0 "staged"))
+    (let-ok normalized (check-tree (list-get-or staged 0 (json-null))
+      "(staged 2 (base) (emit answer () U32 (code () (Code () U32) (lift U32 42))))"))
+    (let-ok parsed (boot-read (show-forms staged "sexpr")))
+    (let-ok resumed (compile-forms parsed 8 "residual"))
+    (let-ok direct (compile-forms forms 8 "residual"))
+    (let-ok same (check-tree (json-array resumed) (render (json-array direct))))
+    (let-ok optimized (compile-forms resumed 0 "optimized"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer")
+      (show-forms optimized "compact") "could not run generated answer"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def test-named-substitution-order () () (Result Unit)
+  (begin
+    (let-ok forms (boot-read (string-join (list String
+      "(contextual (letbox first-of (box ((x U32) (y U32)) U32 x))"
+      "(emit answer (box ((n U32)) U32 (clo first-of ((y 0) (x n))))))") " ")))
+    (let-ok staged (compile-forms forms 0 "staged"))
+    (let source (render (json-array staged)))
+    (let-ok ordered (expect (string-contains source "(splice (U32 U32) U32 first-of n 0)") source))
+    (let-ok optimized (compile-forms staged 32 "optimized"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "answer" "(word 42)")
+      (show-forms optimized "pretty") "could not run generated function"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def test-unused-template-checked-before-generation () () (Result Unit)
+  (begin
+    (let-ok forms (boot-read
+      "(contextual (phases 1) (base) (emit answer () U32 (if #t (lift U32 42) (box () U32 #f))))"))
+    (let-ok phase (reject-phase (items (json-array forms)) 0 0 "expected U32"))
+    (match-result (compile-forms forms 0 "staged")
+      (ok _ (err Unit "accepted an invalid template"))
+      (err message (expect (string-contains message "expected U32") message)))))
+
+(def test-allocated-packages-and-export-roots () () (Result Unit)
+  (begin
+    (let-ok forms (boot-read (string-join (list String
+      "(staged 1 (base)"
+      "(emit one () U32 (glet unused (Code () U32) (lift U32 7) (lift U32 42)))"
+      "(emit other () U32 (code () U32 (add 4294967295 1))))") " ")))
+    (let-ok phase (compile-phase (items (json-array forms)) 32 0))
+    (let-ok packages (check-tree phase (string-join (list String
+      "(phase 0 (packages (def __cm-package-0 () () U32 7)"
+      "(def __cm-package-1 () () U32 42) (def __cm-package-2 () () U32 (add 4294967295 1)))"
+      "(roots (one __cm-package-1) (other __cm-package-2)))") " ")))
+    (let-ok linked (compile-forms forms 32 "residual"))
+    (let source (render (json-array linked)))
+    (let-ok gone (expect (if (string-contains source "__cm-package-0") #f #t) source))
+    (let-ok exports (check-tree (list-get-or linked 4 (json-null)) "(export one other)"))
+    (let-ok optimized (compile-forms linked 0 "optimized"))
+    (check-tree (list-get-or optimized 1 (json-null)) "(def __cm-package-2 () () U32 0)")))

@@ -1,0 +1,225 @@
+;; Restricted LF word evidence. The caller has checked the complete pure
+;; module with local-core, including every unselected branch. Interpret
+;; only that syntax and never invoke a guest function or host operation.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub lex-identifier)
+(import "syntax.risp" atom head items tail copy-map)
+(import "locations.risp" child)
+(import "diagnostics.risp" front problem start-of during)
+(import "std/test" expect)
+(export word-type)
+
+(def literal () ((s String)) (Pair Bool U32)
+  (if (if (string-contains s "+") #t (string-contains s "-")) (pair #f 0) (parse-u32 s)))
+
+(def bound-error () () String "by-run exhausted written derivation height")
+(def limit-error () () String "Limit(proof): restricted word replay budget exhausted")
+
+;; Kernel section 7.2. Siblings share the same height, while work passes
+;; from left to right. Never use a guest U32 as the host recursion bound.
+(def charge () ((height U32) (depth U32) (work U32)) (Result Unit)
+  (if (is-zero height) (err Unit (bound-error))
+    (expect (if (is-zero depth) #f (if (is-zero work) #f #t)) (limit-error))))
+
+(def bool-value () ((b Bool)) String (if b "#t" "#f"))
+
+;; All actuals and the callee's body are children of this one call.
+;; A fresh scope prevents accidental capture from the caller.
+(def call () ((defs (Map Json)) (op String) (args (List String))
+    (height U32) (depth U32) (work U32)) (Result (Pair U32 String))
+  (begin
+    (let decl (items (map-get-or defs op (json-null))))
+    (let params (items (list-get-or decl 3 (json-null))))
+    (let-ok valid (expect (if (map-has defs op) (lex-equal (list-len params) (list-len args)) #f)
+      "unsupported restricted call"))
+    (let-mut scope (map-empty Json))
+    (for-each param params
+      (begin
+        (let arg (list-get-or args (map-len scope) ""))
+        (assign-root scope (map-put scope (head param) (json-string arg)))
+        (unit)))
+    (evaluate defs scope (list-get-or decl 5 (json-null)) height depth work)))
+
+(def apply-op () ((defs (Map Json)) (op String) (args (List String))
+    (height U32) (depth U32) (work U32)) (Result (Pair U32 String))
+  (begin
+    (let a (list-get-or args 0 ""))
+    (let b (list-get-or args 1 ""))
+    ;; The checked subset has no Datum eliminator. Evaluate all
+    ;; constructor operands, then erase their unobservable payloads.
+    (if (string-contains " cons bool->datum u32->datum symbol->datum "
+          (string-join (list String " " (string-concat op "") " ") ""))
+      (ok (pair work ""))
+    (if (string-equal op "symbol-equal")
+      (ok (pair work (bool-value (string-equal a b))))
+    (if (if (string-equal op "add") #t (string-equal op "is-zero"))
+      (begin
+        (let-ok n (from-checked (literal a) "expected a word"))
+        (if (string-equal op "is-zero") (ok (pair work (bool-value (is-zero n))))
+          (begin
+            (let-ok m (from-checked (literal b) "expected a word"))
+            (ok (pair work (format-u32 (add n m)))))))
+      (call defs op args height depth work))))))
+
+;; Statements cost one level each, and each right-hand side another.
+;; Each sibling starts with the same height, even in a long block.
+(def block () ((defs (Map Json)) (scope (Map Json)) (xs (List Json))
+    (height U32) (depth U32) (work U32)) (Result (Pair U32 String))
+  (begin
+    (let last (lex-sub (list-len xs) 1))
+    (let-mut statements (list Json))
+    (let-mut i 0)
+    (for-each part (items (json-array xs))
+      (begin
+        (drop (if (lex-equal i last) (unit)
+          (begin (assign-root statements (list-push statements part)) (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let functions (copy-map (json-object defs)))
+    (let-ok state (list-fold statements (ok (pair work scope))
+      (lambda ((prior (Result (Pair U32 (Map Json)))) (stmt Json)) (Result (Pair U32 (Map Json)))
+        (begin
+          (let-ok acc prior)
+          (let-ok available (charge height depth (field acc 0)))
+          (let local (field acc 1))
+          (let row (items stmt))
+          (let op (atom (list-get-or row 0 (json-null))))
+          (let bind (string-equal op "let"))
+          (let-ok valid (expect (if bind #t (string-equal op "drop")) "unsupported restricted statement"))
+          (let rhs (list-get-or row (lex-sub (list-len row) 1) (json-null)))
+          (let-ok value (evaluate (copy-map (json-object functions)) (copy-map (json-object local)) rhs
+            (lex-sub height 1) (lex-sub depth 1) (lex-sub (field acc 0) 1)))
+          (let next (if bind (map-put local (atom (list-get-or row 1 (json-null))) (json-string (field value 1))) local))
+          (ok (pair (field value 0) next))))))
+    (evaluate defs (field state 1) (list-get-or xs last (json-null)) height depth (field state 0))))
+
+(def evaluate () ((defs (Map Json)) (scope (Map Json)) (expr Json)
+    (height U32) (depth U32) (work U32)) (Result (Pair U32 String))
+  (begin
+    (let-ok available (charge height depth work))
+    (let h (lex-sub height 1))
+    (let d (lex-sub depth 1))
+    (let w (lex-sub work 1))
+    (if (string-equal (json-kind expr) "string")
+      (begin
+        (let s (atom expr))
+        (let n (literal (string-concat s "")))
+        (if (field n 0) (ok (pair w (format-u32 (field n 1))))
+        (if (if (string-equal s "#t") #t (string-equal s "#f")) (ok (pair w s))
+          (begin
+            (let-ok bound (expect (map-has scope s) "unbound replay variable"))
+            (ok (pair w (atom (map-get-or scope s (json-null)))))))))
+      (begin
+        (let xs (items expr))
+        (let op (atom (list-get-or xs 0 (json-null))))
+        (if (string-equal op "symbol") (ok (pair w (atom (list-get-or xs 1 (json-null)))))
+        (if (if (string-equal op "unit") #t (string-equal op "quote")) (ok (pair w ""))
+        (if (string-equal op "if")
+          (begin
+            (let-ok test (evaluate (copy-map (json-object defs)) (copy-map (json-object scope))
+              (list-get-or xs 1 (json-null)) h d w))
+            (let i (if (string-equal (field test 1) "#t") 2 3))
+            (evaluate defs scope (list-get-or xs i (json-null)) h d (field test 0)))
+        (if (string-equal op "begin") (block defs scope (tail (json-array xs)) h d w)
+          (begin
+            (let functions (copy-map (json-object defs)))
+            (let-ok args (list-fold (tail (json-array xs)) (ok (pair w (list String)))
+              (lambda ((prior (Result (Pair U32 (List String)))) (arg Json)) (Result (Pair U32 (List String)))
+                (begin
+                  (let-ok acc prior)
+                  (let-ok value (evaluate (copy-map (json-object functions)) (copy-map (json-object scope))
+                    arg h d (field acc 0)))
+                  (ok (pair (field value 0) (list-push (field acc 1) (field value 1))))))))
+            (apply-op defs op (field args 1) h d (field args 0)))))))))))
+
+;; Derive coefficients structurally modulo 2^32. No binder can shadow the
+;; single parameter within this grammar. Calls are deliberately not inlined.
+(def affine () ((expr Json) (param String) (depth U32) (work U32)) (Result (Pair U32 (Pair U32 U32)))
+  (begin
+    (let-ok available (charge 1 depth work))
+    (let w (lex-sub work 1))
+    (let d (lex-sub depth 1))
+    (let unsupported "by-affine supports the U32 parameter, word literals and add")
+    (if (string-equal (json-kind expr) "string")
+      (begin
+        (let s (atom expr))
+        (if (string-equal s param) (ok (pair w (pair 1 0)))
+          (begin (let-ok n (from-checked (literal s) unsupported)) (ok (pair w (pair 0 n))))))
+      (begin
+        (let xs (items expr))
+        (let-ok valid (expect (if (lex-equal (list-len xs) 3) (string-equal (head (json-array xs)) "add") #f)
+          unsupported))
+        (let-ok a (affine (list-get-or xs 1 (json-null)) (string-concat param "") d w))
+        (let-ok b (affine (list-get-or xs 2 (json-null)) param d (field a 0)))
+        (ok (pair (field b 0) (pair (add (field (field a 1) 0) (field (field b 1) 0))
+          (add (field (field a 1) 1) (field (field b 1) 1)))))))))
+
+(def evidence () ((family String) (name String) (a U32) (b U32)) (Pair Json Json)
+  (begin
+    (let target (json-array (list Json (json-string "core") (json-string name))))
+    (pair (json-array (list Json (json-string family) target
+      (json-string (format-u32 a)) (json-string (format-u32 b)))) (json-null))))
+
+(def failure () ((why String) (site Json)) (Pair Json Json)
+  (begin
+    (let kind (if (string-equal why (limit-error)) "Limit" "StaticError"))
+    (pair (json-null) (during "proof" (problem kind why (start-of site))))))
+
+(def eligible () ((decl (List Json)) (public (List Json)) (name String)) Bool
+  (begin
+    (let visible (list-fold public #f (lambda ((prior Bool) (id Json)) Bool
+      (if prior #t (string-equal name (atom id))))))
+    (let params (items (list-get-or decl 3 (json-null))))
+    (let param (items (list-get-or params 0 (json-null))))
+    (if (if visible (string-equal (head (json-array decl)) "def") #f)
+      (if (lex-equal (list-len (items (list-get-or decl 2 (json-null)))) 0)
+      (if (lex-equal (list-len params) 1)
+      (if (lex-equal (list-len param) 2)
+      (if (string-equal (atom (list-get-or param 1 (json-null))) "U32")
+        (string-equal (atom (list-get-or decl 4 (json-null))) "U32") #f) #f) #f) #f)
+      #f)))
+
+;; Include the synthetic caller and its word argument in the judgment.
+(def replay () ((table (Map Json)) (name String) (arg U32) (bound U32) (site Json)) (Pair Json Json)
+  (begin
+    (let call-tree (json-array (list Json (json-string (string-concat name "")) (json-string (format-u32 arg)))))
+    (match-result (evaluate table (map-empty Json) call-tree bound 256 10000)
+      (ok value
+        (begin
+          (let output (literal (field value 1)))
+          (if (field output 0) (evidence "Returns" name arg (field output 1))
+            (failure "replay produced a non-word" site))))
+      (err why (failure why site)))))
+
+(def word-type () ((defs (List Json)) (public (List Json)) (expr Json) (span Json)) (Pair Json Json)
+  (begin
+    (let xs (items expr))
+    (let loc (items span))
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let table (list-fold defs (map-empty Json)
+      (lambda ((prior (Map Json)) (decl Json)) (Map Json)
+        (begin
+          (let row (items decl))
+          (map-put prior (atom (list-get-or row 1 (json-null))) (json-array row))))))
+    (let run (string-equal op "by-run"))
+    (let shape (if run (lex-equal (list-len xs) 4)
+      (if (if (string-equal op "core") #t (string-equal op "by-affine")) (lex-equal (list-len xs) 2) #f)))
+    (let decl (items (map-get-or table name (json-null))))
+    (let arg (literal (atom (list-get-or xs 2 (json-null)))))
+    (let bound (literal (atom (list-get-or xs 3 (json-null)))))
+    (let numerals (if run (if (field arg 0) (field bound 0) #f) #t))
+    (if shape
+      (if (if (lex-identifier (string-concat name "")) (map-has table name) #f)
+        (if numerals
+          (if (eligible (items (json-array decl)) public (string-concat name ""))
+            (if (string-equal op "core") (pair (json-string "WordFn") (json-null))
+            (if run (replay table name (field arg 1) (field bound 1) (json-array loc))
+              (begin
+                (let param (head (list-get-or (items (list-get-or decl 3 (json-null))) 0 (json-null))))
+                (match-result (affine (list-get-or decl 5 (json-null)) param 256 10000)
+                  (ok coeff (evidence "WordAffine" name (field (field coeff 1) 0) (field (field coeff 1) 1)))
+                  (err why (failure why (json-array loc)))))))
+            (failure "core needs a public, monomorphic owned U32 to U32 function" (child (json-array loc) 1)))
+          (pair (json-null) (front "expected a U32 numeral" (child (json-array loc) (if (field arg 0) 3 2)))))
+        (pair (json-null) (front "unknown executable function" (child (json-array loc) 1))))
+      (pair (json-null) (front "malformed LF term" (json-array loc))))))

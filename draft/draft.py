@@ -300,9 +300,14 @@ def source(forms):
 
 
 def kernel(command, text):
-    argv = ["cargo","run","--quiet","--offline","-p","risp-interpreter","--bin","risp","--"]
-    process = subprocess.run([*argv,command,"-"],input=text,text=True,capture_output=True,
-                             cwd=Path(__file__).resolve().parents[1])
+    """Send the expanded buffer to the same CMTT frontend as file-based commands."""
+    root = Path(__file__).resolve().parents[1]
+    risp = os.environ.get("RISP") or "target/debug/risp"
+    try:
+        process = subprocess.run([risp, "interpreter/cli.risp", command, "-"],
+                                 cwd=root, input=text, encoding="utf-8", capture_output=True)
+    except OSError as error:
+        raise DraftError(f"cannot start Risp at {risp}: {error}") from error
     if process.returncode:
         message=process.stderr.strip() or "kernel command failed"
         kind={"FrontError":FrontError,"StaticError":StaticError}.get(message.split()[0],DraftError)

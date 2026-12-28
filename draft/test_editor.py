@@ -1,4 +1,6 @@
-"""Editor §§21–22 checked through the same Rust entry points as text input."""
+"""Editor §§21–22 checked through the same CMTT entry points as text input."""
+from pathlib import Path
+import os
 import unittest
 import shutil
 from unittest.mock import patch
@@ -16,6 +18,28 @@ def testfun(result,body,params=None):
     return ["def","run",[],params or [],result,body]
 
 class EditorTests(unittest.TestCase):
+    def test_kernel_uses_source_cli_for_expanded_buffers(self):
+        root = Path(__file__).resolve().parents[1]
+        text = '(def run () () String "雪")\n'
+        with patch("draft.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "ok\n"
+            for command in ("analyze", "describe", "check"):
+                for setting in ("", "/custom dir/risp"):
+                    with self.subTest(command=command, setting=setting), patch.dict(os.environ, RISP=setting):
+                        self.assertEqual(kernel(command, text), "ok")
+                        run.assert_called_once_with(
+                            [setting or "target/debug/risp", "interpreter/cli.risp", command, "-"],
+                            cwd=root, input=text, encoding="utf-8", capture_output=True)
+                        run.reset_mock()
+
+    @patch("draft.shutil.which", return_value=None)
+    def test_missing_interpreter_is_inconclusive(self, _which):
+        draft = doc([testfun("U32", hole(0))])
+        with patch("draft.subprocess.run", side_effect=FileNotFoundError()) as run:
+            self.assertEqual(classify(draft, 0, {0: ["1"]}, 1)["verdict"], "Unknown")
+            run.assert_called_once()
+
     def test_collection_literal_and_callback_holes(self):
         xs = ["List", "U32"]
         literal = doc([testfun(xs, ["list", hole(0,"type"), "1", hole(1)])], 2)
@@ -193,6 +217,10 @@ class EditorTests(unittest.TestCase):
         r=prepareDraft(closed,rules)
         self.assertEqual(set(x["kind"] for x in r["origins"]),{"template","lift","export"})
         self.assertTrue(all("source" in x for x in r["origins"]))
+        origins = {x["kind"]: x for x in r["origins"]}
+        call, = origins["template"]["calls"]
+        self.assertEqual(call["target"], origins["lift"]["name"])
+        self.assertEqual(call["source"], "/forms/0/3/4/4/3/2")
 
     def test_nested_stage_and_discarded_branch(self):
         st=["staged","2",["base"],["emit","f",["U32"],"U32",["if","#t",
@@ -205,7 +233,6 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(prepareDraft(give(d,0,"z"))["public"],["f"])
 
     def test_lf_context_and_replay_boundary(self):
-        from pathlib import Path
         src=(Path(__file__).resolve().parents[1]/"lf/return-proof.risp").read_text()
         forms=lf.read(src); forms[1][2][3][2][2]=hole(0)
         d=doc(forms)
@@ -247,11 +274,8 @@ class EditorTests(unittest.TestCase):
             give(d,0,["begin",["assign-root","x","3"],["unit"]])
 
     def test_published_closed_kernel_and_staged_programs(self):
-        from pathlib import Path
         import re
-        import subprocess
         root=Path(__file__).resolve().parents[1]
-        subprocess.run(["cargo","build","--quiet","--offline","-p","risp-interpreter"],cwd=root,check=True)
         counts=[0,0]
         for path in ["spec/risp-kernel-spec.md","spec/risp-interpreter-spec.md",
                      "risp-replay-fuel.md","stdlib/core.risp","fuel/extra.risp"]:
@@ -262,14 +286,18 @@ class EditorTests(unittest.TestCase):
                     forms=lf.read(text)
                 except lf.TrialError:
                     continue
-                verdict=subprocess.run([root/"target/debug/risp","check","-"],input=text,text=True,capture_output=True)
-                if verdict.returncode==0:
+                try:
+                    kernel("check", text)
+                except DraftError as error:
+                    if not str(error).startswith(("ReadError ", "FrontError ", "StaticError ")):
+                        raise
+                    if text.startswith(";; reject"):
+                        with self.assertRaises(DraftError,msg=text):
+                            inspect(doc(forms,0))
+                        counts[1]+=1
+                else:
                     self.assertFalse(inspect(doc(forms,0))["goals"],text)
                     counts[0]+=1
-                elif text.startswith(";; reject"):
-                    with self.assertRaises(DraftError,msg=text):
-                        inspect(doc(forms,0))
-                    counts[1]+=1
         self.assertGreaterEqual(counts[0],25)
         self.assertGreaterEqual(counts[1],11)
 

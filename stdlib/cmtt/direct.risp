@@ -1,21 +1,21 @@
 ;; A common traversal for ordinary definitions and native code packages.
 ;; Direct calls use only earlier boxes. The original formal order determines
 ;; evaluation order, including when substitution labels are permuted.
-(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
-(import "../binary.risp" risp-path)
-(import "../tree.risp" validate-tree)
-(import "../tactic/syntax.risp" items atom head render copy-map)
-(import "../data/terms.risp" join-args)
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "binary.risp" risp-path)
+(import "diagnostics.risp" problem describe)
+(import "names.risp" fresh-prefix realize)
 (import "context.risp" bindings ground walk ordered-arguments)
+(import "syntax.risp" validate-tree items atom head render copy-map join-args)
 (import "std/test" expect)
-(export types lower-box check-source direct-source)
+(export types lower-box check-linked-file check-ordinary check-source direct-source)
 
 (def types () ((params Json)) Json
   (json-array (list-map (items params)
     (lambda ((entry Json)) Json
       (list-get-or (items entry) 1 (json-null))))))
 
-(def helper () ((name String)) Json (json-string (string-concat "__cm-d-" name)))
+(def helper () ((name String)) Json (json-string (string-concat "@d-" name)))
 
 (def closure () ((modal (Map Json)) (xs (List Json)) (direct Bool)) (Result Json)
   (begin
@@ -57,20 +57,43 @@
       (lambda ((ctx Json) (expr Json)) (Result Json) (lower (copy-map earlier) expr direct)))))
 
 ;; Require both a positive JSON verdict and a successful exit status.
-(def check-source () ((source String)) (Result Unit)
+(def checker () ((file String) (source String)) (Result Json)
   (begin
     (let-ok child (try-pipeline-bytes
-      (list (List String) (list String (risp-path) "check" "--json" "-"))
+      (list (List String) (list String (risp-path) "check" "--json" file))
       (bytes-from-utf8 source)))
     (let-ok text (bytes-to-utf8 (field child 1)))
     (let-ok report (json-parse text))
     (let-ok flag (from-checked (json-get report "ok") "missing checker verdict"))
     (let-ok valid (from-checked (json-as-bool flag) "invalid checker verdict"))
-    (if valid
-      (expect (is-zero (list-get-or (field child 0) 0 1)) "Risp checker failed")
+    (let-ok status (expect (if valid (is-zero (list-get-or (field child 0) 0 1)) #t)
+      "Risp checker failed"))
+    (if valid (ok (json-null))
       (begin
         (let-ok why (from-checked (json-get report "message") "contextual code rejected"))
-        (err Unit (string-concat "Risp rejected contextual code, " (atom why)))))))
+        (let-ok kind (from-checked (json-get report "class") "missing checker class"))
+        (let-ok pos (from-checked (json-get report "offset") "missing checker offset"))
+        (ok report)))))
+
+;; Only ordinary source and optional LF declarations cross this boundary.
+;; Preserve native diagnostics for whole-program clients.
+(def check-ordinary () ((source String)) Json
+  (match-result (checker "-" source)
+    (ok issue issue)
+    (err why (problem "HostError" why 0))))
+
+;; Named ordinary modules must be linked relative to their own directory.
+;; The caller has already excluded a staging envelope by splitting forms.
+(def check-linked-file () ((file String)) Json
+  (match-result (checker file "")
+    (ok issue issue)
+    (err why (problem "HostError" why 0))))
+
+(def check-source () ((source String)) (Result Unit)
+  (begin
+    (let-ok issue (checker "-" source))
+    (if (string-equal (json-kind issue) "null") (ok (unit))
+      (err Unit (string-concat "Risp rejected contextual code, " (describe issue))))))
 
 ;; Render once, after validation. Keep every definition for checking,
 ;; including unreachable ones. Export only the final declaration.
@@ -79,6 +102,7 @@
     (let count (list-len rows))
     (let-ok present (expect (if (is-zero count) #f #t) "expected a contextual emit"))
     (let-ok valid (validate-tree (json-array rows)))
+    (let prefix (fresh-prefix (json-array rows)))
     (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json)))
       (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
           (Result (Pair (Map Json) (List Json)))
@@ -104,6 +128,7 @@
           (let forms (if (if last (if (lex-equal count 1) #f #t) #f)
             (list-push defs (json-array (list Json (json-string "export") (list-get-or row 1 (json-null))))) defs))
           (ok (pair (map-put modal name (list-get-or row 2 (json-null))) forms))))))
-    (let source (string-join (list-map (field done 1) (fn-val render)) "\n"))
+    (let forms (items (realize prefix (json-array (field done 1)))))
+    (let source (string-join (list-map forms (fn-val render)) "\n"))
     (let-ok checked (check-source (string-concat source "")))
     (ok source)))

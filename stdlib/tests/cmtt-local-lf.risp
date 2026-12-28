@@ -1,0 +1,89 @@
+;; Exercise the restricted proof kernel independently of staging and I/O.
+(import "../cmtt/local-lf.risp" local-lf)
+(import "../cmtt/reader.risp" core-read-spans core-read)
+(import "../cmtt/syntax.risp" atom copy-map)
+(import "std/test" expect)
+
+(def verify () ((source String) (expected String)) (Result Unit)
+  (begin
+    (let-ok defs (core-read "(def inc () ((x U32)) U32 (add x 1))"))
+    (let-ok parsed (core-read-spans source))
+    (let issue (local-lf defs (list Json (json-string "inc")) (field parsed 0) (field parsed 1)))
+    (if (string-equal expected "")
+      (expect (string-equal (json-kind issue) "null") (json-stringify issue))
+      (begin
+        (let fields (copy-map issue))
+        (let kind (atom (map-get-or fields "class" (json-null))))
+        (let phase (atom (map-get-or fields "phase" (json-null))))
+        (expect (if (string-equal phase "proof") (string-equal kind expected) #f)
+          (string-join (list String "expected" expected "got" (json-stringify (json-object fields))) " "))))))
+
+(def test-local-dependent-products () () (Result Unit)
+  (begin
+    (let prefix (string-join (list String
+      "(lf (family P (Pi (x Word) type)) (rule intro (Pi (n Word) (P n)))"
+      "(theorem first (Pi (x Word) (Pi (y Word) Word))") " "))
+    (let suffix (string-join (list String
+      ") (lf (theorem use (Pi (n Word) (P n))"
+      "(lam z (app intro (app (app first z) 042))))"
+      "(theorem dependent (Pi (x Word) (Pi (p (P x)) (P x))) (lam q (lam r r))))") " "))
+    (let-ok good (verify (string-join (list String (string-concat prefix "") "(lam x (lam y x)))"
+      (string-concat suffix "")) " ") ""))
+    ;; A shadowing binder changes the value. Substitution must not capture z.
+    (verify (string-join (list String prefix "(lam x (lam x x)))" suffix) " ") "StaticError")))
+
+(def test-local-normalization () () (Result Unit)
+  (begin
+    (let prefix (string-join (list String
+      "(lf (family Rel (Pi (f (Pi (n Word) Word)) type))"
+      "(rule identity (Rel (the (Pi (z Word) Word) (lam w w))))"
+      "(theorem converted (Rel (the (Pi (a Word) Word)"
+      "(lam x (app (the (Pi (b Word) Word)") " "))
+    (let-ok good (verify (string-concat (string-concat prefix "") "(lam y y)) x)))) identity))") ""))
+    (verify (string-concat prefix "(lam y 9)) x)))) identity))") "StaticError")))
+
+(def test-local-declaration-order () () (Result Unit)
+  (begin
+    (let-ok later (verify "(lf (theorem a Word b) (theorem b Word 1))" "FrontError"))
+    (let-ok twice (verify "(lf (family F type)) (lf (theorem F Word 2))" "FrontError"))
+    (let-ok missing (verify "(lf (family P (Pi (x Word) type)) (rule r P))" "StaticError"))
+    (let-ok extra (verify "(lf (family P type) (rule r (P 1)))" "StaticError"))
+    (let-ok reserved (verify "(lf (rule rl (Pi (Word Word) Word)))" "FrontError"))
+    (let-ok malformed (verify "(lf (family P type) (rule r (P)))" "FrontError"))
+    (let-ok universe (verify "(lf (family P type) (theorem bad type P))" "FrontError"))
+    (verify "(lf (theorem signed Word +1))" "FrontError")))
+
+(def test-local-protected-conclusions () () (Result Unit)
+  (begin
+    (let-ok fake (verify "(lf (rule lie (Pi (f WordFn) (Returns f 1 2))))" "StaticError"))
+    (let-ok word (verify "(lf (rule lie Word))" "StaticError"))
+    (let-ok forged (verify "(lf (rule lie (WordAffine (core inc) 42 0)))" "StaticError"))
+    (let-ok protected (verify "(lf (rule lie (Pi (g WordGroup) (WordGroupBase g))))" "StaticError"))
+    (let-ok name (verify "(lf (family by-mutual-step type))" "FrontError"))
+    (let-ok unknown (verify "(lf (theorem private WordFn (core other)))" "FrontError"))
+    (let-ok verified (verify "(lf (theorem add1 (WordAffine (core inc) 1 1) (by-affine inc)))" ""))
+    (verify "(lf (theorem add1 (WordAffine (core inc) 2 1) (by-affine inc)))" "StaticError")))
+
+(def test-local-evidence-identity () () (Result Unit)
+  (begin
+    (let prefix (string-join (list String
+      "(lf (family Seen (Pi (p (Returns (core inc) 1 2)) type))"
+      "(rule witness (Seen (by-run inc 1 3)))") " "))
+    (let-ok same (verify (string-concat (string-concat prefix "")
+      "(theorem preserved (Seen (by-run inc 01 03)) witness))") ""))
+    (verify (string-concat prefix "(theorem wrong (Seen (by-run inc 1 4)) witness))") "StaticError")))
+
+;; Transparent theorems can expand exponentially. Refuse excessive
+;; normal forms even when every declaration has a small source tree.
+(def test-local-expansion-limit () () (Result Unit)
+  (begin
+    (let-mut rows (list String "(lf (family P type) (rule t0 P) (rule pairP (Pi (x P) (Pi (y P) P)))"))
+    (let-mut i 0)
+    (for-each ignored (list U32 0 1 2 3 4 5 6 7 8 9 10)
+      (begin
+        (let row (string-join (list String "(theorem t" (format-u32 (add i 1))
+          " P (app (app pairP t" (format-u32 i) ") t" (format-u32 i) "))") ""))
+        (assign-root rows (list-push rows row))
+        (assign-root i (add i 1))
+        (unit)))
+    (verify (string-join (list-push rows ")") " ") "Limit")))

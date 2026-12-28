@@ -1,0 +1,84 @@
+;; Exercise the compiler as a client of whole-program preparation.
+(import "../../pipeline.risp" compile-source compile-history-source compile-phase compile-forms)
+(import "../../proofs/bundle.risp" certify-source check-certificate-source)
+(import "../../../stdlib/cmtt.risp" cmtt-prepare-bounded)
+(import "../../../stdlib/cmtt/binary.risp" risp-path risp-output)
+(import "../../../stdlib/cmtt/reader.risp" core-read)
+(import "../../../stdlib/cmtt/syntax.risp" items tail same-node copy-map)
+(import "std/test" expect)
+
+(def program () ((name String)) String
+  (string-join (list String
+    "(lf (family Prop type) (rule __cm-package-0 Prop))"
+    "(contextual (phases 1) (base) (emit inc (U32) U32 (box ((x U32)) U32 (add x 1))))"
+    (string-join (list String "(lf (theorem " name " (Returns (core inc) 41 42) (by-run inc 41 4)))") "")) "\n"))
+
+;; The LF rule reserves a name normally used by a private package. A
+;; second staging pass over just the executable would pick a different one.
+(def test-one-preparation-image () () (Result Unit)
+  (begin
+    (let-ok checked (cmtt-prepare-bounded (program "ok-inc") 5))
+    (let data (copy-map checked))
+    (let-ok trace (compile-history-source (program "ok-inc") 5 "residual" 0))
+    (let-ok raw (core-read (program "ok-inc")))
+    (let-ok source (expect (same-node (json-array raw) (json-array (tail (list-get-or trace 0 (json-null)))))
+      "lost original LF order"))
+    (let-ok stage (expect (same-node (list-get-or trace 1 (json-null)) (map-get-or data "staged" (json-null)))
+      "lost normalized staged form"))
+    (let phases (items (map-get-or data "phases" (json-null))))
+    (let-ok phase (expect (same-node (list-get-or trace 2 (json-null)) (list-get-or phases 0 (json-null)))
+      "phase names differ from preparation"))
+    (let residual (tail (list-get-or trace 3 (json-null))))
+    (expect (same-node (json-array residual) (map-get-or data "forms" (json-null)))
+      "residual lost the checked public boundary")))
+
+(def test-inline-proof-before-optimization () () (Result Unit)
+  (begin
+    (let invalid (string-join (list String "; check at original location"
+      "(def inc () ((x U32)) U32 (add x 1))"
+      "(lf (theorem bad (Returns (core inc) 41 43) (by-run inc 41 4)))") "\n"))
+    (match-result (compile-source invalid 0 "optimized")
+      (ok _ (err Unit "discarded a false proof"))
+      (err why
+        (begin
+          (let-ok proof (expect (string-contains why "\"phase\":\"proof\"") (string-concat why "")))
+          (expect (string-contains why "\"line\":3") why))))))
+
+(def test-partial-views-do-not-drop-proofs () () (Result Unit)
+  (begin
+    (let-ok staged (match-result (compile-source (program "ok-inc") 0 "staged")
+      (ok _ (err Unit "discarded LF in staged output"))
+      (err why (expect (string-contains why "inline LF requires complete compilation") why))))
+    (let-ok forms (core-read (program "ok-inc")))
+    (match-result (compile-phase forms 5 0)
+      (ok _ (err Unit "discarded LF in a phase view"))
+      (err why (expect (string-contains why "inline LF requires complete compilation") why)))))
+
+(def test-certificate-preserves-inline-proofs () () (Result Unit)
+  (begin
+    (let-ok proof (certify-source (program "ok-inc") 5 "residual" 0))
+    (let bundle (items proof))
+    (let-ok valid (check-certificate-source (program "ok-inc") 5 "residual" 0 (json-array bundle)))
+    (match-result (check-certificate-source (program "another-name") 5 "residual" 0 (json-array bundle))
+      (ok _ (err Unit "certificate matched different LF input"))
+      (err why (expect (string-contains why "failed at source") why)))))
+
+(def test-driver-generated-inc () () (Result Unit)
+  (begin
+    (let-ok code (risp-output (list String (risp-path) "compiler/compile.risp" "examples/generated-inc.risp"
+      "--emit" "lowered") "" "could not compile generated inc"))
+    (let-ok erased (expect (if (string-contains code "(lf ") #f #t) "proof in lowered code"))
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "inc" "(word 41)") code "failed to call inc"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def test-tree-entry-validates-tokens () () (Result Unit)
+  (begin
+    (let-ok malformed (match-result (compile-source "; before\n (" 0 "residual")
+      (ok _ (err Unit "accepted an unclosed list"))
+      (err why (expect (string-contains why "\"class\":\"ReadError\"") why))))
+    (let-ok blocked (match-result (compile-source "(import \"std/test\" expect)" 1 "residual")
+      (ok _ (err Unit "unexpected import"))
+      (err why (expect (string-contains why "imports are outside") why))))
+    (match-result (compile-forms (list Json (json-string "(def x () () U32 1)")) 0 "residual")
+      (ok _ (err Unit "interpreted one forged token as a declaration"))
+      (err why (expect (string-contains why "invalid syntax atom") why)))))

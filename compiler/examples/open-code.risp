@@ -1,0 +1,6 @@
+(contextual
+  (letbox offset (box ((n U32) (delta U32)) U32 (add n delta)))
+  (emit advance
+    (box ((x U32)) U32
+      (let (step U32) (add 1 2)
+        (clo offset ((delta step) (n x)))))))

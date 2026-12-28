@@ -1,8 +1,8 @@
 ;; Import a zero-argument Datum producer from the test module. Keep even
 ;; invalid declarations as data until the parser or checker under test.
-(import "../staged/datum.risp" read-datum read-program)
+(import "../../../stdlib/cmtt/datum.risp" read-datum read-program)
 (import "../staged/code.risp" literal)
-(import "../staged/executable.risp" cmtt-link)
+(import "../../../stdlib/cmtt.risp" cmtt-link)
 (import "../binary.risp" risp-path risp-output)
 (import "../tactic/syntax.risp" items tail atom)
 (import "../tree.risp" replace-one)

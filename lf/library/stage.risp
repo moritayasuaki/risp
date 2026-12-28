@@ -2,9 +2,10 @@
 ;; same proof library as imported declarations.
 (import "binary.risp" risp-path risp-output)
 (import "staged/bundle.risp" bundle-template bundle-source)
-(import "staged/datum.risp" foundation-source module-source read-program)
+(import "staged/datum.risp" foundation-source module-source)
+(import "../../stdlib/cmtt/datum.risp" read-program)
 (import "staged/code.risp" literal string-expr)
-(import "staged/executable.risp" cmtt-link)
+(import "../../stdlib/cmtt.risp" cmtt-link)
 (export stage-foundation stage-theorems stage-definitions stage-inductives stage-datatypes
         stage-universes stage-signature library-template stage-library)
 

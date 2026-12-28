@@ -1,0 +1,125 @@
+;; Full compilation consumes one checked CMTT image. Static and partial
+;; requests stop before later phases and cannot discharge inline proofs.
+(import "../bootstrap/reader.risp" lex-equal)
+(import "../stdlib/cmtt/syntax.risp" head items render join-args copy-map)
+(import "../stdlib/cmtt.risp" elaborate-contextual cmtt-prepare-report)
+(import "../stdlib/cmtt/reader.risp" core-read)
+(import "../stdlib/cmtt/phase-core.risp" phase-tokens)
+(import "../stdlib/cmtt/phases.risp" check-phases inspect-phase inspect-through)
+(import "passes/fold.risp" fold-module)
+(import "passes/lower.risp" lower-module)
+(import "std/test" expect)
+(export compile-forms compile-phase compile-history compile-source compile-history-source source-text compiler-input)
+
+(def section () ((tag String) (forms (List Json))) Json
+  (json-array (join-args (list Json (json-string tag)) forms)))
+
+(def has-item () ((forms (List Json)) (tag String)) Bool
+  (list-fold forms #f (lambda ((prior Bool) (form Json)) Bool
+    (if prior #t (string-equal (head form) tag)))))
+
+;; Only serialize validated tree inputs. The file and stdin paths keep
+;; the exact original text all the way to the preparation boundary.
+(def source-text () ((forms (List Json))) (Result String)
+  (begin
+    (let-ok safe (phase-tokens (json-array forms)))
+    (ok (string-join (list-map forms (fn-val render)) "\n"))))
+
+(def elaborate () ((forms (List Json))) (Result Json)
+  (begin
+    (let-ok partial (expect (if (has-item (items (json-array forms)) "lf") #f #t)
+      "inline LF requires complete compilation, use --emit residual or a later boundary"))
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one contextual or staged module"))
+    (elaborate-contextual (list-get-or forms 0 (json-null)))))
+
+(def compile-phase () ((forms (List Json)) (budget U32) (index U32)) (Result Json)
+  (begin
+    (let-ok program (elaborate forms))
+    (inspect-phase program budget index)))
+
+(def prepare () ((source String) (budget U32)) (Result (Map Json))
+  (begin
+    (let report (copy-map (cmtt-prepare-report source budget)))
+    (if (map-has report "program") (ok (copy-map (map-get-or report "program" (json-null))))
+      (err (Map Json) (string-concat "Risp rejected compilation input " (json-stringify (json-object report)))))))
+
+(def compiler-input () ((source String)) (Result (List Json))
+  (match-result (core-read (string-concat source ""))
+    (ok forms (ok forms))
+    ;; Recover the same structured read diagnostic as whole-program
+    ;; preparation. No generator can run after a reader failure.
+    (err why (begin (let-ok checked (prepare source 0)) (err (List Json) why)))))
+
+;; Recheck each runtime transformation with no generator budget.
+(def checked () ((forms (List Json))) (Result (List Json))
+  (begin
+    (let-ok text (source-text forms))
+    (let-ok image (prepare text 0))
+    (ok (items (map-get-or image "forms" (json-null))))))
+
+;; Record the actual input to each pass when a caller requests a trace.
+;; An ordinary single-stage request avoids copying intermediate syntax.
+(def runtime () ((history (List Json)) (forms (List Json)) (at String) (stop String) (trace Bool))
+    (Result (List Json))
+  (begin
+    (let steps (if trace (list-push history (section (string-concat at "") (items (json-array forms)))) history))
+    (if (string-equal at stop) (ok (if trace steps forms))
+    (if (string-equal at "residual")
+      (begin
+        (let-ok optimized (checked (fold-module forms)))
+        (runtime steps optimized "optimized" stop trace))
+    (if (string-equal at "optimized")
+      (begin
+        (let-ok lowered (lower-module forms))
+        (let-ok typed (checked lowered))
+        (runtime steps typed "lowered" stop trace))
+      (err (List Json) (string-concat "unknown compiler output " stop)))))))
+
+(def compile-to () ((source String) (budget U32) (stop String) (trace Bool) (index U32))
+    (Result (List Json))
+  (begin
+    ;; Check the entry language before the host could resolve any imports.
+    ;; This parse also retains proof order for certificate comparisons.
+    (let-ok forms (compiler-input (string-concat source "")))
+    (let-ok present (expect (if (is-zero (list-len forms)) #f #t) "empty compilation unit"))
+    (let-ok closed (expect (if (has-item (items (json-array forms)) "import") #f #t)
+      "imports are outside the compiler input language"))
+    (let history (if trace (list Json (section "source" (items (json-array forms)))) (list Json)))
+    (if (if (string-equal stop "staged") #t (string-equal stop "phase"))
+      (begin
+        (let-ok tree (elaborate forms))
+        (let program (items tree))
+        (if (string-equal stop "staged")
+          (begin
+            (let-ok depth (check-phases (json-array program)))
+            (ok (list-push history (json-array program))))
+          (begin
+            (let-ok phases (inspect-through (json-array program) budget index))
+            (ok (join-args (list-push history (json-array program)) phases)))))
+      (begin
+        (let-ok image (prepare source budget))
+        (let steps (if (if trace (map-has image "staged") #f)
+          (join-args (list-push history (map-get-or image "staged" (json-null)))
+            (items (map-get-or image "phases" (json-null))))
+          history))
+        (runtime steps (items (map-get-or image "forms" (json-null))) "residual" stop trace)))))
+
+(def compile-history-source () ((source String) (budget U32) (stop String) (index U32)) (Result (List Json))
+  (compile-to source budget (if (string-equal stop "pipeline") "optimized" stop) #t index))
+
+(def compile-source () ((source String) (budget U32) (stop String)) (Result (List Json))
+  (if (string-equal stop "pipeline")
+    (begin
+      (let-ok steps (compile-history-source source budget stop 0))
+      (ok (list Json (section "compilation" steps))))
+    (compile-to source budget stop #f 0)))
+
+(def compile-history () ((forms (List Json)) (budget U32) (stop String) (index U32)) (Result (List Json))
+  (begin
+    (let-ok source (source-text forms))
+    (compile-history-source source budget stop index)))
+
+(def compile-forms () ((forms (List Json)) (budget U32) (stop String)) (Result (List Json))
+  (begin
+    (let-ok source (source-text forms))
+    (compile-source source budget stop)))

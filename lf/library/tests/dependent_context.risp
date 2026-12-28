@@ -200,8 +200,16 @@
     (letbox props (box () (Type 0) Prop))
     (emit bad (box () (Type 0) __cm-b-props)))))
 
+(def legitimate () () Datum
+  (quote (contextual (dependent)
+    (letbox props (box () (Type 0) Prop))
+    (emit __cm-b-props (box () (Type 0) (clo props ()))))))
+
 (def test-private-bindings () () (Result Unit)
-  (reject "bypass" "reserved contextual name"))
+  (begin
+    (let-ok rejected (reject "bypass" "unknown name __cm-b-props"))
+    (let-ok block (certificate "legitimate"))
+    (replay-universes block)))
 
 (def test-map-dependent-context () () (Result Unit)
   (begin

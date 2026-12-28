@@ -1,0 +1,211 @@
+;; Both checker paths share reading, splitting and staging. Only the
+;; external checker needs to render definitions or mask the envelope.
+(import "../../bootstrap/reader.risp" lex-equal lex-text)
+(import "reader.risp" core-read-spans core-error-site)
+(import "syntax.risp" items atom head tail copy-map render)
+(import "locations.risp" offsets)
+(import "diagnostics.risp" index-of problem during front diagnostic prepared)
+(import "direct.risp" check-ordinary)
+(import "phases.risp" stage-with)
+(import "phase-core.risp" host-forms)
+(export prepare-program prepare-with ordinary-image host-program mask-spans)
+
+;; Keep ordinary entry-file syntax, including its import/export boundary.
+;; Only functions are callable. Views and effects still have origins.
+(def ordinary-image () ((forms (List Json)) (spans (List Json))) Json
+  (begin
+    (let-mut explicit #f)
+    (let-mut selected (map-empty Bool))
+    (for-each entry (items (json-array forms))
+      (begin
+        (let row (items entry))
+        (if (string-equal (head (json-array row)) "export")
+          (begin
+            (assign-root explicit #t)
+            (for-each name (tail (json-array row))
+              (begin (assign-root selected (map-put selected (atom name) #t)) (unit)))
+            (unit))
+          (unit))))
+    (let-mut public (list Json))
+    (let-mut defs (list Json))
+    (let-mut origins (list Json))
+    (let-mut i 0)
+    (for-each entry (items (json-array forms))
+      (begin
+        (let row (items entry))
+        (let op (head (json-array row)))
+        (drop (if (if (string-equal op "import") #t (string-equal op "export")) (unit)
+          (begin
+            (let name (atom (list-get-or row 1 (json-null))))
+            (drop (if (if (string-equal op "def") (if explicit (map-has selected name) #t) #f)
+              (begin (assign-root public (list-push public (json-string (string-concat name "")))) (unit))
+              (unit)))
+            (let pos (offsets (list-get-or spans i (json-null))))
+            (let base (map-put (map-put pos "kind" (json-string "base")) "name" (json-string name)))
+            (let origin (json-object (map-put base "calls" (json-array (list Json)))))
+            (assign-root origins (list-push origins origin))
+            (assign-root defs (list-push defs (json-array row)))
+            (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let raw (map-put (map-put (map-empty Json) "input" (json-array forms)) "spans" (json-array spans)))
+    (let executable (map-put (map-put raw "forms" (json-array forms)) "residual" (json-array defs)))
+    (let named (map-put (map-put executable "public" (json-array public)) "origins" (json-array origins)))
+    (let phases (map-put named "phases" (json-array (list Json))))
+    (json-object (map-put phases "phaseOrigins" (json-array (list Json))))))
+
+(def signatures () ((names (List Json)) (defs (List Json))) Json
+  (begin
+    (let-mut visible (map-empty Bool))
+    (for-each name names
+      (begin (assign-root visible (map-put visible (atom name) #t)) (unit)))
+    (let-mut result (map-empty Json))
+    (for-each decl defs
+      (begin
+        (let row (items decl))
+        (let name (atom (list-get-or row 1 (json-null))))
+        (if (map-has visible name)
+          (begin
+            (let gs (map-put (map-empty Json) "typeParameters" (list-get-or row 2 (json-null))))
+            (let ps (map-put gs "parameters" (list-get-or row 3 (json-null))))
+            (let signature (json-object (map-put ps "result" (list-get-or row 4 (json-null)))))
+            (assign-root result (map-put result name signature))
+            (unit))
+          (unit))))
+    (json-object result)))
+
+;; Inline LF keeps its original offsets for ordinary and generated code.
+(def failure-phase () ((issue (Map Json)) (proof-sites (List Json))) Json
+  (begin
+    (let at (u32-to-i64 (index-of (map-get-or issue "offset" (json-null)))))
+    (let-mut proof #f)
+    (for-each site proof-sites
+      (begin
+        (let span (items site))
+        (let lo (index-of (list-get-or span 0 (json-null))))
+        (let hi (index-of (list-get-or span 1 (json-null))))
+        (if (if (i64-ge at (u32-to-i64 lo)) (i64-lt at (u32-to-i64 hi)) #f)
+          (begin (assign-root proof #t) (unit))
+          (unit))))
+    (let host (string-equal (atom (map-get-or issue "class" (json-null))) "HostError"))
+    (if (map-has issue "phase") (json-object issue)
+      (during (if host "host" (if proof "proof" "check")) (json-object issue)))))
+
+;; Blank sorted, disjoint syntax ranges without moving subsequent byte
+;; offsets. The same operation hides the generator from LF replay and
+;; hides LF declarations from the execution host.
+(def mask-spans () ((source String) (spans (List Json))) String
+  (if (is-zero (list-len spans)) source
+    (begin
+      (let-mut bytes (list U32))
+      (let-mut i 0)
+      (let-mut n 0)
+      (let-mut lo 0)
+      (let-mut hi 0)
+      (for-each b (bytes-to-list (bytes-from-utf8 source))
+        (begin
+          (drop (if (lex-equal i hi)
+            (begin
+              (let bounds (items (list-get-or spans n (json-null))))
+              (assign-root lo (index-of (list-get-or bounds 0 (json-null))))
+              (assign-root hi (index-of (list-get-or bounds 1 (json-null))))
+              (assign-root n (add n 1))
+              (unit))
+            (unit)))
+          (let inside (if (i64-ge (u32-to-i64 i) (u32-to-i64 lo)) (i64-lt (u32-to-i64 i) (u32-to-i64 hi)) #f))
+          (assign-root bytes (list-push bytes (if inside (if (lex-equal b 10) 10 32) b)))
+          (assign-root i (add i 1))
+          (unit)))
+      (lex-text bytes))))
+
+;; A linked module cannot contain inline LF. Omit export for this single
+;; check only. The namespace was chosen against every proof token, so
+;; none of the LF forms can name a private definition. Retain the public
+;; wrappers (and their derivation heights) and replay all blocks together.
+(def host-program () ((source String) (program Json) (generated Bool)) Json
+  (if generated
+    (begin
+      (let image (copy-map program))
+      (if (is-zero (list-len (items (map-get-or image "proofs" (json-null))))) (json-null)
+        (begin
+          (let proofs (mask-spans source (list Json (map-get-or image "spans" (json-null)))))
+          (let defs (items (map-get-or image "residual" (json-null))))
+          (let core (string-join (list-map defs (fn-val render)) "\n"))
+          (check-ordinary (string-join (list String proofs core) "\n")))))
+    (check-ordinary source)))
+
+(def prepare-items () ((source String) (forms (List Json)) (spans (List Json)) (budget U32)
+    (elaborate (Fn (Json) (Result Json))) (check (Fn ((List Json) Json) Json))
+    (verify (Fn (String Json Bool) Json))) Json
+  (begin
+    (let-mut programs (list Json))
+    (let-mut sites (list Json))
+    (let-mut blocks (list Json))
+    (let-mut proof-sites (list Json))
+    (let-mut envelope (json-null))
+    (let-mut i 0)
+    (for-each entry forms
+      (begin
+        (let row (list Json entry))
+        (let tag (head (list-get-or row 0 (json-null))))
+        (let site (list-get-or spans i (json-null)))
+        (drop (if (string-equal tag "lf")
+          (begin
+            (assign-root blocks (list-push blocks (list-get-or row 0 (json-null))))
+            (assign-root proof-sites (list-push proof-sites site))
+            (unit))
+          (begin
+            (let staged (if (string-equal tag "staged") #t (string-equal tag "contextual")))
+            (drop (if (if staged (string-equal (json-kind envelope) "null") #f)
+              (begin (assign-root envelope (list-get-or spans i (json-null))) (unit)) (unit)))
+            (assign-root programs (list-push programs (list-get-or row 0 (json-null))))
+            (assign-root sites (list-push sites site))
+            (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let generated (if (string-equal (json-kind envelope) "null") #f #t))
+    (let candidate (if generated
+      (if (lex-equal (list-len programs) 1)
+        (match-result (invoke elaborate (list-get-or programs 0 (json-null)))
+          (ok stage (stage-with stage (list-get-or programs 0 (json-null)) envelope
+            (list Json) budget (json-array blocks) check))
+          (err why (front why envelope)))
+        (front "staged envelope mixed with other items" envelope))
+      (prepared (ordinary-image programs sites))))
+    (let data (copy-map candidate))
+    (if (map-has data "program")
+      (begin
+        (let image (copy-map (map-get-or data "program" (json-null))))
+        (let proofs (map-put image "proofs" (json-array blocks)))
+        (let complete (map-put proofs "proofSpans" (json-array proof-sites)))
+        (let issue (invoke verify source (json-object complete) generated))
+        (if (string-equal (json-kind issue) "null")
+          (begin
+            (let public (items (map-get-or complete "public" (json-null))))
+            (let defs (items (map-get-or complete "residual" (json-null))))
+            (prepared (json-object (map-put complete "signatures" (signatures public defs)))))
+          (failure-phase (copy-map issue) proof-sites)))
+      (failure-phase data proof-sites))))
+
+;; Internal dependency injection. Public entry points fix both checking
+;; functions before examining the source. The input cannot choose a host.
+(def prepare-with () ((source String) (budget U32) (elaborate (Fn (Json) (Result Json)))
+    (check (Fn ((List Json) Json) Json)) (verify (Fn (String Json Bool) Json))) Json
+  (begin
+    (let result (match-result (core-read-spans (string-concat source ""))
+      (ok parsed (prepare-items (string-concat source "") (field parsed 0) (field parsed 1) budget
+        elaborate check verify))
+      (err why
+        (begin
+          (let kind (if (string-equal why "source nesting exceeds 256") "Limit" "ReadError"))
+          (let offset (core-error-site (string-concat source "") (string-concat why "")))
+          (during "read" (problem kind why offset))))))
+    (let data (copy-map result))
+    ;; A linked import may report its own file and coordinates.
+    (let file (atom (map-get-or data "file" (json-null))))
+    (let local (if (string-equal file "") #t (string-equal file "<stdin>")))
+    (if (if local (map-has data "program") #t) (json-object data)
+      (diagnostic source (json-object data)))))
+
+(def prepare-program () ((source String) (budget U32) (elaborate (Fn (Json) (Result Json)))) Json
+  (prepare-with source budget elaborate (fn-val host-forms) (fn-val host-program)))

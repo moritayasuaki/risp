@@ -1,0 +1,105 @@
+;; The witness generator is untrusted. Each proof is a standalone Risp
+;; module whose LF block is checked by the ordinary native checker.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../../stdlib/cmtt/syntax.risp" atom items tail render same-node validate-tree)
+(import "../../lf/library/tree.risp" replace-one lf-block)
+(import "../../lf/library/data/terms.risp" pis lams apps theorem refs)
+(import "../../stdlib/cmtt.risp" cmtt-prepare-bounded)
+(import "std/test" expect)
+(export prove-word linear)
+
+;; Recognize a*x+b modulo 2^32. Only the variable x and addition are
+;; admitted here. This also handles a folded zero or the reversed sum.
+(def linear () ((expr Json)) (Result (Pair U32 U32))
+  (if (string-equal (json-kind expr) "string")
+    (begin
+      (let x (atom expr))
+      (if (string-equal x "x") (ok (pair 1 0))
+        (begin
+          (let-ok n (from-checked (parse-u32 x) "nonlinear word"))
+          (ok (pair 0 n)))))
+    (begin
+      (let row (items expr))
+      (let-ok valid (expect (if (lex-equal (list-len row) 3)
+        (string-equal (atom (list-get-or row 0 (json-null))) "add") #f) "nonlinear word"))
+      (let-ok a (linear (list-get-or row 1 (json-null))))
+      (let-ok b (linear (list-get-or row 2 (json-null))))
+      (ok (pair (add (field a 0) (field b 0)) (add (field a 1) (field b 1)))))))
+
+(def definition () ((name String) (body Json)) Json
+  (begin
+    (let arg (json-array (refs (list String "x" "U32"))))
+    (json-array (list Json (json-string "def") (json-string name) (json-array (list Json))
+      (json-array (list Json arg)) (json-string "U32") body))))
+
+(def law () ((name String) (slope String) (intercept String)) Json
+  (begin
+    (let core (json-array (refs (list String "core" name))))
+    (json-array (list Json (json-string "WordAffine") core (json-string slope) (json-string intercept)))))
+
+(def evidence () ((name String)) Json
+  (json-array (refs (list String "by-affine" name))))
+
+;; Both functions must admit the same slope and intercept. The continuation
+;; binds both affine facts under a fresh opaque Goal. No rules are introduced.
+(def affine-module () ((left Json) (right Json)) (Result Json)
+  (begin
+    (let first (string-equal (json-kind left) "null"))
+    (let values (list Json left right))
+    (let-ok witness (linear (list-get-or values (if first 1 0) (json-null))))
+    (let slope (format-u32 (field witness 0)))
+    (let intercept (format-u32 (field witness 1)))
+    (let after (definition "after" (list-get-or values 1 (json-null))))
+    (if first
+      (begin
+        (let fact (theorem "source-law" (law "after" slope intercept) (evidence "after")))
+        (ok (json-array (list Json after (lf-block fact)))))
+      (begin
+        (let before (definition "before" (list-get-or values 0 (json-null))))
+        (let goal (json-array (refs (list String "family" "Goal" "type"))))
+        (let k (pis (list (Pair String Json)
+          (pair "a" (json-string "Word")) (pair "b" (json-string "Word"))
+          (pair "p" (law "before" "a" "b")) (pair "q" (law "after" "a" "b"))) (json-string "Goal")))
+        (let ty (pis (list (Pair String Json) (pair "k" k)) (json-string "Goal")))
+        (let body (apps (json-string "k") (list Json (json-string slope) (json-string intercept)
+          (evidence "before") (evidence "after"))))
+        (let fact (theorem "same-affine" ty (lams (list String "k") body)))
+        (ok (json-array (list Json before after (json-array (list Json (json-string "lf") goal fact)))))))))
+
+;; Rebuild the checked module from the two actual interpretations.
+;; In replay mode only the proof term itself is supplied by the caller.
+;; Never let a certificate introduce a declaration or change the goal.
+(def statement () ((module Json)) (Result Json)
+  (begin
+    (let rows (items module))
+    (let-ok forms (expect (if (is-zero (list-len rows)) #f #t) "missing proof module"))
+    (let n (lex-sub (list-len rows) 1))
+    (let block (items (list-get-or rows n (json-null))))
+    (let-ok present (expect (if (is-zero (list-len block)) #f #t) "missing LF block"))
+    (let theorem (items (list-get-or block (lex-sub (list-len block) 1) (json-null))))
+    (let-ok shape (expect (lex-equal (list-len theorem) 4) "malformed proof theorem"))
+    (let skeleton (json-array (list Json (list-get-or theorem 0 (json-null))
+      (list-get-or theorem 1 (json-null)) (list-get-or theorem 2 (json-null)))))
+    (replace-one (json-array rows) (json-array theorem) skeleton)))
+
+(def replay () ((name String) (expected Json) (given Json)) (Result Json)
+  (begin
+    (let fields (items given))
+    (let-ok valid (expect (if (string-equal (atom (list-get-or fields 0 (json-null))) "proof")
+      (string-equal (atom (list-get-or fields 1 (json-null))) name) #f) "unexpected proof or export"))
+    (let actual (tail (json-array (tail (json-array fields)))))
+    (let-ok goal (statement expected))
+    (let-ok supplied (statement (json-array actual)))
+    (let-ok same (expect (same-node goal supplied) "proof changed the projection or the LF statement"))
+    (ok (json-array actual))))
+
+(def prove-word () ((name String) (left Json) (right Json) (checking Bool) (given Json)) (Result Json)
+  (begin
+    (let-ok expected (affine-module left right))
+    (let-ok module (if checking (replay (string-concat name "") expected given) (ok expected)))
+    (let rows (items module))
+    (let-ok safe (validate-tree (json-array rows)))
+    (let-ok checked (cmtt-prepare-bounded (string-join (list-map rows (fn-val render)) "\n") 0))
+    (let prefix (list Json (json-string "proof") (json-string name)))
+    (ok (json-array (list-fold rows prefix
+      (lambda ((acc (List Json)) (x Json)) (List Json) (list-push acc x)))))))

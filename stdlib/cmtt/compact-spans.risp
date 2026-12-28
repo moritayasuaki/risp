@@ -1,0 +1,107 @@
+;; Associate an already checked compact module with its elaborated glet
+;; chain. One declaration yields one code package in declaration order.
+(import "locations.risp" child located)
+(import "phase-core.risp" after-fields)
+(import "syntax.risp" atom items head tail copy-map join-args)
+(export compact-generator actuals)
+
+;; A substitution can list bindings in any order. Match by formal name.
+;; Keep each actual alongside its own source span, including duplicate
+;; expressions. For a context application the binding itself produces a
+;; synthetic call to the supplied box.
+(def actuals () ((bindings Json) (span Json) (instance Bool)) (Map Json)
+  (begin
+    (let loc (items span))
+    (let-mut args (map-empty Json))
+    (for-each entry (items bindings)
+      (begin
+        (let pos (child (json-array loc) (map-len args)))
+        (let binding (items entry))
+        (let value (list-get-or binding 1 (json-null)))
+        (let where (if instance pos (child pos 1)))
+        (assign-root args (map-put args (atom (list-get-or binding 0 (json-null))) (json-array (list Json value where))))
+        (unit)))
+    args))
+
+(def splice () ((scope (Map Json)) (src (List Json)) (loc (List Json)) (dst (List Json))) Json
+  (begin
+    (let instance (string-equal (atom (list-get-or src 0 (json-null))) "ctx-app"))
+    (let params (items (map-get-or scope (atom (list-get-or src 1 (json-null))) (json-null))))
+    (let index (if instance 3 2))
+    (let args (actuals (list-get-or src index (json-null)) (child (json-array loc) index) instance))
+    (let-mut out (list Json (located (list-get-or dst 0 (json-null)) (json-array loc))
+      (list-get-or dst 1 (json-null)) (list-get-or dst 2 (json-null)) (list-get-or dst 3 (json-null))))
+    (for-each formal params
+      (begin
+        (let arg (items (map-get-or args (head formal) (json-null))))
+        (let term (list-get-or dst (list-len out) (json-null)))
+        (let mapped (if instance
+          ;; An instantiated prefix is passed by identity. Its arguments
+          ;; are plain variables, so only the call head needs a location.
+          (json-array (join-args (list Json (located (json-string "splice") (list-get-or arg 1 (json-null)))) (tail term)))
+          (body (copy-map (json-object scope)) (list-get-or arg 0 (json-null)) (list-get-or arg 1 (json-null)) term)))
+        (assign-root out (list-push out mapped))
+        (unit)))
+    ;; A ctx-app also forwards each suffix variable unchanged.
+    (let suffix (after-fields dst (list-len out)))
+    (json-array (join-args out suffix))))
+
+(def body () ((scope (Map Json)) (source Json) (span Json) (term Json)) Json
+  ;; Weakening resolves to a slot variable. It creates no runtime call.
+  (if (string-equal (json-kind term) "string") term
+    (begin
+      (let src (items source))
+      (let loc (items span))
+      (let dst (items term))
+      (let op (atom (list-get-or dst 0 (json-null))))
+      (if (string-equal op "splice") (splice scope src loc dst)
+      (if (string-equal op "begin")
+        ;; Compact lets lower to (begin (let name type value) body).
+        (begin
+          (let stmt (items (list-get-or dst 1 (json-null))))
+          (let value (body (copy-map (json-object scope)) (list-get-or src 2 (json-null))
+            (child (json-array loc) 2) (list-get-or stmt 3 (json-null))))
+          (let rest (body scope (list-get-or src 3 (json-null))
+            (child (json-array loc) 3) (list-get-or dst 2 (json-null))))
+          (let binding (json-array (list Json (list-get-or stmt 0 (json-null)) (list-get-or stmt 1 (json-null))
+            (list-get-or stmt 2 (json-null)) value)))
+          (json-array (list Json (list-get-or dst 0 (json-null)) binding rest)))
+      (if (string-equal op "quote") (json-array dst)
+        (begin
+          (let-mut out (list Json))
+          (for-each part dst
+            (begin
+              (let i (list-len out))
+              (let mapped (body (copy-map (json-object scope)) (list-get-or src i (json-null))
+                (child (json-array loc) i) part))
+              (assign-root out (list-push out mapped))
+              (unit)))
+          (json-array out))))))))
+
+(def chain () ((rows (List Json)) (loc (List Json)) (i U32) (scope (Map Json)) (generator Json)) Json
+  (begin
+    (let row (items (list-get-or rows i (json-null))))
+    (let decl (items (list-get-or row 2 (json-null))))
+    (let where (child (child (json-array loc) i) 2))
+    (let generic (string-equal (atom (list-get-or decl 0 (json-null))) "ctx-lam"))
+    (let box (if generic (items (list-get-or decl 3 (json-null))) (items (json-array decl))))
+    (let site (items (if generic (child where 3) where)))
+    (let instance (string-equal (atom (list-get-or decl 0 (json-null))) "ctx-app"))
+    (let fields (items generator))
+    (let last (string-equal (atom (list-get-or fields 0 (json-null))) "code"))
+    (let code (if last (items (json-array fields)) (items (list-get-or fields 3 (json-null)))))
+    (let expr (if instance (json-array decl) (list-get-or box 3 (json-null))))
+    (let pos (if instance (json-array site) (child (json-array site) 3)))
+    (let mapped (body (copy-map (json-object scope)) expr pos (list-get-or code 3 (json-null))))
+    (let result (json-array (list Json (located (list-get-or code 0 (json-null)) (json-array site))
+      (list-get-or code 1 (json-null)) (list-get-or code 2 (json-null)) mapped)))
+    (if last result
+      (begin
+        (let params (if generic (list-get-or decl 2 (json-null)) (list-get-or code 1 (json-null))))
+        (let next (map-put scope (atom (list-get-or row 1 (json-null))) params))
+        (let rest (chain rows loc (add i 1) next (list-get-or fields 4 (json-null))))
+        (json-array (list Json (list-get-or fields 0 (json-null)) (list-get-or fields 1 (json-null))
+          (list-get-or fields 2 (json-null)) result rest))))))
+
+(def compact-generator () ((source Json) (span Json) (generator Json)) Json
+  (chain (items source) (items span) 1 (map-empty Json) generator))

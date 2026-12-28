@@ -5,10 +5,10 @@
 
 ;; Each vocabulary is an ASCII space-delimited set of complete source tokens.
 (def editor-keywords () () String
-  "def view import export let let-ok let-mut if begin lambda invoke cont resume fn-val inst drop match match-datum match-ref match-result borrow share reborrow load write-ref assign-root replace-place staged lf theorem")
+  "def view import export let let-ok let-mut if begin lambda invoke cont resume fn-val inst drop match match-datum match-ref match-result borrow share reborrow load write-ref assign-root replace-place staged contextual phases base emit letbox box clo code splice lift glet fold-u32 lf theorem")
 
 (def editor-types () () String
-  "Unit Bool U32 I64 F64 Date Symbol String Bytes Datum Pair List Map Result Fn Cont Json Copy")
+  "Unit Bool U32 I64 F64 Date Symbol String Bytes Datum Pair List Map Result Fn Cont Json Copy Code")
 
 (def editor-title () ((name String) (dirty Bool)) String
   (string-concat name (if dirty " * — risp" " — risp")))

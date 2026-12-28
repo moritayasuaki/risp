@@ -1,0 +1,169 @@
+;; Source front end for an existing interpreter. Only the explicit
+;; execution commands may run user code. Editor review is always local.
+(import "../bootstrap/reader.risp" lex-equal)
+(import "../stdlib/cmtt/syntax.risp" render copy-map)
+(import "../stdlib/cmtt/diagnostics.risp" number issue-text)
+(import "../compiler/compile.risp" (main as compile-main))
+(import "../stdlib/cmtt/source.risp" load-source named-report prepare-input analyze-input)
+(import "commands.risp" runtime-command execute residual)
+(import "editor/review.risp" editor-review)
+(export main)
+
+(def usage () () String
+  (string-join (list String
+    "risp interpreter/cli.risp [--budget N] [--in-process] COMMAND ..."
+    "  SCRIPT.risp [ARGS...] or run FILE -- [ARGS...]"
+    "  check [--json] FILE"
+    "  analyze|prepare|describe|origins|residual|stages FILE"
+    "  editor check|stages|modules|definition|explain FILE [BYTE]"
+    "  compile FILE [COMPILER OPTIONS]"
+    "  run|trace|effects|emit|emit-script FILE [ARGS...]"
+    "  metadata|flow-graphs|certificate|control-certificate FILE"
+    "  prove [--json] FILE CONTRACT"
+    "  restricted FILE [GRANTS...] -- [ARGS...] (closed subset only)"
+    "Use - for stdin. --in-process selects the closed subset for review commands.") "\n"))
+
+(def skip () ((args (List String)) (count U32)) (List String)
+  (begin
+    (let-mut i 0)
+    (let-mut out (list String))
+    (for-each x args
+      (begin
+        (drop (if (i64-ge (u32-to-i64 i) (u32-to-i64 count))
+          (begin (assign-root out (list-push out x)) (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    out))
+
+(def display () ((value String)) (Result U32)
+  (begin (print value) (ok 0)))
+
+(def label () ((data (Map Json)) (image (Map Json))) Json
+  (if (map-has image "checker")
+    (json-object (map-put data "checker" (map-get-or image "checker" (json-null))))
+    (json-object data)))
+
+(def present () ((op String) (file String) (source String) (image Json) (json Bool)) (Result U32)
+  (begin
+    (let data (copy-map image))
+    (let names (map-get-or data "public" (json-null)))
+    (let origins (map-get-or data "origins" (json-null)))
+    (if (string-equal op "check")
+      (if json
+        (display (json-stringify (label
+          (map-put (map-put (map-empty Json) "version" (number 1)) "ok" (json-bool #t)) data)))
+        (display (string-concat "Ready " (render names))))
+    (if (string-equal op "origins") (display (json-stringify origins))
+    (if (string-equal op "stages") (display (json-stringify (map-get-or data "phases" (json-null))))
+      (begin
+        (let-ok text (residual file source (json-object data)))
+        (if (string-equal op "residual") (display text)
+          (begin
+            (let ready (map-put (map-put (map-empty Json) "status" (json-string "Ready")) "public" names))
+            (let detail (map-put (map-put ready "residual" (json-string text)) "origins" origins))
+            (display (json-stringify (label detail data)))))))))))
+
+(def respond () ((op String) (file String) (args (List String)) (json Bool) (source String)
+    (report Json)) (Result U32)
+  (begin
+    (let result (copy-map (named-report (string-concat file "") report)))
+    (let full (if (string-equal op "prepare") #t (string-equal op "editor")))
+    (if (map-has result "program")
+      (if full (display (json-stringify (json-object result)))
+        (begin
+          (let image (map-get-or result "program" (json-null)))
+          (if (runtime-command (string-concat op ""))
+            (execute op file args json source image)
+            (present op file source image json))))
+      (if (if json #t full)
+        (begin (print (json-stringify (json-object result))) (ok 1))
+        (err U32 (issue-text (json-object result)))))))
+
+(def review-command () ((op String)) Bool
+  (list-fold (list String "check" "prepare" "describe" "origins" "residual" "stages" "editor")
+    #f (lambda ((found Bool) (name String)) Bool (if found #t (string-equal op name)))))
+
+(def prepare () ((op String) (file String) (args (List String)) (json Bool)
+    (budget U32) (local Bool) (mode String) (cursor U32)) (Result U32)
+  (begin
+    (let input (load-source (string-concat file "")))
+    (let source (field input 0))
+    (let issue (field input 1))
+    (if (string-equal (json-kind issue) "null")
+      (if (string-equal op "analyze")
+        (begin
+          (let-ok names (analyze-input file source))
+          (display (string-concat "Analyzed " (render (json-array names)))))
+        (begin
+          (let restricted (if (string-equal op "restricted") #t local))
+          (let result (if (string-equal op "editor")
+            (editor-review (string-concat source "") budget mode cursor)
+            (prepare-input (string-concat file "") (string-concat source "") budget restricted)))
+          (respond op file args json source result)))
+      (respond op file args json "" issue))))
+
+(def request () ((op String) (args (List String)) (budget U32) (local Bool)) (Result U32)
+  (begin
+    (let editor (string-equal op "editor"))
+    (let check (string-equal op "check"))
+    (let first (list-get-or args 0 ""))
+    (let flag (if (if check #t (string-equal op "prove")) (string-equal first "--json") #f))
+    (let trailing (if check (if flag #f (string-equal (list-get-or args 1 "") "--json")) #f))
+    (let file (list-get-or args (if (if flag #t editor) 1 0) ""))
+    (let at (if editor (list-get-or args 2 "0") "0"))
+    (let count (if editor (if (lex-equal (list-len args) 3) 3 2) (if (if flag #t trailing) 2 1)))
+    (let missing (if (string-equal file "") #t (string-equal file "--json")))
+    (let accepted (if missing #f
+      (if (string-equal op "prove") (lex-equal (list-len args) (add count 1))
+      (if (runtime-command (string-concat op "")) #t (lex-equal (list-len args) count)))))
+    (if accepted
+      (begin
+        (let-ok cursor (from-checked (parse-u32 at) "expected a U32 cursor byte offset"))
+        (prepare op file (skip args count) (if trailing #t flag) budget local first cursor))
+      (err U32 (usage)))))
+
+;; Script arguments are opaque, including tokens that look like options.
+(def script () ((file String) (args (List String)) (budget U32)) (Result U32)
+  (begin
+    (let-ok path (regex-test "[.]risp$|^-$" file))
+    (if path
+      (begin
+        (let rest (list-fold args (list String "--")
+          (lambda ((before (List String)) (arg String)) (List String) (list-push before arg))))
+        (prepare "run" file rest #f budget #f "" 0))
+      (err U32 (usage)))))
+
+(def compile () ((rest (List String)) (limit String)) (Result U32)
+  (begin
+    (let duplicate (if (string-equal limit "") #f
+      (list-fold rest #f (lambda ((found Bool) (arg String)) Bool
+        (if found #t (string-equal (list-get-or (string-split arg "=") 0 "") "--budget"))))))
+    (if duplicate (err U32 "duplicate --budget")
+      (begin
+        (let flags (if (string-equal limit "") rest (list-push (list-push rest "--budget") limit)))
+        (let-ok compiled (compile-main flags))
+        (ok 0)))))
+
+(def dispatch () ((args (List String)) (limit String) (local Bool)) (Result U32)
+  (begin
+    (let op (list-get-or args 0 ""))
+    (if (string-equal op "--help") (display (usage))
+    (if (string-equal op "--in-process")
+      (if local (err U32 "duplicate --in-process") (dispatch (skip args 1) limit #t))
+    (if (string-equal op "--budget")
+      (begin
+        (let value (list-get-or args 1 ""))
+        (let-ok parsed (from-checked (parse-u32 (string-concat value "")) "expected a U32 budget"))
+        (if (string-equal limit "") (dispatch (skip args 2) value local) (err U32 "duplicate --budget")))
+    (if (if local (if (review-command (string-concat op "")) #f #t) #f)
+      (err U32 "--in-process only supports review commands")
+    (if (string-equal op "compile") (compile (skip args 1) limit)
+      (begin
+        (let known (if (review-command (string-concat op "")) #t
+          (if (string-equal op "analyze") #t (runtime-command (string-concat op "")))))
+        (let-ok budget (from-checked (parse-u32 (if (string-equal limit "") "1000000" limit)) "invalid budget"))
+        (if known (request op (skip args 1) budget local)
+          (script op (skip args 1) budget))))))))))
+
+(def main () ((args (List String))) (Result U32)
+  (dispatch args "" #f))

@@ -1,0 +1,106 @@
+;; Run these under the ordinary test runner or link this file with
+;; "residual" and run main under "restricted" with no grants.
+(import "../review.risp" editor-review)
+(import "../../../stdlib/cmtt/syntax.risp" atom copy-map same-node)
+(import "../../../stdlib/cmtt/diagnostics.risp" index-of)
+(import "../../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def text () ((data Json) (key String)) String
+  (atom (map-get-or (copy-map data) key (json-null))))
+
+(def size () ((prefix String)) U32
+  (begin (let n (i64-to-u32 (bytes-len (bytes-from-utf8 prefix)))) (field n 1)))
+
+(def checked () ((source String) (mode String) (cursor U32)) (Result Json)
+  (begin
+    (let data (copy-map (editor-review source 100 (string-concat mode "") cursor)))
+    (let-ok good (expect (same-node (map-get-or data "ok" (json-null)) (json-bool #t))
+      (json-stringify (json-object data))))
+    (let-ok local (expect (string-equal (text (json-object data) "checker") "risp-restricted")
+      "expected the restricted checker"))
+    (let-ok matched (expect (string-equal (text (json-object data) "mode") mode) "wrong review mode"))
+    (ok (json-object data))))
+
+(def envelope () () String
+  "(contextual (phases 2) (base) (emit inc (U32) U32 (box () (Code (U32) U32) (box ((x U32)) U32 (add x 1)))))")
+
+(def draft () () String
+  (string-concat (envelope) "\n(lf (theorem fact (Returns (core inc) 41 42) (by-run inc 41 4)))"))
+
+(def test-review-modes-use-one-image () () (Result Unit)
+  (begin
+    (let-ok review (checked (draft) "check" 0))
+    (let-ok stages (checked (draft) "stages" 0))
+    (let-ok modules (checked (draft) "modules" 0))
+    (let a (copy-map review))
+    (let b (copy-map stages))
+    (let-ok same (expect (same-node (map-get-or a "program" (json-null)) (map-get-or b "program" (json-null)))
+      "the stage inspector and the check report disagree"))
+    (let-ok sig (expect (string-contains (text (json-object a) "text") "inc ((") "missing public signature"))
+    (let listing (text (json-object b) "text"))
+    (let-ok outer (expect (string-contains listing "(phase 0 (packages") "missing first phase"))
+    (let-ok inner (expect (string-contains listing "(phase 1 (packages") "missing second phase"))
+    (let-ok linked (expect (string-contains listing "(export inc)") "lost public boundary"))
+    (expect (string-contains (text modules "text") "(inc)") "missing exported name")))
+
+(def jump () ((source String) (prefix String) (target String) (kind String) (name String)) (Result Unit)
+  (begin
+    (let-ok report (checked source "definition" (size prefix)))
+    (let data (copy-map report))
+    (let detail (copy-map (map-get-or data "symbol" (json-null))))
+    (let lo (index-of (map-get-or detail "start" (json-null))))
+    (let hi (index-of (map-get-or detail "end" (json-null))))
+    (let-ok start (expect (lex-equal lo (size target)) (json-stringify (json-object detail))))
+    (let-ok end (expect (lex-equal hi (add lo (size (string-concat name "")))) "wrong target length"))
+    (let-ok id (expect (string-equal (text (json-object detail) "name") name) "wrong symbol"))
+    (let-ok tag (expect (string-equal (text (json-object detail) "kind") kind) "wrong binding kind"))
+    (expect (string-contains (text (json-object data) "text") "JUMP ") "missing editor navigation command")))
+
+(def test-review-uses-original-lf-and-emitter-sites () () (Result Unit)
+  (begin
+    (let-ok generated (jump (draft) (string-concat (envelope) "\n(lf (theorem fact (Returns (core i")
+      "(contextual (phases 2) (base) (emit " "emit" "inc"))
+    (let-ok theorem (jump "(lf (family P type) (rule r P)) (lf (theorem proved P r))"
+      "(lf (family P type) (rule r P)) (lf (theorem proved P " "(lf (family P type) (rule " "rule" "r"))
+    (let-ok detail (checked (draft) "explain" (size "(contextual (phases 2) (base) (emit in")))
+    (expect (string-contains (text detail "text") "(emit inc") "explanation did not use the written emit")))
+
+(def test-review-resolves-scopes () () (Result Unit)
+  (begin
+    (let src "(def f () ((x U32)) U32 (begin (let x (add x 1)) x))")
+    (let-ok init (jump (string-concat src "") "(def f () ((x U32)) U32 (begin (let x (add "
+      "(def f () ((" "parameter" "x"))
+    (let-ok final (jump src "(def f () ((x U32)) U32 (begin (let x (add x 1)) "
+      "(def f () ((x U32)) U32 (begin (let " "let" "x"))
+    (let-ok call (jump "(def f () ((x U32)) U32 x) (def g () ((f U32)) U32 (f f))"
+      "(def f () ((x U32)) U32 x) (def g () ((f U32)) U32 (" "(def " "def" "f"))
+    (let-ok binder (jump "(lf (family P (Pi (x Word) type)))"
+      "(lf (family P (Pi (" "(lf (family P (Pi (" "Pi" "x"))
+    (let prefix "(staged 1 (base) (emit answer () U32 (glet ")
+    (let before (string-concat (string-concat prefix "") "x (Code () U32) (lift U32 42) (code () U32 (splice () U32 "))
+    (jump (string-concat (string-concat before "") "x)))))") before prefix "glet" "x")))
+
+(def reject () ((source String) (mode String) (budget U32) (class String) (phase String)) (Result Unit)
+  (begin
+    (let data (copy-map (editor-review source budget mode 0)))
+    (let-ok hidden (expect (if (map-has data "program") #f #t) "published a partial program"))
+    (let-ok kind (expect (string-equal (text (json-object data) "class") class) (json-stringify (json-object data))))
+    (expect (string-equal (text (json-object data) "phase") phase) (json-stringify (json-object data)))))
+
+(def test-review-fails-closed () () (Result Unit)
+  (begin
+    (let-ok fuel (reject (draft) "stages" 0 "Limit" "build"))
+    (let-ok invalid (reject (string-concat (envelope)
+      "(lf (theorem wrong (Returns (core inc) 41 41) (by-run inc 41 4)))") "check" 100 "StaticError" "proof"))
+    (let-ok import (reject "(import \"hidden.risp\" f)" "modules" 100 "FrontError" "check"))
+    (let-ok host (reject "(def x () () Unit (print 42))" "check" 100 "FrontError" "check"))
+    (let-ok cursor (reject (draft) "definition" 100 "InterfaceError" "editor"))
+    (reject (draft) "run" 100 "InterfaceError" "editor")))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok modes (test-review-modes-use-one-image))
+    (let-ok original (test-review-uses-original-lf-and-emitter-sites))
+    (let-ok names (test-review-resolves-scopes))
+    (test-review-fails-closed)))

@@ -1,0 +1,88 @@
+;; LF normal forms use JSON numbers for de Bruijn indices and strings for
+;; named constants and word literals. A Pi contains its domain and body,
+;; a lambda only its body. Names of binders never participate in equality.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items)
+(import "diagnostics.risp" problem number index-of)
+(export lf-fault lf-require lf-tick lf-value lf-open lf-weaken lf-apply)
+
+;; Risp Result carries a String on failure. Transport only the diagnostic
+;; through that channel. All semantic objects stay structured.
+(def lf-fault () ((kind String) (message String) (site U32)) String
+  (json-stringify (problem kind message site)))
+
+(def lf-require () ((valid Bool) (kind String) (message String) (site U32)) (Result Unit)
+  (if valid (ok (unit)) (err Unit (lf-fault kind message site))))
+
+(def lf-tick () ((fuel U32) (depth U32) (site U32)) (Result U32)
+  (if (if (is-zero fuel) #t (i64-gt (u32-to-i64 depth) +256))
+    (err U32 (lf-fault "Limit" "LF conversion or checking limit reached" site))
+    (ok (lex-sub fuel 1))))
+
+;; JSON trees cannot share subterms. Limit the size of each new normal
+;; form, even when substitution just duplicates an existing theorem.
+(def lf-value () ((fuel U32) (term Json) (site U32)) (Result (Pair U32 Json))
+  (begin
+    (let raw (bytes-from-utf8 (json-stringify term)))
+    (let-ok small (lf-require (i64-le (bytes-len raw) +16384)
+      "Limit" "LF normal form exceeds 16384 bytes" site))
+    (ok (pair fuel term))))
+
+(def lf-apply () ((fuel U32) (depth U32) (site U32) (f Json) (a Json)) (Result (Pair U32 Json))
+  (begin
+    (let xs (json-as-array f))
+    (if (string-equal (atom (list-get-or (field xs 1) 0 (json-null))) "lam")
+      (lf-open fuel (add depth 1) site (list-get-or (field xs 1) 1 (json-null)) a)
+      (lf-value fuel (json-array (list Json (json-string "app") f a)) site))))
+
+;; Opening removes one binder, and weakening adds binders at the cutoff.
+;; Reapply normalized functions after substitution to reduce new redexes.
+(def change () ((fuel U32) (depth U32) (site U32) (term Json) (arg Json) (shift U32) (cut U32))
+    (Result (Pair U32 Json))
+  (begin
+    (let-ok left (lf-tick fuel depth site))
+    (if (string-equal (json-kind term) "number")
+      (begin
+        (let index (index-of term))
+        (if (i64-lt (u32-to-i64 index) (u32-to-i64 cut)) (ok (pair left (number index)))
+        (if (is-zero shift)
+          (if (lex-equal index cut) (lf-weaken left (add depth 1) site arg cut)
+            (ok (pair left (number (lex-sub index 1)))))
+          (ok (pair left (number (add index shift)))))))
+    (if (string-equal (json-kind term) "array")
+      (begin
+        (let xs (items term))
+        (let op (atom (list-get-or xs 0 (json-null))))
+        (let application (string-equal op "app"))
+        (let payload (list Json arg))
+        (let-ok done (list-fold xs (ok (pair left (list Json)))
+          (lambda ((prior (Result (Pair U32 (List Json)))) (node Json)) (Result (Pair U32 (List Json)))
+            (begin
+              (let-ok state prior)
+              (let row (field state 1))
+              (let i (list-len row))
+              (let nested (if (string-equal op "Pi") (lex-equal i 2)
+                (if (string-equal op "lam") (lex-equal i 1) #f)))
+              (let-ok next (if (is-zero i) (ok (pair (field state 0) node))
+                (change (field state 0) (add depth 1) site node (list-get-or payload 0 (json-null))
+                  shift (if nested (add cut 1) cut))))
+              ;; Check the prefix as well as the finished value. A family
+              ;; can repeat one large argument across many indices.
+              (let out (list-push row (field next 1)))
+              (let-ok bounded (if (i64-gt (u32-to-i64 i) +2)
+                (lf-value (field next 0) (json-array out) site)
+                (ok (pair (field next 0) (json-null)))))
+              (ok (pair (field bounded 0) out))))))
+        (let values (field done 1))
+        (if application
+          (lf-apply (field done 0) (add depth 1) site
+            (list-get-or values 1 (json-null)) (list-get-or values 2 (json-null)))
+          (lf-value (field done 0) (json-array values) site)))
+      (ok (pair left term))))))
+
+(def lf-open () ((fuel U32) (depth U32) (site U32) (term Json) (arg Json)) (Result (Pair U32 Json))
+  (change fuel depth site term arg 0 0))
+
+(def lf-weaken () ((fuel U32) (depth U32) (site U32) (term Json) (amount U32)) (Result (Pair U32 Json))
+  (if (is-zero amount) (ok (pair fuel term))
+    (change fuel depth site term (json-null) amount 0)))

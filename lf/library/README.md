@@ -48,11 +48,11 @@ Add the following forms in the same file, then run `target/debug/risp my-proof.r
 
 Each `invoke` supplies a theorem name, an ordered list of binders, the goal and the tactic steps. The [CMTT constructor](staged/constructors.risp) uses a `box` and a named substitution with `clo` to wrap the goal in `Pi` binders and the steps in `by`. To reuse earlier proofs, import their `theorems` function under an alias and append a declaration with `list-push`, as in [the identity example](tests/inline.risp).
 
-[stage-theorems](stage.risp) specializes the constructor with the [CMTT evaluator](staged/executable.risp), imports the client and calls `theorems` with that constructor. Only load trusted Risp programs. Running `risp check` on the Risp file alone checks the program's types. Run its `main` to verify the proofs.
+[stage-theorems](stage.risp) specializes the constructor with the [CMTT evaluator](../../stdlib/cmtt.risp), imports the client and calls `theorems` with that constructor. Only load trusted Risp programs. Running `risp check` on the Risp file alone checks the program's types. Run its `main` to verify the proofs.
 
 ### How CMTT generates proof code
 
-The public `stage-*` functions and the `stage-rw` tactic use [executable CMTT](staged/executable.risp). The library checks typed boxes and evaluates their generators in Risp. It passes ordinary definitions to the existing Risp binary for checking and execution. Native staging is used only as a reference in the [phase comparisons](tests/phase_parity.risp) and [direct code comparisons](tests/direct_context.risp). Native LF remains the verifier for LF proofs.
+The public `stage-*` functions and the `stage-rw` tactic use [executable CMTT](../../stdlib/cmtt.risp). The library checks typed boxes and evaluates their generators in Risp. It passes ordinary definitions to the existing Risp binary for checking and execution. Native staging is used only as a reference in the [phase comparisons](tests/phase_parity.risp) and [direct code comparisons](tests/direct_context.risp). Native LF remains the verifier for LF proofs.
 
 The constructor and fixture modules export a `templates` function returning quoted CMTT data. The [loader](stage.risp) supplies a fixed import of the ordinary binder functions. Only the generated runtime code can call those functions. CMTT checks that import in every template, including unused branches. The [constructor tests](tests/cmtt_proofs.risp) compare the declaration trees before tactic expansion and check the scope of runtime imports.
 
@@ -65,6 +65,8 @@ Run the proof scripts from the checkout root with `RISP` pointing to the existin
 3. The [native interface](native.risp) encodes the blocks as LF text when it submits them to `risp check`. To send a checked proof to a separate invocation of the native checker, use [`emit-lf`](#export-a-native-proof). The [universe checker](universe/library.risp) consumes trees directly in Risp.
 
 ## The native proof foundation
+
+For a pure Risp check of already expanded LF blocks, import `cmtt-verify-lf-restricted` from [the CMTT standard library](../../stdlib/cmtt.risp). It takes a `(List Json)` and checks the declarations in process without emitting LF text. Use `cmtt-prepare-restricted` for a closed executable program with inline proofs. The [supported fragment and limits](../../stdlib/cmtt/README.md#restricted-in-process-checking) differ from the native checker. Both paths accept assumptions declared by `rule` in user families. The strict proof-library policy and native verification below remain separate.
 
 [foundation.risp](foundation.risp) imports the six Risp modules in the [lemma table](#find-a-lemma). Its 31 definitions and proofs are Risp data. The foundation, [standard library](#standard-proof-library), [optional axioms](#explicit-native-postulates), [examples](examples) and [test fixtures](tests/fixtures) all use `.risp` modules. The checker receives LF in memory.
 
@@ -792,6 +794,8 @@ target/debug/risp test lf/library/tests/phase9.risp
 
 ## Contextual staging
 
+Executable CMTT lives in the [standard library](../../stdlib/cmtt/README.md). Import [stdlib/cmtt.risp](../../stdlib/cmtt.risp) directly for code generation. The proof adapter adds dependent types, replay and erasure.
+
 Use [contextual.risp](contextual.risp) to compose code that still needs variables from its caller. A box of type `[Ψ]A` contains a term of type `A` whose ordinary variables must come from the typed context `Ψ`. For example, `offset` below needs two words. Its caller supplies one from its own context and computes the other locally.
 
 ```scheme
@@ -810,7 +814,7 @@ Use [contextual.risp](contextual.risp) to compose code that still needs variable
 The syntax follows the distinction between ordinary variables and modal variables in [Nanevski, Pfenning and Pientka’s Contextual Modal Type Theory, §4.1](https://www.cs.cmu.edu/~fp/papers/tocl07.pdf#page=14). Each `letbox` binds a code fragment for the rest of this module. Each `box` starts a fresh ordinary context. A box can use earlier fragments only through `clo`. One final `emit` names the public function.
 
 - `(clo offset ((step delta) (x start)))` supplies a simultaneous substitution. Both right sides are scoped in the caller. Their labels must cover the formal context exactly once, including unused parameters. A closed fragment takes `()`.
-- Risp orders the arguments by the declaration of `offset` and passes them by value. The [phase checker](staged/phase-check.risp) checks the resulting `glet`, `code` and `splice`. Reusing a box is legal. Passing the same owned `Datum` twice can cause a move error even when the callee ignores it.
+- Risp orders the arguments by the declaration of `offset` and passes them by value. The [phase checker](../../stdlib/cmtt/phase-check.risp) checks the resulting `glet`, `code` and `splice`. Reusing a box is legal. Passing the same owned `Datum` twice can cause a move error even when the callee ignores it.
 - In this single-phase syntax, executable types are `U32`, `Bool` and `Datum`. Terms include variables, words, booleans, `add`, `is-zero`, `if`, `cons`, `(empty)` for the empty datum, `(let (x T) value body)` and `clo`. A local binder must be fresh in its scope. The initializer is outside that scope.
 
 The [runnable example](examples/contextual.risp) folds the addition of two literals and composes the open fragment twice. The call with 38 prints `(word 42)`. From the checkout root, set `RISP` to an existing interpreter if it is outside this checkout.
@@ -831,7 +835,7 @@ export RISP="${RISP:-target/debug/risp}"
 | `contextual-bounded program budget` | Checks and evaluates an executable module with one shared generator budget. |
 | `map-contextual-direct program visit` | Like `map-contextual`, using direct checks for executable boxes and replay for dependent boxes. |
 
-A visitor takes the context and a term as two `Json` trees and returns `(Result Json)`. It sees the extended context under a binder, including in nested substitutions. The [traversal](staged/context.risp) is inspired by computation over open syntax in [Hu and Pientka’s DeLaM](https://hustmphrrr.github.io/asset/papers/popl25.pdf). Producers and visitors run as ordinary trusted Risp programs. Rechecking enforces the declared interfaces and scope, plus ownership for executable code. A visitor can still change what the code computes.
+A visitor takes the context and a term as two `Json` trees and returns `(Result Json)`. It sees the extended context under a binder, including in nested substitutions. The [traversal](../../stdlib/cmtt/context.risp) is inspired by computation over open syntax in [Hu and Pientka’s DeLaM](https://hustmphrrr.github.io/asset/papers/popl25.pdf). Producers and visitors run as ordinary trusted Risp programs. Rechecking enforces the declared interfaces and scope, plus ownership for executable code. A visitor can still change what the code computes.
 
 ### Dependent contextual types
 
@@ -869,10 +873,10 @@ Use `ctx-lam` to write a box once for an unknown prefix `G`. Supply a concrete p
 
 Here `value` has contextual type `[G]U32`. Weakening with `(wk G)` makes it available under the extra binder `delta`. The code in `bump` cannot name `n`, even if every call happens to supply it. The instantiated `shifted` box has context `((n U32) (delta U32))`.
 
-- The [expander](staged/polymorphic.risp) checks the abstraction with private parameters independent of any concrete prefix. It checks each application again with the supplied boxes. The prefix can be empty. The suffix must use fresh names.
+- The [expander](../../stdlib/cmtt/polymorphic.risp) checks the abstraction with private parameters independent of any concrete prefix. It checks each application again with the supplied boxes. The prefix can be empty. The suffix must use fresh names.
 - Supply every formal by name exactly once. Each actual box must declare the same prefix, including binder names, order and type syntax. Use an ordinary box with `clo` for explicit renaming. A call evaluates each supplied box once, in formal order. Passing one owned `Datum` to two arguments can therefore fail the move check.
 - In dependent mode a formal's type may use earlier parameters through `(clo name (wk G))`. The suffix and result type can refer to them too. The [combined example](examples/dependent-context.risp) takes a type and a point over `G`, then applies a dependent function at that point. Its two instances return terms of type `B x` and `B (f x)`.
-- The single-name form is shorthand for one context. Applications specialize a prior abstraction at concrete contexts. Contexts are compile-time syntax. They are never runtime values. Names beginning with `__cm-` are reserved for generated binders and declarations.
+- The single-name form is shorthand for one context. Applications specialize a prior abstraction at concrete contexts. Contexts are compile-time syntax. They are never runtime values. The [name allocator](../../stdlib/cmtt/names.risp) chooses fresh binders and declarations. Source identifiers beginning with `__cm-` are legal.
 
 `map-contextual` visits the abstraction body once. Its context starts with the abstract prefix names in declaration order. A lambda whose domain comes from the expected type adds `(name inferred)` to the visitor context. Visitors receive source syntax and the library rechecks all instances after the visit.
 
@@ -921,7 +925,7 @@ The example instantiates `T0` at `U32`, starts at 40 and invokes an increment fu
 
 ### Direct computation without native staging
 
-Use `map-contextual-direct` for a checked transformation and `contextual-direct` for its ordinary Risp source. The [direct backend](staged/direct.risp) turns each box into a function and each substitution into a call. Risp checks every function, including unused helpers. Only the final function is public. This path uses neither a native staged module nor the `residual` command.
+Use `map-contextual-direct` for a checked transformation and `contextual-direct` for its ordinary Risp source. The [direct backend](../../stdlib/cmtt/direct.risp) turns each box into a function and each substitution into a call. Risp checks every function, including unused helpers. Only the final function is public. This path uses neither a native staged module nor the `residual` command.
 
 The [comparison tests](tests/direct_context.risp) check the existing [increment example’s LF theorem](../../examples/generated-inc.risp) against direct output, compare a three-step specialization with a native `fold-u32` including at wraparound, and generate a variable number of applications. They also check rejection of malformed, out-of-scope and ownership-violating programs.
 
@@ -936,6 +940,12 @@ export RISP="${RISP:-target/debug/risp}"
 ### Nested phases and termination
 
 Use `(contextual (phases N) (base ...) (emit name (inputs ...) result generator) ...)` for 1 to 128 build phases followed by runtime. The [nested example](examples/nested-context.risp) generates a generator. Phase 0 packages the count function. Phase 1 calls it with `#t` and `2`, then wraps an identity function three times. Phase 2 executes the resulting function. Calling `advance` with 39 returns 42.
+
+Inspect the generated packages and export roots with the [Risp compiler driver](../../compiler/STAGING.md). The [phase API](../../stdlib/cmtt/phases.risp) exposes `inspect-phase` for one boundary and `inspect-phases` for the complete history and linked forms. Both share the evaluator's step budget.
+
+```sh
+target/debug/risp compiler/compile.risp lf/library/examples/nested-context.risp --producer declarations --phase 1
+```
 
 ```scheme
 (def declarations () () Datum
@@ -958,13 +968,13 @@ Use `(contextual (phases N) (base ...) (emit name (inputs ...) result generator)
 - An embedded ordinary `(contextual ...)` contributes its emitted box as a value. It can use `letbox`, `ctx-lam` and `ctx-app`. Its local emit introduces no new public function. Use the [box visitors](#contextual-staging) on these modules before embedding them.
 - The API also accepts a structured `(staged N (base ...) (emit ...)...)` tree with the [kernel syntax](../../spec/risp-kernel-spec.md#s13). The [comparison suite](tests/phase_parity.risp) checks kernel examples and builds a native reference for the CMTT proof constructors. The proof loaders themselves run the CMTT evaluator.
 
-**What terminates.** Given a finite syntax tree, the [build checker](staged/phase-check.risp) permits immutable scalars, code values, scalar operations, conditionals, `glet`, `lift`, quotation, substitution and `fold-u32`. A fold iterates over a fixed unsigned count. No build expression can call itself, a host operation, an arbitrary callback or a runtime definition. The [template checker](staged/phase-core.risp) uses ordinary Risp calls to check ownership in every template, even in a discarded branch or a fold with zero iterations.
+**What terminates.** Given a finite syntax tree, the [build checker](../../stdlib/cmtt/phase-check.risp) permits immutable scalars, code values, scalar operations, conditionals, `glet`, `lift`, quotation, substitution and `fold-u32`. A fold iterates over a fixed unsigned count. No build expression can call itself, a host operation, an arbitrary callback or a runtime definition. The [template checker](../../stdlib/cmtt/phase-core.risp) uses ordinary Risp calls to check ownership in every template, even in a discarded branch or a fold with zero iterations.
 
-The [evaluator](staged/phase-eval.risp) installs closed packages only after constructing their dependencies. Each slot refers to an earlier package. Every evaluation and quotation visit spends one tick before descending. The remaining budget passes through calls, nested folds, all exports and successive phases. A fold checks that at least one tick per iteration remains before starting. `contextual-bounded` accepts an explicit `U32` budget. The other phased entry points default to 1,000,000 ticks. Exhaustion returns `CMTT build budget exhausted` without a partial program. The [boundary tests](tests/phase_budget.risp) check exact budgets and the maximum unsigned count.
+The [evaluator](../../stdlib/cmtt/phase-eval.risp) installs closed packages only after constructing their dependencies. Each slot refers to an earlier package. Every evaluation and quotation visit spends one tick before descending. The remaining budget passes through calls, nested folds, all exports and successive phases. A fold checks that at least one tick per iteration remains before starting. `contextual-bounded` accepts an explicit `U32` budget. The structured staging functions also take an explicit budget. The evaluator caps the budget at 1,000,000 visits, with at most 128 phases and 96 active package calls. `contextual-residual` and `contextual-direct` default to 1,000,000 ticks for phased modules. Tick exhaustion returns `CMTT build budget exhausted` without a partial program. Source-backed errors may include a byte range. The [boundary tests](tests/phase_budget.risp) check exact budgets and the maximum unsigned count.
 
 The guarantee covers evaluation of structured generators. It assumes sufficient interpreter resources. The budget measures evaluator visits, excluding parsing, static checks, linking and underlying interpreter costs. An ordinary producer passed to `read-contextual`, a visitor and the resulting runtime program can still recurse or perform I/O. Dependent proof replay is separate and `contextual-bounded` rejects dependent modules.
 
-**Compatibility.** The [linker](staged/phases.risp) emits base definitions, one helper per reachable package and public wrappers. It checks the resulting ordinary Risp module with `risp check`. No native `staged` module or `residual` command is executed on this path. The module uses `export` to hide helpers. The existing interpreter rejects inline `lf` blocks appended to a linked module. Native staging's compiler metadata, source locations and exact resource limits are outside this API. The [parity tests](tests/phase_parity.risp) compare public interfaces, results and rejections. They do not establish general equivalence.
+**Compatibility.** The [linker](../../stdlib/cmtt/phases.risp) emits base definitions, one helper per reachable package and public wrappers. It checks the resulting ordinary Risp module with `risp check`. No native `staged` module or `residual` command is executed on this path. The module uses `export` to hide helpers. For a complete file with inline `lf` blocks, use [`cmtt-prepare`](../../stdlib/cmtt/README.md#whole-program-preparation). It reserves helper names against all proofs and replays the blocks together with the native LF checker before returning a program. The [structured result](../../stdlib/cmtt/README.md#structured-results) includes residual definitions, public names, original source spans, generated calls and phase snapshots. The [preparation report](../../stdlib/cmtt/README.md#diagnostics) adds structured diagnostics. Native compiler metadata remains separate. The [parity tests](tests/phase_parity.risp) compare public interfaces, results and rejections. They do not establish general equivalence.
 
 ```sh
 export RISP="${RISP:-target/debug/risp}"

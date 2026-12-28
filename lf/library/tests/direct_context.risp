@@ -1,6 +1,6 @@
 (import "../contextual.risp" read-contextual contextual-direct contextual-residual map-contextual-direct)
 (import "../examples/contextual.risp" fold-add)
-(import "../staged/direct.risp" direct-source)
+(import "../../../stdlib/cmtt/direct.risp" direct-source)
 (import "../tactic/syntax.risp" items render head)
 (import "../../../bootstrap/reader.risp" boot-read)
 (import "../tree.risp" replace-one)

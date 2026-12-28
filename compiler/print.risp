@@ -1,0 +1,49 @@
+;; Project syntax trees at the edge of the pipeline. Never split a token,
+;; including an escaped string literal, to lay out a line.
+(import "../lf/library/tactic/syntax.risp" atom items render)
+(import "../stdlib/cmtt/phase-core.risp" after-fields)
+(export show-forms)
+
+;; Keep a binder with its type and a branch with its test.
+(def header-width () ((key String)) U32
+  (begin
+    (let op (string-join (list String " " (string-concat key "") " ") ""))
+    (if (string-equal key "def") 5
+    (if (string-contains " emit clo splice " op) 4
+    (if (string-contains " glet box code " op) 3
+    (if (string-contains " if letbox staged phase machine function proof assembly theorem lam " op)
+      2 1))))))
+
+;; In an outline every branch is visible, independently of the line
+;; length. Keep terminal applications such as (add x 1) on a single line.
+(def terminal () ((fields (List Json)) (width U32)) Bool
+  (if (i64-gt (u32-to-i64 width) +1) #f
+    (list-fold fields #t (lambda ((leaf Bool) (x Json)) Bool
+      (if leaf (string-equal (json-kind x) "string") #f)))))
+
+(def layout () ((tree Json) (indent String) (outline Bool)) String
+  (if (string-equal (json-kind tree) "string") (atom tree)
+    (begin
+      (let fields (items tree))
+      (let key (atom (list-get-or fields 0 (json-null))))
+      (let width (header-width (string-concat key "")))
+      (let flat (render (json-array fields)))
+      (let short (if outline (terminal (items (json-array fields)) width)
+        (i64-le (bytes-len (bytes-from-utf8 (string-concat indent flat))) +80)))
+      (if (if short #t (i64-le (u32-to-i64 (list-len fields)) (u32-to-i64 width))) flat
+        (begin
+          (let prefix (list-fold (items (json-array fields)) (list String)
+            (lambda ((acc (List String)) (child Json)) (List String)
+              (if (i64-lt (u32-to-i64 (list-len acc)) (u32-to-i64 width))
+                  (list-push acc (render child)) acc))))
+          (let next (string-concat indent "  "))
+          (let divider (string-concat "\n" next))
+          (let lines (list-map (after-fields fields width)
+            (lambda ((child Json)) String (layout child (string-concat next "") outline))))
+          (string-join (list String (if outline "" "(") (string-join prefix " ")
+            (string-concat divider "") (string-join lines divider) (if outline "" ")")) ""))))))
+
+(def show-forms () ((forms (List Json)) (notation String)) String
+  (string-join (list-map forms (lambda ((form Json)) String
+    (if (string-equal notation "compact") (render form)
+      (layout form "" (string-equal notation "outline"))))) "\n"))

@@ -1,6 +1,6 @@
 (import "../../../bootstrap/reader.risp" boot-read lex-equal)
 (import "../contextual.risp" read-contextual contextual-direct stage-contextual)
-(import "../staged/direct.risp" check-source)
+(import "../../../stdlib/cmtt/direct.risp" check-source)
 (import "../binary.risp" risp-path risp-output)
 (import "../tactic/syntax.risp" render items head atom)
 (import "../tree.risp" replace-one)

@@ -1,0 +1,94 @@
+;; Static analysis stops after the written templates and the generator
+;; types. A generator may exceed its build budget and an LF declaration
+;; may be false without affecting this operation.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "reader.risp" core-read-spans core-error-site)
+(import "syntax.risp" atom items head tail copy-map join-args)
+(import "locations.risp" project-site)
+(import "diagnostics.risp" problem front issue-text)
+(import "executable.risp" normalize)
+(import "annotate.risp" check-sites)
+(import "phase-core.risp" after-fields host-forms)
+(import "phases.risp" plan-stage)
+(import "prepare.risp" ordinary-image)
+(export analyze-source analyze-with)
+
+(def analyze-stage () ((tree Json) (span Json)) (Result (List Json))
+  (begin
+    (let src (items tree))
+    (let loc (items span))
+    (let-ok normalized (match-result (normalize (json-array src))
+      (ok stage (ok stage))
+      (err why (err Json (issue-text (front why (json-array loc)))))))
+    (let rows (items normalized))
+    (let sites (check-sites (json-array src) (json-array loc) (json-array rows)))
+    (match-result (plan-stage (json-array rows) (list Json) (json-null) sites (fn-val host-forms))
+      (ok plan
+        (begin
+          (let issue (field plan 1))
+          (if (string-equal (json-kind issue) "null")
+            (begin
+              (let base (list-filter (tail (list-get-or rows 2 (json-null)))
+                (lambda ((entry Json)) Bool (string-equal (head entry) "def"))))
+              (let public (join-args base (after-fields rows 3)))
+              (ok (list-map public (lambda ((entry Json)) Json
+                (list-get-or (items entry) 1 (json-null))))))
+            (err (List Json) (issue-text issue)))))
+      (err why (err (List Json) (issue-text (front why (json-array loc))))))))
+
+(def analyze-core () ((forms (List Json)) (sites (List Json)) (check (Fn ((List Json) Json) Json))) (Result (List Json))
+  (if (is-zero (list-len forms)) (ok (list Json))
+    (begin
+      (let loc (project-site (json-null) (items (json-array sites))))
+      (let issue (invoke check (items (json-array forms)) loc))
+      (if (string-equal (json-kind issue) "null")
+        (begin
+          (let image (copy-map (ordinary-image forms sites)))
+          (ok (items (map-get-or image "public" (json-null)))))
+        (err (List Json) (issue-text issue))))))
+
+(def analyze-items () ((forms (List Json)) (spans (List Json)) (check (Fn ((List Json) Json) Json))) (Result (List Json))
+  (begin
+    (let-mut code (list Json))
+    (let-mut sites (list Json))
+    (let-mut proof (json-null))
+    (let-mut stage (json-null))
+    (let-mut linked #f)
+    (let-mut i 0)
+    (for-each form forms
+      (begin
+        (let row (list Json form))
+        (let tag (head (list-get-or row 0 (json-null))))
+        (let site (list-get-or spans i (json-null)))
+        (drop (if (string-equal tag "lf")
+          (if (string-equal (json-kind proof) "null")
+            (begin (assign-root proof site) (unit)) (unit))
+          (begin
+            (let envelope (if (string-equal tag "staged") #t (string-equal tag "contextual")))
+            (drop (if (if envelope (string-equal (json-kind stage) "null") #f)
+              (begin (assign-root stage (list-get-or spans i (json-null))) (unit)) (unit)))
+            (assign-root linked (if linked #t (if (string-equal tag "import") #t (string-equal tag "export"))))
+            (assign-root code (list-push code (list-get-or row 0 (json-null))))
+            (assign-root sites (list-push sites site))
+            (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (if (string-equal (json-kind stage) "null")
+      (if (if linked (string-equal (json-kind proof) "null") #t)
+        (analyze-core code sites check)
+        (err (List Json) (issue-text (front "inline LF cannot accompany import or export" proof))))
+      (if (lex-equal (list-len code) 1)
+        (analyze-stage (list-get-or code 0 (json-null)) stage)
+        (err (List Json) (issue-text (front "staged envelope mixed with other items" stage)))))))
+
+(def analyze-with () ((source String) (check (Fn ((List Json) Json) Json))) (Result (List Json))
+  (match-result (core-read-spans (string-concat source ""))
+    (ok parsed (analyze-items (field parsed 0) (field parsed 1) check))
+    (err why
+      (begin
+        (let kind (if (string-equal why "source nesting exceeds 256") "Limit" "ReadError"))
+        (let pos (core-error-site source (string-concat why "")))
+        (err (List Json) (issue-text (problem kind why pos)))))))
+
+(def analyze-source () ((source String)) (Result (List Json))
+  (analyze-with source (fn-val host-forms)))

@@ -1,0 +1,133 @@
+;; Native staging supplies a reference only in this differential suite.
+(import "../cmtt.risp" cmtt-stage-source)
+(import "../cmtt/binary.risp" risp-path risp-output)
+(import "../cmtt/syntax.risp" items atom render same-node copy-map)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+;; Match private helpers by position in the residual, preserving every
+;; public name. Apply that bijection to the call graph before comparing
+;; the complete records, including byte ranges and ordered occurrences.
+(def rename-private () ((native (List Json)) (defs (List Json))) Json
+  (begin
+    (let-mut names (map-empty Json))
+    (for-each item (items (json-array native))
+      (begin
+        (let row (copy-map item))
+        (let name (map-get-or row "name" (json-null)))
+        (let kind (atom (map-get-or row "kind" (json-null))))
+        (let private (if (string-equal kind "template") #t (string-equal kind "lift")))
+        (let defn (items (list-get-or defs (map-len names) (json-null))))
+        (let id (if private (list-get-or defn 1 (json-null)) (map-get-or row "name" (json-null))))
+        (assign-root names (map-put names (atom name) id))
+        (unit)))
+    (let aliases names)
+    (json-array (list-map native
+      (lambda ((item Json)) Json
+        (begin
+          (let row (copy-map item))
+          (let name (atom (map-get-or row "name" (json-null))))
+          (let id (map-get-or aliases name (json-null)))
+          (let-mut calls (list Json))
+          (for-each call (items (map-get-or row "calls" (json-null)))
+            (begin
+              (let edge (copy-map call))
+              (let old (atom (map-get-or edge "target" (json-null))))
+              (let target (map-get-or aliases old (json-null)))
+              (assign-root calls (list-push calls (json-object (map-put edge "target" target))))
+              (unit)))
+          (json-object (map-put (map-put row "name" id) "calls" (json-array calls)))))))))
+
+(def phase-kinds () ((phase Json)) Json
+  (json-array (list-map (items phase)
+    (lambda ((entry Json)) Json (map-get-or (copy-map entry) "kind" (json-null))))))
+
+(def compare-origins () ((source String) (public String) (phases String)) (Result Unit)
+  (begin
+    (let-ok raw (risp-output (list String (risp-path) "origins" "-")
+      (string-concat source "") "native origins failed"))
+    (let-ok reference (json-parse raw))
+    (let-ok native (from-checked (json-as-array reference) "missing native origins"))
+    (let-ok result (cmtt-stage-source source 1000))
+    (let data (copy-map result))
+    (let defs (items (map-get-or data "residual" (json-null))))
+    (let-ok count (expect (lex-equal (list-len native) (list-len defs)) "wrong residual length"))
+    (let expected (rename-private native defs))
+    (let actual (map-get-or data "origins" (json-null)))
+    (let message (string-join (list String "expected" (json-stringify expected)
+      "got" (json-stringify actual)) " "))
+    (let-ok origins (expect (same-node expected actual) message))
+    (let names (render (map-get-or data "public" (json-null))))
+    (let-ok exports (expect (string-equal names public) names))
+    (let history (items (map-get-or data "phaseOrigins" (json-null))))
+    (let kinds (render (json-array (list-map history (fn-val phase-kinds)))))
+    (expect (string-equal kinds phases) kinds)))
+
+;; The unused lift appears only in the recorded phase. Two identical calls
+;; share a target but occupy distinct sites after a multibyte string.
+(def test-shared-and-dropped-packages () () (Result Unit)
+  (compare-origins (string-join (list String
+    "; byte offsets include this prefix"
+    "(staged 1"
+    "(base (def __cm-package-0 () () String \"雪 ; (\\\"λ\\\")\"))"
+    "(emit answer () U32"
+    "(glet dead (Code () U32) (lift U32 777)"
+    "(glet k (Code () U32) (lift U32 21)"
+    "(code () U32 (add (splice () U32 k) (splice () U32 k))))))"
+    "(emit data () Datum (code () Datum (quote ((splice () U32 k))))))") "\n")
+    "(__cm-package-0 answer data)" "((lift lift template template))"))
+
+;; The first phase creates a lift and a generator. At the next boundary
+;; one splice supplies an actual to another splice.
+(def test-nested-escapes () () (Result Unit)
+  (compare-origins (string-join (list String
+    "(staged 2 (base)"
+    "(emit answer () U32"
+    "(glet delta (Code () U32) (lift U32 20)"
+    "(code () (Code () U32)"
+    "(glet k (Code () U32) (lift U32 (add 1 (splice () U32 delta)))"
+    "(code () U32"
+    "(splice (U32) U32 (code ((x U32)) U32 (add x x)) (splice () U32 k))))))))") "\n")
+    "(answer)" "((lift template) (lift template template))"))
+
+;; Both branches have identical syntax. Only the second one ran.
+(def test-identical-branches () () (Result Unit)
+  (compare-origins (string-join (list String
+    "(staged 1 (base)"
+    "(emit answer () U32 (if #f"
+    "(code () U32 (splice () U32 (lift U32 42)))"
+    "(code () U32 (splice () U32 (lift U32 42))))))") "\n")
+    "(answer)" "((lift template))"))
+
+;; The generator is invoked twice at different sites. Both values arise
+;; from the same lift, and the final calls point to distinct definitions.
+(def test-generator-as-producer () () (Result Unit)
+  (compare-origins (string-join (list String
+    "(staged 2 (base) (emit answer () U32"
+    "(glet mk (Code (U32) (Code () U32))"
+    "(code ((x U32)) (Code () U32) (lift U32 (add x 1)))"
+    "(code () (Code () U32)"
+    "(code () U32 (add"
+    "(splice () U32 (splice (U32) (Code () U32) mk 19))"
+    "(splice () U32 (splice (U32) (Code () U32) mk 21))))))))") "\n")
+    "(answer)" "((template template) (lift lift template))"))
+
+;; The same source span creates three distinct helpers, each calling the
+;; preceding package. The wrapper's call covers the whole fold.
+(def test-repeated-template () () (Result Unit)
+  (compare-origins (string-join (list String
+    "(staged 1 (base)"
+    "(emit answer () U32"
+    "(fold-u32 3 (k (Code () U32) (lift U32 39))"
+    "(code () U32 (add 1 (splice () U32 k))))))") "\n")
+    "(answer)" "((lift template template template))"))
+
+;; Empty parameter lists and nested lists have no operator. Only the
+;; splice in the lambda body contributes a private call.
+(def test-splice-under-lambda () () (Result Unit)
+  (compare-origins (string-join (list String
+    "(staged 1 (base)"
+    "(emit answer () U32 (code () U32"
+    "(invoke (lambda ((x U32)) U32 (add x (splice () U32 (lift U32 2))))"
+    "(invoke (lambda () U32 40))))))") "\n")
+    "(answer)" "((lift template))"))
