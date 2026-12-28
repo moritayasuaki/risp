@@ -1,0 +1,51 @@
+;; A token retains its source spelling. Lists are JSON arrays.
+(import "../../bootstrap/reader.risp" lex-valid-atom)
+(import "std/test" expect)
+(export atom items copy-map head tail render join-args same-node validate-tree)
+
+(def atom () ((node Json)) String
+  (begin (let text (json-as-string node)) (field text 1)))
+
+(def items () ((node Json)) (List Json)
+  (begin (let array (json-as-array node)) (field array 1)))
+
+(def copy-map () ((obj Json)) (Map Json)
+  (begin (let fields (json-as-object obj)) (field fields 1)))
+
+(def head () ((node Json)) String
+  (begin (let fields (items node)) (atom (list-get-or fields 0 (json-null)))))
+
+(def tail () ((node Json)) (List Json)
+  (begin
+    (let-mut first #t)
+    (let-mut result (list Json))
+    (for-each child (items node)
+      (if first (begin (assign-root first #f) (unit))
+        (begin (assign-root result (list-push result child)) (unit))))
+    result))
+
+(def render () ((node Json)) String
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let fields (items node))
+      (string-join (list String "(" (string-join (list-map fields (fn-val render)) " ") ")") ""))
+    (atom node)))
+
+(def join-args () ((left (List Json)) (right (List Json))) (List Json)
+  (list-fold right left (lambda ((xs (List Json)) (x Json)) (List Json) (list-push xs x))))
+
+;; Canonical JSON is injective on these arrays and string atoms.
+(def same-node () ((a Json) (b Json)) Bool
+  (string-equal (json-stringify a) (json-stringify b)))
+
+;; Hand-built trees must obey the same atom boundary as quoted Datum.
+;; Otherwise an atom containing whitespace or delimiters could change
+;; the signature when it reaches the native checker.
+(def validate-tree () ((node Json)) (Result Unit)
+  (if (string-equal (json-kind node) "array")
+    (list-fold (items node) (ok (unit))
+      (lambda ((prior (Result Unit)) (child Json)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (validate-tree child))))
+    (expect (lex-valid-atom (atom node)) "invalid syntax atom")))

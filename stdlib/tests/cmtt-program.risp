@@ -1,0 +1,190 @@
+;; Whole programs are checked before any image is returned. Inline LF
+;; blocks share a signature and can refer to the public executable.
+(import "../cmtt.risp" cmtt-prepare cmtt-prepare-bounded cmtt-prepare-report)
+(import "../cmtt/reader.risp" core-read-spans)
+(import "../cmtt/syntax.risp" atom copy-map items render same-node)
+(import "../cmtt/binary.risp" risp-path risp-output)
+(import "std/test" expect)
+
+(def staged-inc () () String
+  "(staged 1 (base) (emit inc (U32) U32 (code ((x U32)) U32 (add x 1))))")
+
+(def proof () () String
+  "(lf (theorem solved (Returns (core inc) 41 42) (by-run inc 41 4)))")
+
+(def value () ((data Json) (key String)) Json
+  (map-get-or (copy-map data) key (json-null)))
+
+(def rejected () ((source String) (budget U32) (kind String) (code String)) (Result Json)
+  (begin
+    (let report (copy-map (cmtt-prepare-report source budget)))
+    (let detail (json-stringify (json-object report)))
+    (let-ok failed (expect (same-node (map-get-or report "ok" (json-null)) (json-bool #f))
+      (string-concat detail "")))
+    (let-ok classed (expect (string-equal (atom (map-get-or report "class" (json-null))) kind)
+      (string-concat detail "")))
+    (let-ok coded (expect (string-equal (atom (map-get-or report "code" (json-null))) code)
+      (string-concat detail "")))
+    (let-ok described (expect (if (string-equal (atom (map-get-or report "message" (json-null))) "") #f #t)
+      (string-concat detail "")))
+    (let-ok atomic (expect (if (map-has report "program") #f #t) detail))
+    (ok (json-object report))))
+
+(def test-program-ordinary-and-proof-only () () (Result Unit)
+  (begin
+    (let source (string-concat (proof) "\n(def inc () ((x U32)) U32 (add x 1))"))
+    (let-ok image (cmtt-prepare-bounded source 0))
+    (let data (copy-map image))
+    (let-ok public (expect (string-equal (render (map-get-or data "public" (json-null))) "(inc)") "missing inc"))
+    (let-ok forms (expect (string-equal (render (map-get-or data "forms" (json-null)))
+      "((def inc () ((x U32)) U32 (add x 1)))") "proof leaked into executable"))
+    (let-ok only (cmtt-prepare "(lf (family Prop type) (rule t Prop)) (lf (theorem p Prop t))"))
+    (let-ok empty (expect (same-node (value only "residual") (json-array (list Json))) "unexpected executable"))
+    (let-ok bad (rejected "(lf (family Prop type)) (lf (theorem p Prop t))" 0 "FrontError" "risp.front"))
+    (ok (unit))))
+
+(def test-program-interleaved-proofs () () (Result Unit)
+  (begin
+    ;; A private-looking LF rule name is legal in its own namespace.
+    (let source (string-join (list String "(lf (family Prop type) (rule __cm-package-0 Prop))"
+      (staged-inc) (proof) "(lf (theorem p Prop __cm-package-0))") "\n"))
+    (let-ok original (core-read-spans (string-concat source "")))
+    (let report (copy-map (cmtt-prepare-report source 100)))
+    (let-ok success (expect (same-node (map-get-or report "ok" (json-null)) (json-bool #t))
+      (json-stringify (json-object report))))
+    (let data (copy-map (map-get-or report "program" (json-null))))
+    (let trees (field original 0))
+    (let sites (field original 1))
+    (let indices (list U32 0 2 3))
+    (let blocks (list-map indices (lambda ((i U32)) Json (list-get-or trees i (json-null)))))
+    (let spans (list-map indices (lambda ((i U32)) Json (list-get-or sites i (json-null)))))
+    (let-ok proofs (expect (same-node (map-get-or data "proofs" (json-null)) (json-array blocks)) "LF order"))
+    (let-ok locations (expect (same-node (map-get-or data "proofSpans" (json-null)) (json-array spans)) "LF spans"))
+    (let-ok exports (expect (string-equal (render (map-get-or data "public" (json-null))) "(inc)") "private export"))
+    (let signatures (copy-map (map-get-or data "signatures" (json-null))))
+    (let-ok keys (expect (string-equal (string-join (map-keys signatures) " ") "inc") "private signature"))
+    (let inc (map-get-or signatures "inc" (json-null)))
+    (let-ok result (expect (string-equal (atom (value inc "result")) "U32") "wrong public type"))
+    (expect (string-equal (render (list-get-or (items (map-get-or data "forms" (json-null))) 2 (json-null)))
+      "(export inc)") "lost visibility boundary")))
+
+;; The public wrapper matters to by-run. Three steps would suffice for
+;; the private template, while the public entry requires four.
+(def test-program-lf-visibility-and-height () () (Result Unit)
+  (begin
+    (let-ok contextual (cmtt-prepare (string-concat
+      "(contextual (emit inc (box ((x U32)) U32 (add x 1))))\n" (proof))))
+    (let-ok hidden (rejected (string-concat (staged-inc)
+      "\n(lf (theorem leaked (Returns (core __cm-package-0) 41 42) (by-run __cm-package-0 41 4)))")
+      100 "FrontError" "risp.front"))
+    (let-ok short (rejected (string-concat (staged-inc)
+      "\n(lf (theorem solved (Returns (core inc) 41 42) (by-run inc 41 3)))")
+      100 "StaticError" "risp.static"))
+    (ok (unit))))
+
+;; Native check --json counts offsets in UTF-8 bytes and columns in
+;; characters. Replaying a rendered residual must not shift this site.
+(def test-program-proof-diagnostic () () (Result Unit)
+  (begin
+    (let source (string-concat
+      "(staged 1 (base (def text () () String \"雪\")) (emit inc (U32) U32 (code ((x U32)) U32 (add x 1)))) "
+      "(lf (theorem solved (Returns (core inc) 41 43) (by-run inc 41 4)))"))
+    (let-ok error (rejected source 100 "StaticError" "risp.static"))
+    (let data (copy-map error))
+    (let-ok phase (expect (string-equal (atom (map-get-or data "phase" (json-null))) "proof") "proof phase"))
+    (let pos (json-array (list Json (map-get-or data "offset" (json-null))
+      (map-get-or data "line" (json-null)) (map-get-or data "column" (json-null)))))
+    (expect (string-equal (json-stringify pos) "[147,1,146]") (json-stringify (json-object data)))))
+
+(def test-program-diagnostic-order () () (Result Unit)
+  (begin
+    (let-ok read (rejected "(" 0 "ReadError" "risp.read"))
+    (let-ok mixed (rejected (string-concat (staged-inc) "\n(def x () () U32 1)") 0 "FrontError" "risp.front"))
+    (let-ok depth (rejected "(staged 129 (base) (emit bad () U32 (lift U32 1)))" 0 "Limit" "risp.limit"))
+    (let-ok dead (rejected
+      "(staged 1 (base) (emit bad () U32 (if #t (lift U32 42) (code () U32 #f))))"
+      0 "StaticError" "risp.static"))
+    (let-ok location (expect (string-equal (json-stringify (value dead "offset")) "68")
+      "lost the source site of a discarded template"))
+    (let-ok limit (rejected (string-concat (staged-inc) "\n(lf (theorem p Prop t))") 0 "Limit" "risp.limit"))
+    (let-ok phase (expect (string-equal (atom (value limit "phase")) "build") "build phase"))
+    (match-result (cmtt-prepare-bounded (staged-inc) 0)
+      (ok _ (err Unit "prepared a program past the generator limit"))
+      (err _ (ok (unit))))))
+
+;; Only the differential test passes a staged envelope to native check.
+(def compare-rejection () ((source String)) (Result Unit)
+  (begin
+    (let-ok child (try-pipeline-bytes (list (List String) (list String (risp-path) "check" "--json" "-"))
+      (bytes-from-utf8 (string-concat source ""))))
+    (let-ok text (bytes-to-utf8 (field child 1)))
+    (let-ok expected (json-parse text))
+    (let native (copy-map expected))
+    (let result (copy-map (cmtt-prepare-report source 1000000)))
+    (let-ok failed (expect (same-node (map-get-or native "ok" (json-null)) (json-bool #f)) "bad reference"))
+    (list-fold (list String "version" "ok" "code" "class" "file" "offset" "line" "column") (ok (unit))
+      (lambda ((prior (Result Unit)) (key String)) (Result Unit)
+        (begin
+          (let-ok valid prior)
+          (let a (map-get-or native key (json-null)))
+          (let b (map-get-or result key (json-null)))
+          (expect (same-node a b) (string-join (list String key
+            (json-stringify (json-object native)) (json-stringify (json-object result))) " ")))))))
+
+(def test-native-diagnostics () () (Result Unit)
+  (begin
+    (let-ok read (compare-rejection "(lf)\n  ( (foo"))
+    (let-ok invalid (compare-rejection "(def x () () U32 #f)"))
+    (let-ok stage (compare-rejection "(lf)\n(staged 1 (base) (emit x () U32 (lift U32 #f)))"))
+    ;; Resolve the dead branch before reporting the earlier type mismatch.
+    (let-ok name (compare-rejection "(staged 1 (base) (emit x () U32 (if 1 (lift U32 2) missing)))"))
+    (let-ok core (compare-rejection
+      "(staged 1 (base) (emit x () U32 (lift Bool #t)) (emit y () U32 (code () U32 missing)))"))
+    (let-ok proof-site (compare-rejection (string-concat (staged-inc)
+      "\n(lf (theorem fail (Returns (core inc) 41 42) (by-run inc 41 3)))")))
+    (let-ok depth (compare-rejection "(staged 129 (base) (emit x () U32 (lift U32 1)))"))
+    (compare-rejection "(staged 1 (base) (emit x () U32 (lift U32 (fold-u32 1000000 (n U32 0) n))))")))
+
+(def test-repository-programs () () (Result Unit)
+  (begin
+    (let-ok source (try-read-file "examples/generated-inc.risp"))
+    (let-ok program (cmtt-prepare source))
+    (let forms (items (value program "forms")))
+    (let code (string-join (list-map forms (fn-val render)) "\n"))
+    (let-ok output (risp-output (list String (risp-path) "run" "-" "inc" "(word 41)") code
+      "failed to run the prepared residual"))
+    (let-ok answer (expect (string-equal (string-trim output) "(word 42)") output))
+    (let-ok by-run (try-read-file "lf/return-proof.risp"))
+    (let-ok ordinary (cmtt-prepare by-run))
+    (let-ok by-affine (try-read-file "lf/word-property.risp"))
+    (let-ok affine (cmtt-prepare by-affine))
+    (ok (unit))))
+
+(def test-program-public-functions () () (Result Unit)
+  (begin
+    (let-ok linked (cmtt-prepare (string-join (list String
+      "(def private () () U32 41)" "(def visible () () U32 (add (private) 1))" "(export visible)") "\n")))
+    (let-ok hidden (expect (string-equal (render (value linked "public")) "(visible)") "lost explicit export"))
+    (let-ok staged (cmtt-prepare (string-join (list String
+      "; (lf (not a proof))"
+      "(contextual (phases 2) (base (effect Service (fetch () U32)) (def one () () U32 1))"
+      "(emit inc (U32) U32 (box () (Code (U32) U32) (box ((x U32)) U32 (add x (one))))))"
+      "(lf (theorem ok-inc (Returns (core inc) 41 42) (by-run inc 41 32)))") "\n")))
+    (let data (copy-map staged))
+    (let-ok functions (expect (string-equal (render (map-get-or data "public" (json-null))) "(one inc)")
+      "expected only base functions and exports"))
+    (let-ok trace (expect (string-equal (format-u32 (list-len (items (map-get-or data "phases" (json-null))))) "2")
+      "lost the phase history"))
+    (let signatures (copy-map (map-get-or data "signatures" (json-null))))
+    (expect (string-equal (string-join (map-keys signatures) " ") "inc one") "wrong public map")))
+
+;; b is the second positional argument after lowering, but the first
+;; written substitution. The diagnostic should point at #t itself.
+(def test-named-argument-diagnostic () () (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(contextual (phases 1) (base) (emit answer () U32 (box () U32"
+      "(clo ((a U32) (b U32)) U32 (box ((x U32) (y U32)) U32 (add x y))"
+      "((b #t) (a 1))))))") " "))
+    (let-ok issue (rejected source 0 "StaticError" "risp.static"))
+    (expect (string-equal (json-stringify (value issue "offset")) "131") "lost named argument site")))

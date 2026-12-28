@@ -1,7 +1,7 @@
 ;; Probe the same boundary used by constructors and stage-rw. An ordinary
 ;; import is available to runtime boxes, including dead ones during checking.
-(import "../staged/executable.risp" cmtt-link)
-(import "../staged/datum.risp" read-program)
+(import "../../../stdlib/cmtt.risp" cmtt-link)
+(import "../../../stdlib/cmtt/datum.risp" read-program)
 (import "../staged/code.risp" string-expr)
 (import "../binary.risp" risp-output risp-path)
 (import "../stage.risp" stage-definitions)

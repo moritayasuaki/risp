@@ -1,0 +1,38 @@
+;; A reader span is [start, end, children]. Only the two byte offsets
+;; travel with a generator. Never retain a subtree for every fold step.
+(import "syntax.risp" items copy-map)
+(export child located token relocate plain offsets project-site)
+
+(def child () ((span Json) (index U32)) Json
+  (list-get-or (items (list-get-or (items span) 2 (json-null))) index (json-null)))
+
+(def project-site () ((span Json) (fields (List Json))) Json
+  (begin
+    (let row (items span))
+    (json-array (list Json (list-get-or row 0 (json-null)) (list-get-or row 1 (json-null))
+      (json-array fields)))))
+
+(def offsets () ((span Json)) (Map Json)
+  (begin
+    (let row (items span))
+    (let start (map-put (map-empty Json) "start" (list-get-or row 0 (json-null))))
+    (map-put start "end" (list-get-or row 1 (json-null)))))
+
+;; Operators are annotated after checking. Input trees can never supply
+;; these objects. Their ordinary spelling is restored before linking.
+(def located () ((value Json) (span Json)) Json
+  (json-object (map-put (offsets span) "token" value)))
+
+(def token () ((op Json)) Json
+  (if (string-equal (json-kind op) "object")
+    (map-get-or (copy-map op) "token" (json-null)) op))
+
+;; A slot call inherits the site of the escape, even across phases.
+(def relocate () ((op Json) (value Json)) Json
+  (if (string-equal (json-kind op) "object")
+    (json-object (map-put (copy-map op) "token" value)) value))
+
+(def plain () ((tree Json)) Json
+  (if (string-equal (json-kind tree) "array")
+    (json-array (list-map (items tree) (fn-val plain)))
+    (token tree)))

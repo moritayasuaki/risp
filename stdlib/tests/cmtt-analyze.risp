@@ -1,0 +1,46 @@
+(import "../cmtt/analyze.risp" analyze-source)
+(import "../cmtt/syntax.risp" render)
+(import "std/test" expect)
+
+(def names () ((source String) (expected String)) (Result Unit)
+  (begin
+    (let-ok public (analyze-source source))
+    (let actual (render (json-array public)))
+    (expect (string-equal actual expected)
+      (string-join (list String "expected" expected "got" actual) " "))))
+
+(def rejected () ((source String) (prefix String)) (Result Unit)
+  (match-result (analyze-source source)
+    (ok _ (err Unit "invalid module passed analysis"))
+    (err why (expect (string-equal (list-get-or (string-split why prefix) 0 "") "") why))))
+
+(def test-analysis-static-only () () (Result Unit)
+  (begin
+    ;; This step cannot fit in the default build budget. Neither it nor
+    ;; the bad proof may run during a request for just the interface.
+    (let-ok staged (names (string-join (list String
+      "(lf (theorem broken Word missing))"
+      "(staged 1 (base (effect Service (fetch () U32)) (def base-value () () U32 42))"
+      "(emit slow () U32 (lift U32 (fold-u32 4294967295 (n U32 0) n)))"
+      "(emit second () U32 (code () U32 (base-value))))") "\n") "(base-value slow second)"))
+    (let-ok compact (names "(contextual (emit answer (box () U32 42)))" "(answer)"))
+    (names "(contextual (phases 1) (base) (emit answer () U32 (box () U32 42))) (lf bad)" "(answer)")))
+
+(def test-analysis-ordinary () () (Result Unit)
+  (begin
+    (let-ok proof (names "(lf (rule forged Word))" "()"))
+    (let-ok bare (names "(def a () () U32 1) (lf bad) (def b () () U32 (a))" "(a b)"))
+    (let-ok hidden (names "(def a () () U32 1) (def b () () U32 (a)) (export b)" "(b)"))
+    (let-ok linked (names "(import \"std/test\" expect) (def user () () U32 1)" "(user)"))
+    (rejected "(def b () () U32 1) (export b) (lf bad)" "FrontError ")))
+
+(def test-analysis-checks-whole-module () () (Result Unit)
+  (begin
+    (let-ok parse (rejected "(lf" "ReadError at byte 0"))
+    (let-ok mixed (rejected "(def x () () U32 1) (staged 1 (base) (emit y () U32 (lift U32 2)))" "FrontError "))
+    (let-ok bad (rejected "(lf bad) (def a () () U32 #f)" "StaticError at byte 26"))
+    (let-ok dead (rejected "(staged 1 (base) (emit bad () U32 (if #t (lift U32 42) (code () U32 #f))))"
+      "StaticError at byte 68"))
+    (let-ok missing (rejected "(contextual (phases 1) (base) (emit bad () U32 (if #t (lift U32 42) missing)))"
+      "FrontError "))
+    (rejected "(staged 129 (base) (emit bad () U32 (lift U32 42)))" "Limit ")))

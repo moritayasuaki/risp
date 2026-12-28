@@ -1,0 +1,117 @@
+;; Shared source input for the Risp CLI and compiler. Preserve every byte of a
+;; buffer, including CRLF, final newlines and multibyte characters.
+(import "../../bootstrap/reader.risp" lex-equal lex-text)
+(import "executable.risp" normalize)
+(import "restricted.risp" restricted-report)
+(import "analyze.risp" analyze-with)
+(import "syntax.risp" atom items head copy-map render)
+(import "direct.risp" check-linked-file)
+(import "phase-core.risp" host-forms)
+(import "prepare.risp" prepare-with host-program mask-spans)
+(import "diagnostics.risp" problem during diagnostic issue-text)
+(export load-source read-source named-report prepare-input analyze-input has-import module-text)
+
+(def stdin () ((acc Bytes)) (Result Bytes)
+  (begin
+    (let-ok chunk (try-read-stdin-bytes 65536))
+    (if (i64-equal (bytes-len chunk) +0) (ok acc)
+      (stdin (bytes-concat acc chunk)))))
+
+(def mask-shebang () ((source String)) String
+  (if (string-contains source "#!")
+    (begin
+      (let parts (string-split (string-concat source "") "#!"))
+      (if (string-equal (list-get-or parts 0 "") "")
+        (begin
+          (let-mut mask #t)
+          (let-mut out (list U32))
+          (for-each b (bytes-to-list (bytes-from-utf8 source))
+            (begin
+              (assign-root mask (if (lex-equal b 10) #f mask))
+              (assign-root out (list-push out (if mask 32 b)))
+              (unit)))
+          (lex-text out))
+        source))
+    source))
+
+;; bytes-to-utf8 reports the start of the invalid sequence. Reuse the
+;; valid prefix to count original lines and Unicode columns. Fall back
+;; to the beginning if the host supplies no usable byte position.
+(def bad-encoding () ((raw Bytes) (message String)) Json
+  (begin
+    (let suffix (list-get-or (string-split message "from index ") 1 "0"))
+    (let parsed (parse-u32 suffix))
+    (let len (field parsed 1))
+    (let prefix (match-result (from-tagged (bytes-slice raw +0 (u32-to-i64 len)))
+      (ok bytes (match-result (from-tagged (bytes-to-utf8 bytes)) (ok text text) (err _ "")))
+      (err _ "")))
+    (let offset (if (string-equal prefix "") 0 len))
+    (diagnostic prefix (during "read" (problem "ReadError" "source must be valid UTF-8" offset)))))
+
+(def decode () ((raw Bytes)) (Pair String Json)
+  (match-result (from-tagged (bytes-slice raw +0 (bytes-len raw)))
+    (ok copy (match-result (from-tagged (bytes-to-utf8 copy))
+      (ok text (pair (mask-shebang text) (json-null)))
+      (err why (pair "" (bad-encoding raw why)))))
+    (err why (pair "" (diagnostic "" (during "read" (problem "HostError" why 0)))))))
+
+(def load-source () ((file String)) (Pair String Json)
+  (match-result (if (string-equal file "-") (stdin (bytes-from-utf8 ""))
+      (from-tagged (try-read-file-bytes file)))
+    (ok bytes (decode bytes))
+    (err why (pair "" (diagnostic "" (during "read" (problem "HostError" why 0)))))))
+
+(def read-source () ((file String)) (Result String)
+  (begin
+    (let input (load-source file))
+    (let issue (field input 1))
+    (if (string-equal (json-kind issue) "null") (ok (field input 0))
+      (err String (issue-text issue)))))
+
+(def has-import () ((forms (List Json))) Bool
+  (list-fold forms #f (lambda ((found Bool) (form Json)) Bool
+    (if found #t (string-equal (head form) "import")))))
+
+;; Only ungenerated modules with real imports need the file's directory.
+;; Preserve the native loader's symlink, package and nested import rules.
+(def named-module () ((file String) (forms (List Json))) Bool
+  (if (string-equal file "-") #f (has-import forms)))
+
+;; This adapter is for saved files. A caller with an unsaved buffer
+;; must never get a verdict about the on-disk version in its place.
+(def check-saved () ((file String) (source String)) Json
+  (match-result (read-source (string-concat file ""))
+    (ok saved (if (string-equal source saved) (check-linked-file file)
+      (problem "HostError" "linked source differs from the saved file" 0)))
+    (err why (problem "HostError" why 0))))
+
+(def analyze-input () ((file String) (source String)) (Result (List Json))
+  (analyze-with (string-concat source "") (lambda ((forms (List Json)) (span Json)) Json
+    (if (named-module (string-concat file "") (items (json-array forms)))
+      (check-saved (string-concat file "") (string-concat source "")) (host-forms forms span)))))
+
+(def prepare-input () ((file String) (source String) (budget U32) (local Bool)) Json
+  (if local (restricted-report source budget)
+    (prepare-with source budget (fn-val normalize) (fn-val host-forms)
+      (lambda ((text String) (image Json) (generated Bool)) Json
+        (begin
+          (let data (copy-map image))
+          (let linked (if generated #f (named-module (string-concat file "")
+            (items (map-get-or data "forms" (json-null))))))
+          (if linked (check-saved (string-concat file "") text)
+            (host-program text (json-object data) generated)))))))
+
+;; Leave diagnostics in an imported file attached to that file.
+(def named-report () ((file String) (report Json)) Json
+  (begin
+    (let data (copy-map report))
+    (let name (atom (map-get-or data "file" (json-null))))
+    (if (if (string-equal file "-") #f (string-equal name "<stdin>"))
+      (json-object (map-put data "file" (json-string file))) (json-object data))))
+
+(def module-text () ((source String) (program Json)) String
+  (begin
+    (let data (copy-map program))
+    (if (map-has data "staged")
+      (string-join (list-map (items (map-get-or data "forms" (json-null))) (fn-val render)) "\n")
+      (mask-spans source (items (map-get-or data "proofSpans" (json-null)))))))

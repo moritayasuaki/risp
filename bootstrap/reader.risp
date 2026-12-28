@@ -142,8 +142,23 @@
       raw)))
 
 (def lex-tokens () ((source String) (file String)) (Result (List String))
+  (lex-scan source file #t))
+
+;; The full language reader also uses this scanner. It checks bare atoms
+;; itself since floating point primitives are outside the bootstrap subset.
+;; Strings, comments and token boundaries are identical in both readers.
+(def lex-scan () ((source String) (file String) (bootstrap-atoms Bool)) (Result (List String))
+  (begin
+    (let-ok scanned (lex-scan-sites source file bootstrap-atoms #f))
+    (ok (field scanned 0))))
+
+;; Record half-open UTF-8 byte ranges at token emission when requested.
+;; Both parentheses get their own entry. Skip the table for ordinary reads.
+(def lex-scan-sites () ((source String) (file String) (bootstrap-atoms Bool) (record Bool))
+    (Result (Pair (List String) (List (Pair U32 U32))))
   (begin
     (let-mut tokens (list String))
+    (let-mut sites (list (Pair U32 U32)))
     (let-mut word (list U32))
     (let-mut quoted #f)
     (let-mut escaped #f)
@@ -174,7 +189,8 @@
                   (let raw (lex-text word))
                   (assign-root word (list U32))
                   (drop (if (lex-valid-string (string-concat raw ""))
-                    (begin (assign-root tokens (list-push tokens raw)) (unit))
+                    (begin (assign-root tokens (list-push tokens raw))
+                      (if record (begin (assign-root sites (list-push sites (pair start (add offset 1)))) (unit)) (unit)))
                     (begin (assign-root error (lex-error "invalid string literal" start)) (unit))))
                   (assign-root quoted #f) (unit))
                 (unit)))))
@@ -184,10 +200,13 @@
                   (begin
                     (let raw (lex-text word))
                     (assign-root word (list U32))
-                    (if (lex-valid-atom (string-concat raw ""))
+                    (if (if bootstrap-atoms (lex-valid-atom (string-concat raw "")) #t)
                       (begin (assign-root tokens (list-push tokens
-                        (lex-located raw (string-concat file "") open-offset open-line open-column))) (unit))
+                        (lex-located raw (string-concat file "") open-offset open-line open-column)))
+                        (if record (begin (assign-root sites (list-push sites (pair start offset))) (unit)) (unit)))
                       (begin (assign-root error (lex-error "invalid atom" start)) (unit))))))
+                (drop (if (if record (lex-between b 40 41) #f)
+                  (begin (assign-root sites (list-push sites (pair offset (add offset 1)))) (unit)) (unit)))
                 (if (lex-equal b 40) (begin (assign-root tokens (list-push tokens "("))
                   (assign-root open-offset offset) (assign-root open-line line)
                   (assign-root open-column column) (unit))
@@ -207,8 +226,9 @@
             (begin (assign-root column (add column 1)) (unit)))))
         (assign-root offset (add offset 1)) (unit)))
     (if (string-equal error "")
-      (if quoted (err (List String) (lex-error "unclosed string" start)) (ok tokens))
-      (err (List String) error))))
+      (if quoted (err (Pair (List String) (List (Pair U32 U32))) (lex-error "unclosed string" start))
+        (ok (pair tokens sites)))
+      (err (Pair (List String) (List (Pair U32 U32))) error))))
 
 (def boot-read () ((source String)) (Result (List Json))
   (boot-read-located source ""))
@@ -216,6 +236,11 @@
 (def boot-read-located () ((source String) (file String)) (Result (List Json))
   (begin
     (let-ok tokens (lex-tokens source file))
+    (lex-trees tokens)))
+
+;; Group already validated source tokens using the kernel's depth limit.
+(def lex-trees () ((tokens (List String))) (Result (List Json))
+  (begin
     (let-mut depth 0)
     (let-mut parents (map-empty (List Json)))
     (let-mut children (list Json))

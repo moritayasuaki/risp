@@ -1,0 +1,65 @@
+;; Runtime commands receive only a checked ordinary module. Keep the
+;; explicit exports around private packages, including for replay by a
+;; different process. Never reconstruct an argv by splitting shell text.
+(import "std/os" with-temp-file)
+(import "../stdlib/cmtt/binary.risp" risp-path risp-output)
+(import "../stdlib/cmtt/syntax.risp" items copy-map render join-args)
+(import "../stdlib/cmtt/source.risp" has-import module-text)
+(export runtime-command execute residual)
+
+(def runtime-command () ((op String)) Bool
+  (list-fold (list String "run" "trace" "emit" "emit-script" "effects" "metadata" "flow-graphs"
+      "certificate" "control-certificate" "prove" "restricted")
+    #f (lambda ((found Bool) (name String)) Bool (if found #t (string-equal op name)))))
+
+;; A portable residual of a file with imports needs the host linker.
+;; Its flattened output lacks the entry module's export filter.
+(def residual () ((file String) (source String) (program Json)) (Result String)
+  (begin
+    (let image (copy-map program))
+    (if (has-import (items (map-get-or image "forms" (json-null))))
+      (begin
+        (let input (if (string-equal file "-") source ""))
+        (let-ok linked (risp-output (list String (risp-path) "residual" file) input "cannot link imports"))
+        (let names (items (map-get-or image "public" (json-null))))
+        (let exports (render (json-array (join-args (list Json (json-string "export")) names))))
+        (ok (string-join (list String linked exports) "\n")))
+      (ok (module-text source (json-object image))))))
+
+(def command () ((op String) (path String) (args (List String)) (json Bool)) (List String)
+  (begin
+    (let start (list String (risp-path) op))
+    (let prefix (if json (list-push start "--json") start))
+    (list-fold args (list-push prefix path)
+      (lambda ((out (List String)) (arg String)) (List String) (list-push out arg)))))
+
+(def child () ((argv (List String))) (Result U32)
+  (begin
+    (let-ok statuses (try-run-pipeline (list (List String) argv) "" ""))
+    (ok (list-get-or statuses 0 1))))
+
+;; When stdin was the module, its relative imports are rooted at cwd.
+;; Named files keep their own import root and leave stdin for the program.
+(def linked () ((op String) (file String) (args (List String)) (json Bool) (source String)) (Result U32)
+  (if (string-equal file "-")
+    (if (string-equal op "prove")
+      (err U32 "prove needs a named program for relative imports")
+      (begin
+        (let argv (command op file args json))
+        (let-ok output (try-pipeline-bytes (list (List String) argv) (bytes-from-utf8 source)))
+        (write-stdout-bytes (field output 1))
+        (ok (list-get-or (field output 0) 0 1))))
+    (child (command op file args json))))
+
+(def execute () ((op String) (file String) (args (List String)) (json Bool)
+    (source String) (program Json)) (Result U32)
+  (begin
+    (let data (copy-map program))
+    (let forms (items (map-get-or data "forms" (json-null))))
+    (if (has-import forms)
+      (linked op file args json source)
+      ((inst with-temp-file U32) (lambda ((path String)) (Result U32)
+        (begin
+          (let text (module-text source (json-object data)))
+          (let-ok saved (try-write-file (string-concat path "") text))
+          (child (command op path args json))))))))

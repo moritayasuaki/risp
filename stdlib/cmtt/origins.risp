@@ -1,0 +1,143 @@
+;; Origins describe generated calls, in preorder, with one entry per
+;; occurrence. Private targets use the very same fresh names as the linker.
+(import "../../bootstrap/reader.risp" lex-sub)
+(import "locations.risp" child offsets token)
+(import "syntax.risp" items atom head tail copy-map)
+(import "annotate.risp" compact-module)
+(import "names.risp" realize)
+(import "phase-core.risp" after-fields)
+(import "phase-eval.risp" package-name)
+(export package-origins staging-image)
+
+(def site-range () ((site Json)) (Map Json)
+  (begin
+    (let loc (copy-map site))
+    (let lo (map-get-or loc "start" (json-null)))
+    (let hi (map-get-or loc "end" (json-null)))
+    (map-put (map-put (map-empty Json) "start" lo) "end" hi)))
+
+(def call () ((target Json) (pos (Map Json))) Json
+  (json-object (map-put pos "target" target)))
+
+(def origin () ((name Json) (kind String) (pos (Map Json)) (calls (List Json))) Json
+  (begin
+    (let named (map-put pos "name" name))
+    (let tagged (map-put named "kind" (json-string kind)))
+    (json-object (map-put tagged "calls" (json-array calls)))))
+
+;; Quoted data cannot contain call sites. An escape still under a deeper
+;; quotation becomes a call only when that quotation is constructed.
+(def collect () ((prefix String) (calls (List Json)) (term Json)) (List Json)
+  (if (string-equal (json-kind term) "array")
+    (begin
+      (let xs (items term))
+      (let op (atom (token (list-get-or xs 0 (json-null)))))
+      (if (if (string-equal op "quote") #t (string-equal op "symbol")) calls
+        (begin
+          (let slot (if (string-equal (json-kind (list-get-or xs 0 (json-null))) "object")
+            (string-contains op "@package-") #f))
+          (let next (if slot
+            (begin
+              (let name (realize (string-concat prefix "") (json-string op)))
+              (list-push calls (call name (site-range (list-get-or xs 0 (json-null))))))
+            calls))
+          (list-fold xs next (lambda ((out (List Json)) (part Json)) (List Json)
+            (collect (string-concat prefix "") out part))))))
+    calls))
+
+;; Allocation order is independent of reachability. A helper dropped from
+;; the residual may still be the target of a call in a phase snapshot.
+(def package-origins () ((prefix String) (table (List Json))) (Map Json)
+  (begin
+    (let-mut records (map-empty Json))
+    (for-each package table
+      (begin
+        (let fields (items package))
+        (let label (package-name (map-len records)))
+        (let name (atom (realize (string-concat prefix "") label)))
+        (let op (atom (token (list-get-or fields 3 (json-null)))))
+        (let kind (if (string-equal op "lift") "lift" "template"))
+        (let bounds (site-range (list-get-or fields 3 (json-null))))
+        (let calls (collect (string-concat prefix "") (list Json) (list-get-or fields 2 (json-null))))
+        (let record (origin (json-string (string-concat name "")) kind bounds calls))
+        (assign-root records (map-put records name record))
+        (unit)))
+    records))
+
+(def select-origins () ((records Json) (defs (List Json))) (Result Json)
+  (begin
+    (let-ok out (list-fold defs (ok (list Json))
+      (lambda ((prior (Result (List Json))) (decl Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let name (atom (list-get-or (items decl) 1 (json-null))))
+          (let-ok found (from-checked (json-get records name) "missing staging origin"))
+          (ok (list-push acc found))))))
+    (ok (json-array out))))
+
+(def phase-origins () ((records Json) (phases (List Json))) (Result Json)
+  (begin
+    (let-ok out (list-fold phases (ok (list Json))
+      (lambda ((prior (Result (List Json))) (phase Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let defs (tail (list-get-or (items phase) 2 (json-null))))
+          (let-ok group (select-origins (json-object (copy-map records)) defs))
+          (ok (list-push acc group))))))
+    (ok (json-array out))))
+
+;; The first group of linked forms consists of the original base items.
+;; The final group consists of wrappers, each with one call to its root.
+(def written-origins () ((records (Map Json)) (source Json) (span Json)
+    (base (List Json)) (wrappers (List Json))) (Map Json)
+  (begin
+    (let src (items source))
+    (let loc (items span))
+    (let compact (compact-module (json-array src)))
+    (let-mut all records)
+    (let-mut i 1)
+    (for-each decl base
+      (begin
+        (let name (atom (list-get-or (items decl) 1 (json-null))))
+        (let pos (child (child (json-array loc) 2) i))
+        (let record (origin (json-string (string-concat name "")) "base" (offsets pos) (list Json)))
+        (assign-root all (map-put all name record))
+        (assign-root i (add i 1))
+        (unit)))
+    (assign-root i (if compact (lex-sub (list-len src) 1) 3))
+    (for-each wrapper wrappers
+      (begin
+        (let xs (items wrapper))
+        (let name (atom (list-get-or xs 1 (json-null))))
+        (let target (head (list-get-or xs 5 (json-null))))
+        (let pos (items (child (json-array loc) i)))
+        (let edge (call (json-string target) (offsets (child (json-array pos) (if compact 2 4)))))
+        (let record (origin (json-string (string-concat name "")) "export" (offsets (json-array pos)) (list Json edge)))
+        (assign-root all (map-put all name record))
+        (assign-root i (add i 1))
+        (unit)))
+    all))
+
+(def staging-image () ((source Json) (span Json) (records (Map Json))
+    (base (List Json)) (exports U32) (phases (List Json)) (forms (List Json))) (Result Json)
+  (begin
+    (let last (lex-sub (list-len forms) 1))
+    (let public (tail (list-get-or forms last (json-null))))
+    (let defs (list-filter (items (json-array forms))
+      (lambda ((form Json)) Bool
+        (begin
+          (let op (head form))
+          (if (string-equal op "import") #f (if (string-equal op "export") #f #t))))))
+    (let wrappers (after-fields (items (json-array defs)) (lex-sub (list-len defs) exports)))
+    (let-ok per-phase (phase-origins (json-object records) (items (json-array phases))))
+    (let loc (json-as-array span))
+    (let spans (if (field loc 0) (json-array (field loc 1)) (json-null)))
+    (let input (items source))
+    (let all (written-origins records (json-array input) (json-array (field loc 1)) base wrappers))
+    (let-ok origins (select-origins (json-object all) (items (json-array defs))))
+    (let original (map-put (map-empty Json) "input" (json-array input)))
+    (let data (map-put original "residual" (json-array defs)))
+    (let names (map-put data "public" (json-array public)))
+    (let located (map-put (map-put names "spans" spans) "origins" origins))
+    (let trace (map-put (map-put located "phases" (json-array phases)) "phaseOrigins" per-phase))
+    (ok (json-object (map-put trace "forms" (json-array forms))))))

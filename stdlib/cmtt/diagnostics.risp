@@ -1,0 +1,103 @@
+;; Internally a null diagnostic means success. Keep checker classes and
+;; offsets as data, and compute display coordinates in the original file.
+(import "../../bootstrap/reader.risp" lex-equal lex-between)
+(import "syntax.risp" atom items copy-map)
+(export number index-of start-of problem during front first-error is-front diagnostic prepared program-result
+  check-result describe issue-text)
+
+(def number () ((n U32)) Json
+  (begin (let parsed (json-number (format-u32 n))) (field (field parsed 1) 0)))
+
+(def index-of () ((n Json)) U32
+  (begin (let parsed (parse-u32 (json-stringify n))) (field parsed 1)))
+
+(def start-of () ((span Json)) U32
+  (index-of (list-get-or (items span) 0 (json-null))))
+
+(def problem () ((kind String) (message String) (offset U32)) Json
+  (begin
+    (let info (map-put (map-empty Json) "class" (json-string kind)))
+    (let detail (map-put info "message" (json-string message)))
+    (json-object (map-put detail "offset" (number offset)))))
+
+(def during () ((phase String) (issue Json)) Json
+  (json-object (map-put (copy-map issue) "phase" (json-string phase))))
+
+(def front () ((message String) (span Json)) Json
+  (problem "FrontError" message (start-of span)))
+
+(def is-front () ((issue Json)) Bool
+  (string-equal (atom (map-get-or (copy-map issue) "class" (json-null))) "FrontError"))
+
+;; As in the interpreter, keep the first type mismatch pending while
+;; resolving names and checking syntax throughout the written module.
+(def first-error () ((a Json) (b Json)) Json
+  (if (string-equal (json-kind a) "null") b
+    (begin
+      (let left (copy-map a))
+      (let right (copy-map b))
+      (if (if (is-front (json-object left)) #f (is-front (json-object right)))
+        (json-object right) (json-object left)))))
+
+(def code () ((kind String)) String
+  (if (string-equal kind "ReadError") "risp.read"
+  (if (string-equal kind "FrontError") "risp.front"
+  (if (string-equal kind "StaticError") "risp.static"
+  (if (string-equal kind "Limit") "risp.limit"
+  (if (string-equal kind "InterfaceError") "risp.interface"
+  (if (string-equal kind "RuntimeFault") "risp.runtime" "risp.host")))))))
+
+;; Native offsets are UTF-8 bytes. Columns count scalar values, including
+;; tabs. In particular the checker may have seen spaces in place of UTF-8.
+(def diagnostic () ((source String) (issue Json)) Json
+  (begin
+    (let info (copy-map issue))
+    (let pos (index-of (map-get-or info "offset" (json-null))))
+    (let-mut line 1)
+    (let-mut column 1)
+    (let-mut i 0)
+    (for-each b (bytes-to-list (bytes-from-utf8 source))
+      (begin
+        (drop (if (i64-lt (u32-to-i64 i) (u32-to-i64 pos))
+          (if (lex-equal b 10)
+            (begin (assign-root line (add line 1)) (assign-root column 1) (unit))
+            (if (lex-between b 128 191) (unit)
+              (begin (assign-root column (add column 1)) (unit))))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (let id (code (atom (map-get-or info "class" (json-null)))))
+    (let wire (map-put (map-put info "version" (number 1)) "ok" (json-bool #f)))
+    (let named (map-put (map-put wire "code" (json-string id)) "file" (json-string "<stdin>")))
+    (json-object (map-put (map-put named "line" (number line)) "column" (number column)))))
+
+(def prepared () ((image Json)) Json
+  (begin
+    (let header (map-put (map-put (map-empty Json) "version" (number 1)) "ok" (json-bool #t)))
+    (json-object (map-put header "program" image))))
+
+;; The draft editor classifies human-readable errors by their first word.
+(def issue-text () ((issue Json)) String
+  (begin
+    (let info (copy-map issue))
+    (let kind (atom (map-get-or info "class" (json-null))))
+    (let offset (json-stringify (map-get-or info "offset" (json-null))))
+    (let message (atom (map-get-or info "message" (json-null))))
+    (string-join (list String kind " at byte " offset ": " message) "")))
+
+(def describe () ((issue Json)) String
+  (atom (map-get-or (copy-map issue) "message" (json-null))))
+
+(def check-result () ((issue Json)) (Result Unit)
+  (if (string-equal (json-kind issue) "null") (ok (unit)) (err Unit (describe issue))))
+
+(def program-result () ((report Json)) (Result Json)
+  (begin
+    (let data (copy-map report))
+    (if (map-has data "program") (ok (map-get-or data "program" (json-null)))
+      (begin
+        (let why (describe (json-object data)))
+        (err Json (if (map-has data "end")
+          (string-join (list String why " @" (json-stringify (map-get-or data "offset" (json-null)))
+            ":" (json-stringify (map-get-or data "end" (json-null)))) "")
+          why))))))

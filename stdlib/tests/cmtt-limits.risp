@@ -1,0 +1,83 @@
+;; Compare the checked generator's work at the last successful tick and
+;; just before it. These tests execute no native staging.
+(import "../cmtt.risp" cmtt-read cmtt-stage cmtt-stage-source contextual-bounded)
+(import "../cmtt/phases.risp" inspect-phase)
+(import "std/test" expect)
+
+(def reject () ((result (Result Json)) (message String)) (Result Unit)
+  (match-result result
+    (ok _ (err Unit "accepted an over-limit generator"))
+    (err why (expect (string-contains why message) why))))
+
+(def boundary () ((source String) (short U32)) (Result Unit)
+  (begin
+    (let-ok exhausted (reject (cmtt-stage-source (string-concat source "") short)
+      "CMTT build budget exhausted"))
+    (let-ok image (cmtt-stage-source source (add short 1)))
+    (ok (unit))))
+
+;; A nested splice first walks the lifted expression as syntax (four
+;; nodes), then evaluates it (two). The phases spend seven and four.
+(def test-relative-quotation-depth () () (Result Unit)
+  (begin
+    (let source "(staged 2 (base) (emit value () U32 (code () (Code () U32) (code () U32 (splice () U32 (lift U32 42))))))")
+    (let-ok stage (cmtt-read (string-concat source "")))
+    (let-ok first (inspect-phase stage 7 0))
+    (boundary source 10)))
+
+;; Quoted data and symbol names are opaque. Each code node and its
+;; immediate body cost two ticks together.
+(def test-opaque-quotation () () (Result Unit)
+  (boundary "(staged 1 (base) (emit d () Datum (code () Datum (quote (a (b c))))) (emit s () Symbol (code () Symbol (symbol a))))" 3))
+
+;; Every root runs against what its predecessors left. Neither root
+;; incurs a synthetic call tick at the phase boundary.
+(def test-multiple-roots () () (Result Unit)
+  (boundary "(staged 2 (base) (emit a () U32 (code () (Code () U32) (lift U32 1))) (emit b () U32 (code () (Code () U32) (lift U32 2))))" 13))
+
+(def chain () ((n U32) (body String)) String
+  (string-join (list String
+    "(staged 2 (base) (emit value () U32 (fold-u32" (format-u32 n)
+    "(acc (Code () (Code () U32)) (code () (Code () U32) (lift U32" body ")))"
+    "(code () (Code () U32) (splice () (Code () U32) acc)))))") " "))
+
+;; The phase root is active while each wrapper calls its predecessor.
+;; Initial construction takes 7 + 3n ticks, evaluation takes n + 2.
+(def test-package-call-depth () () (Result Unit)
+  (begin
+    (let-ok legal (boundary (chain 95 "1") 388))
+    (let-ok tree (cmtt-read (chain 96 "1")))
+    (let-ok first (inspect-phase tree 295 0))
+    (let-ok too-deep (reject (cmtt-stage-source (chain 96 "1") 1000) "CMTT build call depth exceeded @"))
+    (let-ok unmarked (cmtt-read (chain 96 "1")))
+    (match-result (contextual-bounded unmarked 1000)
+      (ok _ (err Unit "accepted 97 active calls without recording"))
+      (err why (expect (string-equal why "CMTT build call depth exceeded") why)))))
+
+;; The innermost body calls one more package from the fold's step.
+;; Passing through the argument list and fold must preserve call depth.
+(def test-call-depth-through-fold () () (Result Unit)
+  (begin
+    (let body "(fold-u32 1 (x U32 1) (add x (splice () U32 (lift U32 0))))")
+    (let-ok legal (cmtt-stage-source (chain 94 (string-concat body "")) 1000))
+    (reject (cmtt-stage-source (chain 95 body) 1000) "CMTT build call depth exceeded @")))
+
+(def test-source-and-tree-diagnostics () () (Result Unit)
+  (begin
+    (let source "(staged 1 (base) (emit value () U32 (lift U32 7)))")
+    (let-ok precise (reject (cmtt-stage-source (string-concat source "") 1)
+      "CMTT build budget exhausted @36:48"))
+    (let-ok tree (cmtt-read source))
+    (match-result (cmtt-stage tree 1)
+      (ok _ (err Unit "accepted a short budget"))
+      (err why (expect (string-equal why "CMTT build budget exhausted") why)))))
+
+;; A larger caller budget cannot raise the native ceiling. The fold's
+;; minimum cost already exceeds remaining ticks, so it never runs.
+(def test-native-ceilings () () (Result Unit)
+  (begin
+    (let-ok depth (reject (cmtt-stage-source "(staged 129 (base) (emit value () U32 (lift U32 1)))" 0)
+      "1 to 128 build phases"))
+    (reject (cmtt-stage-source
+      "(staged 1 (base) (emit value () U32 (lift U32 (fold-u32 1000000 (n U32 0) n))))"
+      1000004) "CMTT build budget exhausted")))

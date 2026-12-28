@@ -1,0 +1,104 @@
+;; Local simplification of checked runtime definitions. The input and output
+;; are bootstrap reader trees. No replacement consults or introduces a binder.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../../lf/library/tactic/syntax.risp" atom items tail copy-map)
+(import "../../lf/library/data/terms.risp" join-args)
+(export fold-module)
+
+(def fold-add () ((xs (List Json))) Json
+  (begin
+    (let x (parse-u32 (atom (list-get-or xs 1 (json-null)))))
+    (let y (parse-u32 (atom (list-get-or xs 2 (json-null)))))
+    (if (if (field x 0) (field y 0) #f)
+      (json-string (format-u32 (add (field x 1) (field y 1))))
+    (if (if (field x 0) (is-zero (field x 1)) #f) (list-get-or xs 2 (json-null))
+    (if (if (field y 0) (is-zero (field y 1)) #f) (list-get-or xs 1 (json-null))
+      (json-array xs))))))
+
+;; Keep calls, effects and potential function values visible to the checker,
+;; even on untaken paths. An arm may be a name if the other fixes its type.
+(def simple () ((term Json)) Bool
+  (if (string-equal (json-kind term) "string") #t
+    (begin
+      (let xs (items term))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (if (string-equal op "add") #t (string-equal op "is-zero"))
+        (list-fold (tail (json-array xs)) #t
+          (lambda ((prior Bool) (x Json)) Bool (if prior (simple x) #f)))
+        #f))))
+
+(def scalar () ((term Json)) Bool
+  (if (string-equal (json-kind term) "array") #t
+    (begin
+      (let s (atom term))
+      (let n (parse-u32 s))
+      (if (field n 0) #t (if (string-equal s "#t") #t (string-equal s "#f"))))))
+
+(def fold-if () ((xs (List Json))) Json
+  (begin
+    (let test (atom (list-get-or xs 1 (json-null))))
+    (let yes (list-get-or xs 2 (json-null)))
+    (let no (list-get-or xs 3 (json-null)))
+    (let known (if (string-equal test "#t") #t (string-equal test "#f")))
+    (let safe (if known (if (simple yes) (simple no) #f) #f))
+    (let typed (if safe (if (scalar (list-get-or xs 2 (json-null))) #t
+                            (scalar (list-get-or xs 3 (json-null)))) #f))
+    (if typed
+      (list-get-or xs (if (string-equal test "#t") 2 3) (json-null))
+      (json-array xs))))
+
+(def simplify () ((op String) (xs (List Json))) Json
+  (if (string-equal op "add") (fold-add xs)
+  (if (string-equal op "if") (fold-if xs)
+  (if (string-equal op "is-zero")
+    (begin
+      (let n (parse-u32 (atom (list-get-or xs 1 (json-null)))))
+      (if (field n 0) (json-string (if (is-zero (field n 1)) "#t" "#f")) (json-array xs)))
+    (json-array xs)))))
+
+;; Enter only the initializer of a let or the body of a definition.
+(def fold-last () ((names (Map Json)) (xs (List Json))) Json
+  (begin
+    (let last (lex-sub (list-len xs) 1))
+    (let env (json-object names))
+    (json-array (list-fold xs (list Json)
+      (lambda ((before (List Json)) (x Json)) (List Json)
+        (begin
+          (let at-end (lex-equal (list-len before) last))
+          (list-push before (if at-end (fold-term (copy-map env) x) x))))))))
+
+(def fold-term () ((names (Map Json)) (term Json)) Json
+  (if (string-equal (json-kind term) "string") term
+    (begin
+      (let xs (items term))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (if (string-equal op "let") #t (string-equal op "let-mut")) (fold-last names xs)
+      (if (map-has names op)
+        (begin
+          (let env (json-object names))
+          (let args (list-map (tail (json-array xs))
+            (lambda ((arg Json)) Json (fold-term (copy-map env) arg))))
+          (simplify op (join-args (list Json (list-get-or xs 0 (json-null))) args)))
+        (json-array xs))))))
+
+;; Whitelist forms with expression operands. Leave quotes, symbols, type
+;; arguments, places, patterns, handler syntax and unknown forms opaque.
+(def fold-module () ((forms (List Json))) (List Json)
+  (begin
+    (let ops (list String "add" "is-zero" "if" "begin" "drop" "invoke" "pair" "cons"
+                     "bool->datum" "u32->datum" "symbol->datum"))
+    (let builtins (list-fold ops (map-empty Json)
+      (lambda ((names (Map Json)) (op String)) (Map Json) (map-put names op (json-null)))))
+    (let names (list-fold (items (json-array forms)) builtins
+      (lambda ((acc (Map Json)) (form Json)) (Map Json)
+        (begin
+          (let xs (items form))
+          (if (string-equal (atom (list-get-or xs 0 (json-null))) "def")
+            (map-put acc (atom (list-get-or xs 1 (json-null))) (json-null)) acc)))))
+    (let env (json-object names))
+    (list-map forms (lambda ((form Json)) Json
+      (begin
+        (let xs (items form))
+        (if (string-equal (atom (list-get-or xs 0 (json-null))) "def")
+          (fold-last (copy-map env) xs)
+          (json-array xs)))))))

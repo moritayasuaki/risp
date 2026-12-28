@@ -8,7 +8,7 @@
 (import "../universe/library.risp" replay-signature)
 (import "../universe/normal.risp" part index-of lift variable apply-value)
 (import "../universe/levels.risp" level-equal level-max level-succ)
-(import "direct.risp" check-source)
+(import "../../../stdlib/cmtt/direct.risp" check-source)
 (import "std/test" expect)
 (export erase-proof)
 

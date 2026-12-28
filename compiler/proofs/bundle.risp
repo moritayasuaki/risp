@@ -1,0 +1,104 @@
+;; Each step carries one standalone LF module per public word function.
+;; The checker reconstructs the entire requested prefix from the supplied
+;; source. A certificate never chooses the stages, exports or projections.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "../../stdlib/cmtt/syntax.risp" atom head items same-node)
+(import "../pipeline.risp" source-text compile-history-source)
+(import "affine.risp" prove-word)
+(import "interpret.risp" exported-names interpret-step check-interface)
+(import "std/test" expect)
+(export certify check-certificate certify-source check-certificate-source)
+
+;; Construct or replay one link. Carry the reconstructed right-hand
+;; expressions into the next step, never the ones from an untrusted file.
+(def link () ((step Json) (staged Json) (snapshots (List Json)) (names (List Json))
+              (previous (Map Json)) (checking Bool) (given Json))
+    (Result (Pair Json (Map Json)))
+  (begin
+    (let row (items step))
+    (let program (items staged))
+    (let-ok interface (check-interface (json-array row) (json-array program) (items (json-array names))))
+    (let supplied (items given))
+    (let-ok shape (expect (if checking
+      (if (lex-equal (list-len supplied) (add 2 (list-len names)))
+        (if (string-equal (atom (list-get-or supplied 0 (json-null))) "step")
+          (same-node (list-get-or supplied 1 (json-null)) (json-array row)) #f) #f) #t)
+      "changed intermediate program or missing proof"))
+    (let start (list Json (json-string "step") (json-array row)))
+    (let-ok result (list-fold names (ok (pair start (map-empty Json)))
+      (lambda ((prior (Result (Pair (List Json) (Map Json)))) (id Json))
+          (Result (Pair (List Json) (Map Json)))
+        (begin
+          (let-ok acc prior)
+          (let name (atom id))
+          (let-ok expr (interpret-step (json-array row) (json-array program)
+            (items (json-array snapshots)) (string-concat name "")))
+          (let before (map-get-or previous name (json-null)))
+          (let next (list Json expr))
+          (let proof (list-get-or supplied (list-len (field acc 0)) (json-null)))
+          (match-result (prove-word (string-concat name "") before (list-get-or next 0 (json-null)) checking proof)
+            (ok checked
+              (ok (pair (list-push (field acc 0) checked)
+                (map-put (field acc 1) name (list-get-or next 0 (json-null))))))
+            (err why (err (Pair (List Json) (Map Json)) (string-join (list String name why) " "))))))))
+    (ok (pair (json-array (field result 0)) (field result 1)))))
+
+(def chain () ((steps (List Json)) (checking Bool) (certificate Json)) (Result Json)
+  (begin
+    (let supplied (items certificate))
+    (let-ok shape (expect (if checking
+      (if (string-equal (atom (list-get-or supplied 0 (json-null))) "certified")
+        (lex-equal (list-len supplied) (add (list-len steps) 1)) #f) #t)
+      "expected one certified compilation with every requested step"))
+    (let core (items (list-get-or steps 1 (json-null))))
+    (let names (exported-names (list-get-or steps 0 (json-null)) (list-get-or steps 1 (json-null))))
+    (let-ok any (expect (if (is-zero (list-len names)) #f #t) "proof requires a public U32 function"))
+    (let-mut snapshots (list Json))
+    (let-mut previous (map-empty Json))
+    (let-mut out (list Json (json-string "certified")))
+    (let-mut failure "")
+    (for-each step steps
+      (if (string-equal failure "")
+        (begin
+          (let row (items step))
+          (let tag (atom (list-get-or row 0 (json-null))))
+          (drop (if (string-equal tag "phase")
+            (begin (assign-root snapshots (list-push snapshots (json-array row))) (unit)) (unit)))
+          (let given (list-get-or supplied (list-len out) (json-null)))
+          (match-result (link (json-array row) (json-array core) (items (json-array snapshots))
+              (items (json-array names)) previous checking given)
+            (ok result
+              (begin
+                (assign-root out (list-push out (field result 0)))
+                (assign-root previous (field result 1))
+                (unit)))
+            (err why
+              (begin
+                (assign-root failure (string-join (list String "proof failed at" tag why) " "))
+                (assign-root previous (map-empty Json))
+                (unit)))))
+        (unit)))
+    (if (string-equal failure "") (ok (json-array out)) (err Json failure))))
+
+(def certify-source () ((source String) (budget U32) (stop String) (index U32)) (Result Json)
+  (begin
+    (let-ok steps (compile-history-source source budget stop index))
+    (chain steps #f (json-null))))
+
+(def check-certificate-source () ((source String) (budget U32) (stop String) (index U32) (proof Json))
+    (Result Unit)
+  (begin
+    (let-ok steps (compile-history-source source budget stop index))
+    (let-ok replayed (chain steps #t proof))
+    (ok (unit))))
+
+(def certify () ((forms (List Json)) (budget U32) (stop String) (index U32)) (Result Json)
+  (begin
+    (let-ok input (source-text forms))
+    (certify-source input budget stop index)))
+
+(def check-certificate () ((forms (List Json)) (budget U32) (stop String) (index U32) (proof Json))
+    (Result Unit)
+  (begin
+    (let-ok input (source-text forms))
+    (check-certificate-source input budget stop index proof)))

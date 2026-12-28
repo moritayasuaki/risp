@@ -1,0 +1,67 @@
+;; These are checked pure definitions from the restricted fragment.
+;; Only f is public, including when the replay calls private helpers.
+(import "../cmtt/local-word.risp" word-type)
+(import "../cmtt/local-core.risp" local-core)
+(import "../cmtt/reader.risp" core-read core-read-spans)
+(import "../cmtt/syntax.risp" atom copy-map render items)
+(import "std/test" expect)
+
+(def verdict () ((source String) (proof String) (expected String)) (Result Unit)
+  (begin
+    (let-ok defs (core-read source))
+    (let checked (local-core (items (json-array defs)) (list Json)))
+    (let-ok pure (expect (string-equal (json-kind checked) "null") (json-stringify checked)))
+    (let-ok parsed (core-read-spans proof))
+    (let result (word-type defs (list Json (json-string "f"))
+      (list-get-or (field parsed 0) 0 (json-null)) (list-get-or (field parsed 1) 0 (json-null))))
+    (let ty (field result 0))
+    (let issue (field result 1))
+    (let actual (if (string-equal (json-kind issue) "null") (render ty)
+      (atom (map-get-or (copy-map issue) "class" (json-null)))))
+    (expect (string-equal actual expected) (string-join (list String "expected" expected "got" actual) " "))))
+
+(def boundary () ((source String) (short String) (enough String)) (Result Unit)
+  (begin
+    (let-ok failed (verdict (string-concat source "") (string-concat "(by-run f 41 " (string-concat short ")"))
+      "StaticError"))
+    (verdict source (string-concat "(by-run f 041 " (string-concat enough ")")) "(Returns (core f) 41 42)")))
+
+(def test-word-call-height () () (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(def f () ((x U32)) U32 (g x))"
+      "(def g () ((y U32)) U32 (add y (one)))"
+      "(def one () () U32 1)") " "))
+    (let-ok public (verdict (string-concat source "") "(core f)" "WordFn"))
+    (let-ok hidden (verdict (string-concat source "") "(core g)" "StaticError"))
+    (let-ok unknown (verdict (string-concat source "") "(by-run missing 41 12)" "FrontError"))
+    (let-ok no-inline (verdict (string-concat source "") "(by-affine f)" "StaticError"))
+    (boundary source "4" "05")))
+
+(def test-word-siblings () () (Result Unit)
+  (begin
+    (let-ok choice (boundary "(def f () ((x U32)) U32 (if (is-zero x) (f x) (add x 1)))" "3" "4"))
+    (let-ok bind (boundary
+      "(def f () ((x U32)) U32 (begin (let a (add x 1)) (let b U32 a) (drop (unit)) b))" "4" "5"))
+    (let-ok symbols (boundary
+      "(def f () ((x U32)) U32 (if (symbol-equal (symbol ok) (symbol ok)) (add x 01) x))" "3" "4"))
+    (boundary
+      "(def f () ((x U32)) U32 (begin (let y (cons (quote ()) (u32->datum x))) (drop y) (add x 1)))" "5" "6")))
+
+(def test-word-numerals-and-affine () () (Result Unit)
+  (begin
+    (let source "(def f () ((x U32)) U32 (add (add x 4294967295) (add x 2)))")
+    (let-ok affine (verdict (string-concat source "") "(by-affine f)" "(WordAffine (core f) 2 1)"))
+    (let-ok signed (verdict (string-concat source "") "(by-run f +3 4)" "FrontError"))
+    (let-ok wrong (verdict "(def f () ((x Bool)) U32 0)" "(core f)" "StaticError"))
+    (verdict source "(by-run f 0003 4)" "(Returns (core f) 3 7)")))
+
+(def test-word-limits () () (Result Unit)
+  (begin
+    (let loop "(def f () ((x U32)) U32 (f x))")
+    (let-ok short (verdict (string-concat loop "") "(by-run f 1 42)" "StaticError"))
+    (let-ok deep (verdict loop "(by-run f 1 4294967295)" "Limit"))
+    ;; The computation is shallow enough, but its two branches exhaust
+    ;; the separate restricted work budget.
+    (verdict "(def f () ((x U32)) U32 (if (is-zero x) 0 (add (f (add x 4294967295)) (f (add x 4294967295)))))"
+      "(by-run f 10 64)" "Limit")))

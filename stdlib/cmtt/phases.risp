@@ -1,0 +1,359 @@
+;; Typecheck and specialize a structured module without invoking native
+;; staging. The only child checks are of ordinary core definitions.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "phase-check.risp" analyze-build check-stage-name)
+(import "phase-core.risp" templates-with host-forms definition forwarding phase-tokens after-fields)
+(import "annotate.risp" annotate check-sites)
+(import "locations.risp" plain child)
+(import "origins.risp" package-origins staging-image)
+(import "phase-eval.risp" generate-phases generate-recorded package-name)
+(import "names.risp" fresh-prefix realize)
+(import "direct.risp" check-source)
+(import "syntax.risp" items atom head tail render join-args copy-map)
+(import "std/test" expect)
+(import "diagnostics.risp" front problem during first-error is-front prepared check-result program-result start-of number)
+(export plan-stage stage-with stage-verdict stage-result check-phases run-phases run-linked residual-forms inspect-phases inspect-phase inspect-through)
+
+;; At every intermediate phase the export must be a nullary package
+;; returning the package expected by the following phase.
+(def tower () ((depth U32) (inputs Json) (output Json)) Json
+  (begin
+    (let ty (json-array (list Json (json-string "Code") inputs output)))
+    (if (lex-equal depth 1) ty
+      (tower (lex-sub depth 1) (json-array (list Json)) ty))))
+
+(def check-export () ((depth U32) (entry Json) (span Json)) (Result Json)
+  (begin
+    (let xs (items entry))
+    (let-ok shape (expect (if (lex-equal (list-len xs) 5)
+      (string-equal (atom (list-get-or xs 0 (json-null))) "emit") #f)
+      "expected (emit name (inputs ...) result generator)"))
+    (let-ok name (check-stage-name (atom (list-get-or xs 1 (json-null)))))
+    (let expected (tower depth (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+    (analyze-build depth (list Json (json-object (map-empty Json))) (list-get-or xs 4 (json-null))
+      expected (child span 4))))
+
+(def check-phases () ((program Json)) (Result U32)
+  (begin (let-ok checked (check-linked program (list Json))) (ok (field checked 0))))
+
+(def check-linked () ((program Json) (imports (List Json))) (Result (Pair U32 String))
+  (begin
+    (let-ok plan (plan-stage program imports (json-null) (json-null) (fn-val host-forms)))
+    (let-ok valid (check-result (field plan 1)))
+    (ok (field plan 0))))
+
+;; Reserve the same private namespace for validation, evaluation and
+;; linking. A whole program also reserves names occurring in its LF blocks.
+(def plan-stage () ((program Json) (imports (List Json)) (reserved Json) (span Json)
+    (check (Fn ((List Json) Json) Json)))
+    (Result (Pair (Pair U32 String) Json))
+  (begin
+    (let rows (items program))
+    (let loc (items span))
+    (let-ok safe (phase-tokens (json-array rows)))
+    (let-ok tag (expect (string-equal (atom (list-get-or rows 0 (json-null))) "staged")
+      "expected staged module"))
+    (let-ok base (expect (string-equal (head (list-get-or rows 2 (json-null))) "base")
+      "expected base definitions"))
+    (let token (atom (list-get-or rows 1 (json-null))))
+    (let-ok unsigned (expect (if (string-contains token "+") #f #t) "invalid phase depth"))
+    (let-ok n (from-checked (parse-u32 token) "invalid phase depth"))
+    (let-ok positive (expect (if (is-zero n) #f #t) "expected 1 to 128 build phases"))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let-ok present (expect (if (is-zero (list-len exports)) #f #t) "expected at least one emit"))
+    (if (i64-gt (u32-to-i64 n) +128)
+      (begin
+        (let depth (items (child (json-array loc) 1)))
+        (let nested (child (json-array depth) 1))
+        (let site (if (string-equal (json-kind nested) "null") (json-array depth) nested))
+        (let limit (problem "Limit" "expected 1 to 128 build phases" (start-of site)))
+        (ok (pair (pair n "") (during "build" limit))))
+      (begin
+        (let-mut pending (json-null))
+        (let-mut i 3)
+        (for-each entry (items (json-array exports))
+          (begin
+            (let issue (match-result (check-export n entry (child (json-array loc) i))
+              (ok data data)
+              (err why (front why (child (json-array loc) i)))))
+            (assign-root pending (first-error pending issue))
+            (assign-root i (add i 1))
+            (unit)))
+        (let-ok aliases (phase-tokens (json-array imports)))
+        (let prefix (fresh-prefix (json-array (list Json (json-array rows) (json-array imports) reserved))))
+        (let errors (list Json pending))
+        (let-ok core (if (is-front (list-get-or errors 0 (json-null))) (ok (json-null))
+          (templates-with (string-concat prefix "") n (tail (list-get-or rows 2 (json-null)))
+            exports imports (json-array loc) check)))
+        (let issue (if (string-equal (json-kind core) "null") (list-get-or errors 0 (json-null)) core))
+        (ok (pair (pair n prefix) issue))))))
+
+;; Slots are the only occurrences of private package names. Mark reachable
+;; packages in one backward pass since every slot predates its containing
+;; package. Shared slots produce a single definition.
+(def mark () ((seen (Map Bool)) (term Json)) (Map Bool)
+  (if (string-equal (json-kind term) "array")
+    (list-fold (items term) seen (fn-val mark))
+    (begin
+      (let id (atom term))
+      (if (string-equal (list-get-or (string-split id "@package-") 0 "") "")
+        (map-put seen id #t) seen))))
+
+(def package-definition () ((i U32) (package Json)) Json
+  (begin
+    (let p (items package))
+    (definition (package-name i) (list-get-or p 0 (json-null))
+      (list-get-or p 1 (json-null)) (list-get-or p 2 (json-null)))))
+
+(def reachable () ((packages (List Json)) (roots (List Json))) (List Json)
+  (begin
+    (let-mut seen (list-fold roots (map-empty Bool) (fn-val mark)))
+    (let-mut i (list-len packages))
+    (for-each ignored (list-map packages (lambda ((p Json)) Unit (unit)))
+      (begin
+        (assign-root i (lex-sub i 1))
+        (if (map-has seen (atom (package-name i)))
+          (begin
+            (let p (items (list-get-or packages i (json-null))))
+            (assign-root seen (mark seen (list-get-or p 2 (json-null))))
+            (unit))
+          (unit))))
+    (let-mut defs (list Json))
+    (for-each package packages
+      (begin
+        (drop (if (map-has seen (atom (package-name i)))
+          (begin
+            (assign-root defs (list-push defs (package-definition i package)))
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    defs))
+
+(def link-forms () ((prefix String) (base (List Json)) (exports (List Json)) (packages (List Json)) (roots (List Json)))
+    (List Json)
+  (begin
+    (let helpers (reachable packages (items (json-array roots))))
+    (let-mut names (list Json (json-string "export")))
+    (for-each item (items (json-array base))
+      (begin
+        (let fields (items item))
+        (if (string-equal (atom (list-get-or fields 0 (json-null))) "def")
+          (begin
+            (assign-root names (list-push names (list-get-or fields 1 (json-null))))
+            (unit))
+          (unit))))
+    (let-mut defs (join-args base helpers))
+    (let-mut i 0)
+    (for-each entry exports
+      (begin
+        (let xs (items entry))
+        (let wrapper (forwarding (list-get-or xs 1 (json-null)) (list-get-or roots i (json-null))
+          (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+        (assign-root names (list-push names (list-get-or xs 1 (json-null))))
+        (assign-root defs (list-push defs wrapper))
+        (assign-root i (add i 1))
+        (unit)))
+    (items (realize prefix (json-array (list-push defs (json-array names)))))))
+
+(def link () ((prefix String) (base (List Json)) (exports (List Json)) (packages (List Json)) (roots (List Json)))
+    (Result (Pair (List Json) String))
+  (begin
+    (let forms (link-forms prefix base exports packages roots))
+    (let source (string-join (list-map forms (fn-val render)) "\n"))
+    (let-ok valid (check-source (string-concat source "")))
+    (ok (pair forms source))))
+
+(def run-phases () ((program Json) (budget U32)) (Result String)
+  (run-linked program budget (list Json)))
+
+(def run-linked () ((program Json) (budget U32) (imports (List Json))) (Result String)
+  (begin
+    (let-ok linked (specialize program budget imports))
+    (ok (field linked 1))))
+
+;; Consumers of the syntax alone can skip recording the phase history.
+(def residual-forms () ((program Json) (budget U32)) (Result (List Json))
+  (begin
+    (let-ok linked (specialize program budget (list Json)))
+    (ok (field linked 0))))
+
+(def specialize () ((program Json) (budget U32) (imports (List Json))) (Result (Pair (List Json) String))
+  (begin
+    (let rows (items program))
+    (let-ok checked (check-linked (json-array rows) (items (json-array imports))))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let-ok generated (generate-phases (field checked 0) (items (json-array exports)) budget))
+    (let base (join-args imports (tail (list-get-or rows 2 (json-null)))))
+    (link (field checked 1) base exports (field generated 0) (field generated 1))))
+
+;; A phase shows all the packages it allocated, even the generators that
+;; disappear during linking. Retain the original IDs for references to
+;; earlier phases. Thread the table through each slice for the final link.
+(def package-range () ((table (List Json)) (i U32) (end U32) (defs (List Json)))
+    (Pair (List Json) (List Json))
+  (if (lex-equal i end) (pair table defs)
+    (begin
+      (let helper (package-definition i (list-get-or table i (json-null))))
+      (package-range table (add i 1) end (list-push defs helper)))))
+
+(def named-roots () ((names (List Json)) (roots (List Json))) Json
+  (begin
+    (let-mut bindings (list Json (json-string "roots")))
+    (let-mut i 0)
+    (for-each name names
+      (begin
+        (let binding (json-array (list Json name (list-get-or roots i (json-null)))))
+        (assign-root bindings (list-push bindings binding))
+        (assign-root i (add i 1))
+        (unit)))
+    (json-array bindings)))
+
+;; The ordinary inspector and the full image consume the same boundaries
+;; and package IDs. Neither needs to run a generator a second time.
+(def snapshots () ((prefix String) (names (List Json)) (first U32)
+    (steps (List (Pair U32 Json))) (packages (List Json))) (Pair (List Json) (List Json))
+  (begin
+    (let-mut table packages)
+    (let-mut history (list Json))
+    (let-mut i 0)
+    (let-mut start 0)
+    (for-each step steps
+      (begin
+        (drop (if (i64-ge (u32-to-i64 i) (u32-to-i64 first))
+          (begin
+            (let slice (package-range table start (field step 0) (list Json (json-string "packages"))))
+            (assign-root table (field slice 0))
+            (let roots (named-roots (items (json-array names)) (items (field step 1))))
+            (let phase (json-array (list Json (json-string "phase") (json-string (format-u32 i))
+              (json-array (field slice 1)) roots)))
+            (assign-root history (list-push history (realize (string-concat prefix "") phase)))
+            (unit))
+          (unit)))
+        (assign-root start (field step 0))
+        (assign-root i (add i 1))
+        (unit)))
+    (pair history table)))
+
+(def export-names () ((exports (List Json))) (List Json)
+  (list-map exports (lambda ((entry Json)) Json (list-get-or (items entry) 1 (json-null)))))
+
+;; Check the whole stage before evaluating. A request for a single
+;; boundary stops there, even if a later phase would exhaust the budget.
+(def inspect () ((program Json) (budget U32) (partial Bool) (index U32) (first U32))
+    (Result (Pair (List Json) (List Json)))
+  (begin
+    (let rows (items program))
+    (let-ok checked (check-linked (json-array rows) (list Json)))
+    (let depth (field checked 0))
+    (let prefix (field checked 1))
+    (let-ok valid (expect (i64-lt (u32-to-i64 index) (u32-to-i64 depth))
+      "build phase index out of range"))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let names (export-names (items (json-array exports))))
+    (let count (if partial (add index 1) depth))
+    (let-ok generated (generate-recorded count (items (json-array exports)) budget #t))
+    (let recorded (snapshots (string-concat prefix "") names first
+      (field generated 0) (field (field generated 1) 0)))
+    (let history (field recorded 0))
+    (let table (field recorded 1))
+    (if partial (ok (pair history (list Json)))
+      (begin
+        (let base (tail (list-get-or rows 2 (json-null))))
+        (let-ok linked (link prefix base exports table (field (field generated 1) 1)))
+        (ok (pair history (field linked 0)))))))
+
+(def inspect-phases () ((program Json) (budget U32)) (Result (Pair (List Json) (List Json)))
+  (inspect program budget #f 0 0))
+
+(def inspect-phase () ((program Json) (budget U32) (index U32)) (Result Json)
+  (begin
+    (let-ok result (inspect program budget #t index index))
+    (ok (list-get-or (field result 0) 0 (json-null)))))
+
+;; A proof of an intermediate snapshot may depend on any earlier package.
+;; Return that prefix from one evaluation, stopping before the next phase.
+(def inspect-through () ((program Json) (budget U32) (index U32)) (Result (List Json))
+  (begin
+    (let-ok result (inspect program budget #t index 0))
+    (ok (field result 0))))
+
+;; One checked evaluation supplies the snapshot table, origins and final
+;; module. Source annotations never enter check-linked or the host checker.
+(def finish-stage () ((program Json) (source Json) (span Json) (imports (List Json)) (budget U32)
+    (checked (Pair U32 String))) (Result Json)
+  (begin
+    (let rows (items program))
+    (let prefix (field checked 1))
+    (let exports (after-fields (items (json-array rows)) 3))
+    (let src (items source))
+    (let loc (json-as-array span))
+    (let-ok marked (annotate (json-array src) (json-array (field loc 1)) (items (json-array exports))))
+    (let-ok generated (generate-recorded (field checked 0) marked budget #t))
+    (let table (field (field generated 1) 0))
+    (let origins (package-origins (string-concat prefix "") (items (json-array table))))
+    (let clean (list-map table (fn-val plain)))
+    (let names (export-names (items (json-array exports))))
+    (let recorded (snapshots (string-concat prefix "") names 0 (field generated 0) clean))
+    (let base (tail (list-get-or rows 2 (json-null))))
+    (let count (list-len exports))
+    (let linked (link-forms prefix (join-args imports (items (json-array base)))
+      exports (field recorded 1) (field (field generated 1) 1)))
+    (let positions (if (field loc 0) (json-array (field loc 1)) (json-null)))
+    (let-ok image (staging-image (json-array src) positions origins base count (field recorded 0) linked))
+    (ok (json-object (map-put (copy-map image) "staged" (json-array rows))))))
+
+;; Only evaluation can return these two limit messages. The optional
+;; range comes from the nearest annotated operator in phase-eval.
+(def build-error () ((why String) (span Json)) Json
+  (begin
+    (let parts (string-split (string-concat why "") " @"))
+    (let message (list-get-or parts 0 ""))
+    (let exhausted (if (string-equal message "CMTT build budget exhausted") #t
+      (string-equal message "CMTT build call depth exceeded")))
+    (let range (string-split (list-get-or parts 1 "") ":"))
+    (let pos (parse-u32 (list-get-or range 0 "")))
+    (let end (parse-u32 (list-get-or range 1 "")))
+    (let offset (if (field pos 0) (field pos 1) (start-of span)))
+    (if exhausted
+      (begin
+        (let info (during "build" (problem "Limit" message offset)))
+        (if (field end 0) (json-object (map-put (copy-map info) "end" (number (field end 1)))) info))
+      (problem "HostError" why offset))))
+
+;; Use the same checker before the first tick and after specialization.
+;; Nothing is returned to a client until both calls have succeeded.
+(def stage-with () ((program Json) (source Json) (span Json) (imports (List Json))
+    (budget U32) (reserved Json) (check (Fn ((List Json) Json) Json))) Json
+  (begin
+    (let src (items source))
+    (let rows (items program))
+    (let loc (json-as-array span))
+    (let sites (field loc 1))
+    (let checked-span (check-sites (json-array src) (json-array sites) (json-array rows)))
+    (match-result (plan-stage (json-array rows) (items (json-array imports)) reserved checked-span check)
+      (ok plan
+        (begin
+          (let issue (field plan 1))
+          (if (string-equal (json-kind issue) "null")
+            (begin
+              (let position (if (field loc 0) (json-array sites) (json-null)))
+              (match-result (finish-stage (json-array rows) (json-array src) position imports budget (field plan 0))
+                (ok image
+                  (begin
+                    (let data (copy-map image))
+                    (let forms (items (map-get-or data "forms" (json-null))))
+                    (let final (invoke check forms (json-null)))
+                    (if (string-equal (json-kind final) "null") (prepared (json-object data))
+                      (during "check" final))))
+                (err why (build-error why (json-array sites)))))
+            issue)))
+      (err why (front why (json-array sites))))))
+
+(def stage-verdict () ((program Json) (source Json) (span Json) (imports (List Json))
+    (budget U32) (reserved Json)) Json
+  (stage-with program source span imports budget reserved (fn-val host-forms)))
+
+(def stage-result () ((program Json) (source Json) (span Json) (imports (List Json)) (budget U32))
+    (Result Json)
+  (program-result (stage-verdict program source span imports budget (json-null))))

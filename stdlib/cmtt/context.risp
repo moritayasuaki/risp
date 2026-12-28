@@ -1,9 +1,9 @@
 ;; Traversal of open code. The ordinary context changes only under a
 ;; binder. A substitution's right sides all see the SAME caller context.
-(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
-(import "../tactic/syntax.risp" atom items tail)
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items tail head)
 (import "std/test" expect)
-(export bindings ground walk ordered-arguments)
+(export bindings ground walk ordered-arguments map-boxes)
 
 (def ground () ((ty Json)) (Result Unit)
   (begin
@@ -125,3 +125,37 @@
                 (let-ok term (walk dep (items outer) arg visit))
                 (ok (list-push acc term))))))
           (invoke visit (json-array ctx) (json-array terms))))))))))
+
+;; Map source bodies, never the generated wrappers. A ctx-app has no body.
+;; Mapping the abstraction once keeps all instances in sync.
+(def map-box () ((dep Bool) (box (List Json)) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (begin
+    (let-ok body (walk dep (items (list-get-or box 1 (json-null))) (list-get-or box 3 (json-null)) visit))
+    (ok (json-array (list Json (json-string "box") (list-get-or box 1 (json-null)) (list-get-or box 2 (json-null)) body)))))
+
+(def map-value () ((dep Bool) (value Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (begin
+    (let xs (items value))
+    (let tag (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal tag "ctx-app") (ok (json-array xs))
+      (if (string-equal tag "ctx-lam")
+        (begin
+          (let-ok box (map-box dep (items (list-get-or xs 3 (json-null))) visit))
+          (ok (json-array (list Json (list-get-or xs 0 (json-null)) (list-get-or xs 1 (json-null)) (list-get-or xs 2 (json-null)) box))))
+        (map-box dep xs visit)))))
+
+(def map-boxes () ((program Json) (visit (Fn (Json Json) (Result Json)))) (Result Json)
+  (begin
+    (let forms (items program))
+    (let dep (string-equal (head (list-get-or forms 1 (json-null))) "dependent"))
+    (let rest (tail (json-array forms)))
+    (let rows (if dep (tail (json-array rest)) rest))
+    (let prefix (if dep (list Json (list-get-or forms 0 (json-null)) (list-get-or forms 1 (json-null))) (list Json (list-get-or forms 0 (json-null)))))
+    (let-ok changed (list-fold rows (ok prefix)
+      (lambda ((prior (Result (List Json))) (decl Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let row (items decl))
+          (let-ok next (map-value dep (list-get-or row 2 (json-null)) visit))
+          (ok (list-push acc (json-array (list Json (list-get-or row 0 (json-null)) (list-get-or row 1 (json-null)) next))))))))
+    (ok (json-array changed))))

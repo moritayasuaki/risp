@@ -1,0 +1,79 @@
+(import "../cmtt/reader.risp" core-read core-read-spans core-valid-token)
+(import "../../bootstrap/reader.risp" boot-read)
+(import "std/test" expect)
+
+(def test-core-token-spellings () () (Result Unit)
+  (begin
+    (let tokens (list String "007" "+42" "-9223372036854775808i64" "9223372036854775807i64"
+      "1.25" ".5" "1." "42f64" "-0.0f64" "1e0" "+1.02E-3f64" "42i64"
+      "Ask.name" "Count.i64-add" "Ff64.ask" "bool->datum" "#f" "__cm-package-0"
+      "\"雪 ;() \\\" \\\\ \\n \\t \\r \\u{10fFfF}\""))
+    (let-ok checked (list-fold (list-map tokens (lambda ((s String)) String s)) (ok (unit))
+      (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+        (begin
+          (let-ok before prior)
+          (expect (core-valid-token (string-concat token "")) token)))))
+    (let line (string-join tokens " "))
+    (let-ok forms (core-read (string-join (list String "; header\n(" line ")") "")))
+    (let expected (json-array (list Json (json-array (list-map tokens (lambda ((s String)) Json (json-string s)))))))
+    (expect (string-equal (json-stringify expected) (json-stringify (json-array forms)))
+      "core reader changed a literal spelling")))
+
+(def test-invalid-core-atoms () () (Result Unit)
+  (list-fold (list String "4294967296" "-9223372036854775809i64" "9223372036854775808i64"
+      "42i64i64" "1.0i64" "42f64f64" "42f64x" "1e" "1e999" "-1e999f64" "+NaNf64"
+      "." ".query" "Ask." "Ask.3" "Ask.a.b" "Log.bad@id" "\"\\u{d800}\"" "\"\\x41\"" "雪")
+    (ok (unit))
+    (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (let-ok rejected (expect (if (core-valid-token (string-concat token "")) #f #t)
+          (string-concat "accepted syntax token " (string-concat token ""))))
+        (match-result (core-read (string-concat token ""))
+          (ok _ (err Unit (string-concat "accepted source " token)))
+          (err _ (ok (unit))))))))
+
+(def test-core-tokens-cannot-inject-syntax () () (Result Unit)
+  (list-fold (list String "" " " "(" ")" "foo " "f x" "0.0;comment" "Log.log)"
+      "\"a\"\"b\"" "\"a\" ;" "\"a\")" "1i64 (def attempt" "42f64\n")
+    (ok (unit))
+    (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (expect (if (core-valid-token (string-concat token "")) #f #t)
+          (string-concat "accepted compound token " token))))))
+
+(def test-bootstrap-stays-strict () () (Result Unit)
+  (list-fold (list String "Ask.name" "1e0" "1.25" "42i64" "42f64") (ok (unit))
+    (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+      (begin
+        (let-ok before prior)
+        (match-result (boot-read token)
+          (ok _ (err Unit "bootstrap accepted an extended atom"))
+          (err _ (ok (unit))))))))
+
+;; Identical adjacent lists have different spans. A multibyte character,
+;; escaped quotes, both parentheses and CRLF all count as written.
+(def test-core-byte-spans () () (Result Unit)
+  (begin
+    (let source "; hi\r\n (x \"雪;()\\\"\\n\" (x)(x) () ; trailing\n) 1.25")
+    (let-ok plain (core-read (string-concat source "")))
+    (let-ok parsed (core-read-spans source))
+    (let-ok same (expect (string-equal (json-stringify (json-array plain))
+      (json-stringify (json-array (field parsed 0)))) "span reader changed syntax"))
+    (let actual (json-stringify (json-array (field parsed 1))))
+    (expect (string-equal actual
+      "[[7,45,[[8,9,[]],[10,22,[]],[23,26,[[24,25,[]]]],[26,29,[[27,28,[]]]],[30,32,[]]]],[46,50,[]]]")
+      actual)))
+
+(def test-core-span-validation () () (Result Unit)
+  (begin
+    (let-ok empty (core-read-spans " ; comment only"))
+    (let-ok none (expect (is-zero (list-len (field empty 1))) "unexpected source spans"))
+    (list-fold (list String "(" "())" "1.25i64" "A.b.c" "\"unfinished" "\"\\x22\"") (ok (unit))
+      (lambda ((prior (Result Unit)) (source String)) (Result Unit)
+        (begin
+          (let-ok checked prior)
+          (match-result (core-read-spans (string-concat source ""))
+            (ok _ (err Unit (string-concat "accepted invalid syntax " source)))
+            (err _ (ok (unit)))))))))

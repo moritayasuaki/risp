@@ -1,0 +1,71 @@
+(import "../../../bootstrap/reader.risp" boot-read)
+(import "../../../lf/library/binary.risp" risp-path risp-output)
+(import "../../../lf/library/tactic/syntax.risp" render)
+(import "std/test" expect)
+
+(def snapshot () ((style String)) (Result String)
+  (risp-output (list String (risp-path) "compiler/compile.risp" "compiler/examples/advance.risp"
+    "--phase" "1" "--view" style) "" "could not inspect second phase"))
+
+(def test-phase-printers () () (Result Unit)
+  (begin
+    (let-ok pretty (snapshot "sexpr"))
+    (let-ok forms (boot-read pretty))
+    (let-ok compact (snapshot "compact"))
+    (let-ok same (expect (string-equal (string-trim compact) (render (list-get-or forms 0 (json-null))))
+      "changing the layout changed the phase"))
+    (let-ok outline (snapshot "outline"))
+    (expect (string-contains outline "phase 1\n  packages\n    def __cm-package-2 () () U32\n      3")
+      "the outline should expose the result of lifting step")))
+
+(def test-compile-from-stdin () () (Result Unit)
+  (begin
+    (let-ok source (try-read-file "compiler/examples/open-code.risp"))
+    (let-ok lowered (risp-output (list String (risp-path) "compiler/compile.risp" "-" "--emit" "lowered")
+      source "could not compile open code"))
+    (let-ok value (risp-output (list String (risp-path) "run" "-" "advance" "(word 39)")
+      lowered "lowered module was not runnable"))
+    (expect (string-equal (string-trim value) "(word 42)") value)))
+
+(def test-use-datum-producer () () (Result Unit)
+  (begin
+    (let-ok out (risp-output (list String (risp-path) "compiler/compile.risp"
+      "lf/library/examples/nested-context.risp" "--producer" "declarations" "--phase" "1")
+      "" "could not run a contextual Datum producer"))
+    (expect (string-contains out "(roots (advance __cm-package-5))") out)))
+
+(def test-reenter-with-view () () (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(staged 1 (base (view ident (a) ((x (ref a U32))) (ref a U32) (project x)))"
+      "(emit answer () U32 (lift U32 42)))") " "))
+    (let-ok linked (risp-output (list String (risp-path) "compiler/compile.risp" "-" "--emit" "residual")
+      source "failed to link a base view"))
+    (let-ok out (risp-output (list String (risp-path) "compiler/compile.risp" "-" "--emit" "optimized")
+      (string-concat linked "") "failed to check the linked module"))
+    (expect (string-equal linked out) "rewrote an opaque view")))
+
+;; Use the kernel specializer as an independent oracle for both examples.
+;; Package names may differ. Only observable calls have to agree.
+(def call-advance () ((program String) (arg String)) (Result String)
+  (risp-output (list String (risp-path) "run" "-" "advance" arg) program "could not call advance"))
+
+(def compare-stages () ((path String)) (Result Unit)
+  (begin
+    (let-ok core (risp-output (list String (risp-path) "compiler/compile.risp"
+      (string-concat path "") "--emit" "staged" "--budget" "0") "" "could not elaborate example"))
+    (let-ok reference (risp-output (list String (risp-path) "residual" "-") core "kernel rejected staged IR"))
+    (let-ok actual (risp-output (list String (risp-path) "compiler/compile.risp" path "--emit" "lowered")
+      "" "could not lower example"))
+    (list-fold (list String "(word 0)" "(word 39)" "(word 4294967295)") (ok (unit))
+      (lambda ((prior (Result Unit)) (arg String)) (Result Unit)
+        (begin
+          (let-ok done prior)
+          (let-ok expected (call-advance (string-concat reference "") (string-concat arg "")))
+          (let-ok observed (call-advance (string-concat actual "") (string-concat arg "")))
+          (expect (string-equal expected observed) (string-concat "different result on " arg)))))))
+
+(def test-kernel-and-lowering-agree () () (Result Unit)
+  (begin
+    (let-ok open (compare-stages "compiler/examples/open-code.risp"))
+    (compare-stages "compiler/examples/advance.risp")))

@@ -1,15 +1,14 @@
 ;; A context abstraction checks once over opaque prefixes. Each parameter
 ;; denotes an open box over exactly one prefix. Its weakening must agree.
-(import "../../../bootstrap/reader.risp" lex-equal lex-identifier)
-(import "../tactic/syntax.risp" atom items head tail copy-map)
-(import "../data/terms.risp" join-args)
-(import "../tree.risp" same-node)
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "names.risp" fresh-prefix)
 (import "context.risp" bindings walk)
+(import "syntax.risp" atom items head tail copy-map join-args same-node)
 (import "std/test" expect)
 (export expand-contexts)
 
-(def internal () ((name String)) Json (json-string (string-concat "__cm-f-" name)))
-(def slot () ((name String)) Json (json-string (string-concat "__cm-p-" name)))
+(def internal () ((ns String) (name String)) Json (json-string (string-join (list String ns "f-" name) "")))
+(def slot () ((ns String) (name String)) Json (json-string (string-join (list String ns "p-" name) "")))
 (def bind () ((id Json) (value Json)) Json (json-array (list Json id value)))
 (def call-box () ((name Json) (args (List Json))) Json
   (json-array (list Json (json-string "clo") name (json-array args))))
@@ -103,21 +102,22 @@
 
 ;; Turn the schema into an ordinary box under a fresh telescope of formal
 ;; values. No names from any concrete context are in scope here.
-(def abstract-box () ((dep Bool) (schema (List Json))) (Result Json)
+(def abstract-box () ((ns String) (dep Bool) (schema (List Json))) (Result Json)
   (begin
     (let box (items (list-get-or schema 3 (json-null))))
+    (let markers (string-concat ns ""))
     ;; Each parameter maps to its prefix and its replacement expression.
     (let-ok names (bindings (json-array (list-map (items (list-get-or schema 2 (json-null)))
       (lambda ((entry Json)) Json
         (begin
           (let fields (items entry))
-          (let marker (slot (atom (list-get-or fields 0 (json-null)))))
+          (let marker (slot (string-concat markers "") (atom (list-get-or fields 0 (json-null)))))
           (bind (list-get-or fields 0 (json-null)) (bind (list-get-or fields 1 (json-null)) marker))))))))
     (let hidden (list-map (items (list-get-or schema 2 (json-null)))
       (lambda ((entry Json)) Json
         (begin
           (let fields (items entry))
-          (bind (slot (atom (list-get-or fields 0 (json-null)))) (list-get-or fields 2 (json-null)))))))
+          (bind (slot (string-concat ns "") (atom (list-get-or fields 0 (json-null)))) (list-get-or fields 2 (json-null)))))))
     (let params-all (join-args hidden (items (list-get-or box 1 (json-null)))))
     (let-ok telescope (domains dep params-all (copy-map (json-object names))))
     (let-ok result (replace-wk dep (list-get-or box 2 (json-null)) (copy-map (json-object names))))
@@ -149,7 +149,7 @@
 
 ;; Each actual receives the identity substitution for its own prefix only.
 ;; Its result is checked by application to the corresponding formal slot.
-(def instance () ((dep Bool) (spec (List Json)) (env (Map Json))) (Result Json)
+(def instance () ((ns String) (dep Bool) (spec (List Json)) (env (Map Json))) (Result Json)
   (begin
     (let name (atom (list-get-or spec 1 (json-null))))
     (let schema (items (map-get-or env name (json-null))))
@@ -180,15 +180,16 @@
           (let actual (call-box (json-string id) (identity-args (json-array prefix))))
           (ok (map-put acc key (bind (json-string group) actual)))))))
     (let bindings-for-call (copy-map (json-object values)))
+    (let labels (string-concat ns ""))
     (let actuals (list-map formals
       (lambda ((formal Json)) Json
         (begin
           (let key (head formal))
           (let binding (items (map-get-or bindings-for-call key (json-null))))
-          (bind (slot key) (list-get-or binding 1 (json-null)))))))
+          (bind (slot (string-concat labels "") key) (list-get-or binding 1 (json-null)))))))
     (let box (items (list-get-or schema 3 (json-null))))
     (let rest (items (list-get-or box 1 (json-null))))
-    (let call (call-box (internal name) (join-args actuals (identity-args (json-array rest)))))
+    (let call (call-box (internal (string-concat ns "") name) (join-args actuals (identity-args (json-array rest)))))
     (let-ok suffix (domains dep rest (copy-map (json-object values))))
     (let-ok ty (replace-wk dep (list-get-or box 2 (json-null)) values))
     (let params (json-array (join-args (field contexts 1) suffix)))
@@ -198,6 +199,7 @@
 ;; remain in the checked module, including ones with no instantiations.
 (def expand-contexts () ((dep Bool) (rows (List Json))) (Result (List Json))
   (begin
+    (let ns (fresh-prefix (json-array rows)))
     (let count (list-len rows))
     (let-ok nonempty (expect (if (is-zero count) #f #t) "expected a contextual emit"))
     (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json)))
@@ -220,9 +222,9 @@
           (let-ok parsed (if generic (schema-of (items (list-get-or row 2 (json-null))))
             (ok (list-get-or row 2 (json-null)))))
           (let schema (items parsed))
-          (let-ok value (if generic (abstract-box dep (items (json-array schema)))
+          (let-ok value (if generic (abstract-box (string-concat ns "") dep (items (json-array schema)))
             (if (string-equal tag "ctx-app")
-              (instance dep (items (json-array schema)) (copy-map (json-object env)))
+              (instance (string-concat ns "") dep (items (json-array schema)) (copy-map (json-object env)))
               (ok (list-get-or row 2 (json-null))))))
           (let box (items value))
           (let-ok shape (expect (if (lex-equal (list-len box) 4)
@@ -230,7 +232,7 @@
             "expected (box context type body)"))
           (let-ok vars (bindings (list-get-or box 1 (json-null))))
           (let entry (if generic (json-array schema) (json-array box)))
-          (let label (if generic (internal (string-concat name "")) (list-get-or row 1 (json-null))))
+          (let label (if generic (internal (string-concat ns "") (string-concat name "")) (list-get-or row 1 (json-null))))
           (let next (json-array (list Json (list-get-or row 0 (json-null)) label (json-array box))))
           (ok (pair (map-put env name entry) (list-push (field state 1) next)))))))
     (ok (field done 1))))

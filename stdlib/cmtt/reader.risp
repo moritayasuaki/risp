@@ -1,0 +1,202 @@
+;; Read full Risp source as token strings and lists. Leave literals in their
+;; original spelling so generated templates can be printed without coercion.
+(import "../../bootstrap/reader.risp" lex-equal lex-between lex-sub lex-text lex-valid-string
+  lex-identifier lex-valid-atom lex-tokens lex-scan lex-scan-sites lex-trees)
+(export core-read core-read-spans core-valid-token core-error-site)
+
+;; An absent or repeated suffix gives the empty string, never a number.
+(def unsuffix () ((raw String) (suffix String)) String
+  (begin
+    (let parts (string-split raw suffix))
+    (if (lex-equal (list-len parts) 2)
+      (if (string-equal (list-get-or parts 1 "") "") (list-get-or parts 0 "") "") "")))
+
+(def qualified () ((raw String)) Bool
+  (begin
+    (let names (string-split raw "."))
+    (if (lex-equal (list-len names) 2)
+      (if (lex-identifier (list-get-or names 0 ""))
+        (lex-identifier (list-get-or names 1 "")) #f) #f)))
+
+(def finite () ((number String)) Bool
+  (begin
+    (let parsed (parse-f64 number))
+    (if (field parsed 0) (f64-is-finite (field parsed 1)) #f)))
+
+;; Mirror kernel/src/read.rs and kernel/src/numbers.rs. Plain unsigned
+;; decimals must fit U32. Only a suffix, point or exponent selects F64.
+(def core-atom () ((raw String)) Bool
+  (if (lex-valid-atom (string-concat raw "")) #t
+  (if (if (string-contains raw ".") (qualified (string-concat raw "")) #f) #t
+  (if (string-contains raw "i64")
+    (begin (let n (parse-i64 (unsuffix raw "i64"))) (field n 0))
+  (if (string-contains raw "f64") (finite (unsuffix raw "f64"))
+  (if (if (string-contains raw ".") #t (if (string-contains raw "e") #t (string-contains raw "E")))
+    (finite raw) #f))))))
+
+;; Hand-built trees must not smuggle in delimiters, a second token or a
+;; comment. Re-scan string literals and insist on exactly the input bytes.
+(def core-valid-token () ((token String)) Bool
+  (if (string-contains token "\"")
+    (match-result (lex-tokens (string-concat token "") "")
+      (ok words (if (lex-equal (list-len words) 1)
+        (string-equal (list-get-or words 0 "") token) #f))
+      (err _ #f))
+    (core-atom token)))
+
+(def core-read () ((source String)) (Result (List Json))
+  (begin
+    (let-ok tokens (lex-scan source "" #f))
+    (core-trees tokens)))
+
+(def core-trees () ((tokens (List String))) (Result (List Json))
+  (begin
+    (let-ok checked (list-fold tokens (ok (list String))
+      (lambda ((prior (Result (List String))) (token String)) (Result (List String))
+        (begin
+          (let-ok words prior)
+          ;; The scanner already validated quoted literals.
+          (if (if (string-equal token "(") #t (if (string-equal token ")") #t
+                (if (string-contains token "\"") #t (core-atom (string-concat token "")))))
+            (ok (list-push words token))
+            (err (List String) (string-concat "invalid atom " token)))))))
+    (lex-trees checked)))
+
+;; Every formatted U32 is a valid JSON number.
+(def offset-number () ((offset U32)) Json
+  (begin (let n (json-number (format-u32 offset))) (field (field n 1) 0)))
+
+;; Consume the scanner's ranges in source order along a validated tree.
+;; A list consumes an opening and closing token around its children.
+;; Thread the range table through recursion without copying it.
+(def span-trees () ((forms (List Json)) (start U32) (sites (List (Pair U32 U32))))
+    (Pair (List Json) (Pair U32 (List (Pair U32 U32))))
+  (begin
+    (let-mut spans (list Json))
+    (let-mut index start)
+    (let-mut ranges sites)
+    (for-each node forms
+      (begin
+        (let first (list-get-or ranges index (pair 0 0)))
+        (let children (json-as-array node))
+        (let-mut inner (list Json))
+        (drop (if (field children 0)
+          (begin
+            (let nested (span-trees (field children 1) (add index 1) ranges))
+            (assign-root inner (field nested 0))
+            (assign-root index (field (field nested 1) 0))
+            (assign-root ranges (field (field nested 1) 1))
+            (unit))
+          (unit)))
+        (let last (list-get-or ranges index (pair 0 0)))
+        (let lo (offset-number (field first 0)))
+        (let hi (offset-number (field last 1)))
+        (assign-root spans (list-push spans (json-array (list Json lo hi (json-array inner)))))
+        (assign-root index (add index 1))
+        (unit)))
+    (pair spans (pair index ranges))))
+
+;; One [start, end, children] tree per source form, with zero-based UTF-8
+;; byte offsets. End is exclusive. Atoms have no child spans.
+(def core-read-spans () ((source String)) (Result (Pair (List Json) (List Json)))
+  (begin
+    (let-ok scanned (lex-scan-sites source "" #f #t))
+    (let-ok forms (core-trees (field scanned 0)))
+    (let trees (json-as-array (json-array forms)))
+    (let result (span-trees (field trees 1) 0 (field scanned 1)))
+    (ok (pair forms (field result 0)))))
+
+;; The scanner reports the opening quote. Refine that to the first bad
+;; escape or raw control byte, as in kernel/src/read.rs. An escape is at
+;; most ten ASCII bytes, including the backslash and Unicode braces.
+(def string-error-site () ((source String) (start U32)) U32
+  (begin
+    (let-mut i 0)
+    (let-mut previous 0)
+    (let-mut site start)
+    (let-mut escape (list U32))
+    (let-mut done #f)
+    (for-each b (bytes-to-list (bytes-from-utf8 source))
+      (begin
+        (drop (if (if done #f (i64-lt (u32-to-i64 start) (u32-to-i64 i)))
+          (if (is-zero (list-len escape))
+            (if (lex-equal b 92)
+              (begin (assign-root site i) (assign-root escape (list U32 b)) (unit))
+            (if (if (lex-between b 0 31) #t (lex-equal b 127))
+              (begin (assign-root site i) (assign-root done #t) (unit))
+            (if (if (lex-equal previous 194) (lex-between b 128 159) #f)
+              (begin (assign-root site (lex-sub i 1)) (assign-root done #t) (unit))
+              (unit))))
+            (if (lex-between b 128 255) (begin (assign-root done #t) (unit))
+              (begin
+                (assign-root escape (list-push escape b))
+                (if (lex-valid-string (lex-text (list-map escape (lambda ((x U32)) U32 x))))
+                  (begin (assign-root escape (list U32)) (assign-root site start) (unit))
+                  (begin (assign-root done (lex-equal (list-len escape) 10)) (unit))))))
+          (unit)))
+        (assign-root previous b)
+        (assign-root i (add i 1))
+        (unit)))
+    site))
+
+;; Non-ASCII inside a bare token is reported at its first non-ASCII byte.
+(def atom-error-site () ((token String) (start U32)) U32
+  (begin
+    (let-mut i start)
+    (let-mut found #f)
+    (for-each b (bytes-to-list (bytes-from-utf8 token))
+      (if found (unit)
+        (if (lex-between b 128 255) (begin (assign-root found #t) (unit))
+          (begin (assign-root i (add i 1)) (unit)))))
+    (if found i start)))
+
+;; Token sites exclude comments and keep each quoted string intact.
+;; Remember the innermost open list for an end-of-input error.
+(def token-error-site () ((tokens (List String)) (sites (List (Pair U32 U32))) (invalid String)) U32
+  (begin
+    (let-mut starts (map-empty U32))
+    (let-mut depth 0)
+    (let-mut index 0)
+    (let-mut site 0)
+    (let-mut found #f)
+    (for-each token tokens
+      (begin
+        (let bounds (list-get-or sites index (pair 0 0)))
+        (let start (field bounds 0))
+        (drop (if found (unit)
+          (if (string-equal invalid "")
+            (if (string-equal token "(")
+              (if (lex-equal depth 256)
+                (begin (assign-root site start) (assign-root found #t) (unit))
+                (begin
+                  (assign-root depth (add depth 1))
+                  (assign-root starts (map-put starts (format-u32 depth) start))
+                  (unit)))
+            (if (string-equal token ")")
+              (if (is-zero depth)
+                (begin (assign-root site start) (assign-root found #t) (unit))
+                (begin (assign-root depth (lex-sub depth 1)) (unit)))
+              (unit)))
+            (if (string-equal token invalid)
+              (begin (assign-root site (atom-error-site token start)) (assign-root found #t) (unit))
+              (unit)))))
+        (assign-root index (add index 1))
+        (unit)))
+    (if found site (map-get-or starts (format-u32 depth) 0))))
+
+;; Only called with a core-read-spans error. Scanner errors carry byte
+;; positions. Later errors need the token sites discarded on failure.
+(def core-error-site () ((source String) (message String)) U32
+  (begin
+    (let parts (string-split (string-concat message "") " at byte "))
+    (if (lex-equal (list-len parts) 2)
+      (begin
+        (let parsed (parse-u32 (list-get-or parts 1 "")))
+        (let start (field parsed 1))
+        (if (string-equal (list-get-or parts 0 "") "non-ASCII comment")
+          start (string-error-site source start)))
+      (match-result (lex-scan-sites source "" #f #t)
+        (ok scanned
+          (token-error-site (field scanned 0) (field scanned 1)
+            (list-get-or (string-split message "invalid atom ") 1 "")))
+        (err _ 0)))))

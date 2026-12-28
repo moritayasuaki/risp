@@ -1,0 +1,198 @@
+;; Resolve a cursor against the original syntax and UTF-8 byte ranges
+;; preserved by preparation. Only traverse the scope containing the caret.
+(import "../../bootstrap/reader.risp" lex-identifier lex-equal)
+(import "../../stdlib/cmtt/syntax.risp" atom items head tail copy-map join-args)
+(import "../../stdlib/cmtt/locations.risp" child offsets)
+(import "../../stdlib/cmtt/diagnostics.risp" index-of)
+(export editor-symbol)
+
+(def hit () ((cursor U32) (span Json) (leaf Bool)) Bool
+  (begin
+    (let endpoints (items span))
+    (let lo (index-of (list-get-or endpoints 0 (json-null))))
+    (let hi (index-of (list-get-or endpoints 1 (json-null))))
+    (if (i64-le (u32-to-i64 lo) (u32-to-i64 cursor))
+      (if (i64-lt (u32-to-i64 cursor) (u32-to-i64 hi)) #t
+        (if leaf (lex-equal cursor hi) #f))
+      #f)))
+
+(def register () ((env (Map Json)) (key String) (kind String) (site Json) (tree Json)) (Map Json)
+  (begin
+    (let tagged (map-put (offsets site) "kind" (json-string kind)))
+    (map-put env key (json-object (map-put tagged "declaration" tree)))))
+
+;; LF and executable names have independent namespaces. Keep the original
+;; emit, never a generated wrapper or a private helper, as the jump target.
+(def collect () ((env (Map Json)) (tree Json) (span Json)) (Map Json)
+  (begin
+    (let row (items tree))
+    (let sites (items span))
+    (let op (head (json-array row)))
+    (let proof (if (string-equal op "family") #t
+      (if (string-equal op "theorem") #t (string-equal op "rule"))))
+    (if (if proof #t (if (string-equal op "def") #t
+          (if (string-equal op "emit") #t (string-equal op "letbox"))))
+      (begin
+        (let name (atom (list-get-or row 1 (json-null))))
+        (register env (string-concat (if proof "lf:" "core:") name) op
+          (child (json-array sites) 1) (json-array row)))
+      (if (if (string-equal op "base") #t (if (string-equal op "staged") #t
+          (if (string-equal op "contextual") #t (string-equal op "lf"))))
+        (collect-all env (tail (json-array row)) (tail (list-get-or sites 2 (json-null))))
+        env))))
+
+(def collect-all () ((env (Map Json)) (nodes (List Json)) (sites (List Json))) (Map Json)
+  (begin
+    (let-mut table env)
+    (let-mut i 0)
+    (for-each node nodes
+      (begin
+        (assign-root table (collect table node (list-get-or sites i (json-null))))
+        (assign-root i (add i 1))
+        (unit)))
+    table))
+
+(def bind () ((env (Map Json)) (kind String) (form Json) (span Json) (i U32)) (Map Json)
+  (begin
+    (let row (items form))
+    (let name (atom (list-get-or row i (json-null))))
+    (register env name kind (child span i) (json-array row))))
+
+(def params () ((forms Json) (span Json)) (Map Json)
+  (begin
+    (let loc (items span))
+    (let-mut scope (map-empty Json))
+    (let-mut i 0)
+    (for-each row (items forms)
+      (begin
+        (assign-root scope (bind scope "parameter" row (child (json-array loc) i) 0))
+        (assign-root i (add i 1))
+        (unit)))
+    scope))
+
+;; Only earlier statements in a begin are in scope. A let initializer
+;; still sees the earlier binding of its name.
+(def preceding () ((scope (Map Json)) (tree Json) (span Json) (i U32)) (Map Json)
+  (begin
+    (let loc (items span))
+    (let-mut local scope)
+    (let-mut j 0)
+    (for-each part (items tree)
+      (begin
+        (let row (items part))
+        (drop (if (if (i64-lt (u32-to-i64 j) (u32-to-i64 i)) (string-equal (head (json-array row)) "let") #f)
+          (begin (assign-root local (bind local "let" (json-array row) (child (json-array loc) j) 1)) (unit))
+          (unit)))
+        (assign-root j (add j 1))
+        (unit)))
+    local))
+
+(def scopes () ((stack (List Json)) (tree Json) (span Json) (i U32) (cursor U32)) (List Json)
+  (begin
+    (let row (items tree))
+    (let loc (items span))
+    (let op (head (json-array row)))
+    (let fn (string-equal op "def"))
+    (let box (if (string-equal op "box") #t (string-equal op "code")))
+    (let escape (if (string-equal op "clo") #t (string-equal op "splice")))
+    (let index (if fn 3 1))
+    ;; A box opens a fresh scope. Only an escape's producer goes back
+    ;; one level. Actual arguments are evaluated in the current scope.
+    (if (if (if fn #t box) (if (lex-equal i index) #t (lex-equal i (add index 2))) #f)
+      (begin
+        (let frame (params (list-get-or row index (json-null)) (child (json-array loc) index)))
+        (join-args (list Json (json-object frame)) stack))
+    (if (if escape (lex-equal i 3) #f) (tail (json-array stack))
+      (begin
+        (let env (copy-map (list-get-or stack 0 (json-null))))
+        (let pi (string-equal op "Pi"))
+        (let acc (if pi 1 2))
+        ;; The new binder is visible in its body and at its own name,
+        ;; never in the domain of a Pi or a fold's initial value.
+        (let bound (if (if pi #t (string-equal op "fold-u32"))
+          (if (lex-equal i (add acc 1)) #t
+            (if (lex-equal i acc) (hit cursor (child (child (json-array loc) i) 0) #t) #f))
+          #f))
+        (let inner (if (string-equal op "begin") (preceding env (json-array row) (json-array loc) i)
+          (if (if (string-equal op "let") (lex-equal i 1)
+                (if (string-equal op "lam") #t
+                (if (string-equal op "glet") (if (lex-equal i 1) #t (lex-equal i 4)) #f)))
+            (bind env op (json-array row) (json-array loc) 1)
+          (if bound
+            (bind env op (list-get-or row acc (json-null)) (child (json-array loc) acc) 0)
+            env))))
+        (join-args (list Json (json-object inner)) (tail (json-array stack))))))))
+
+(def symbol-at () ((globals (Map Json)) (stack (List Json)) (name String) (proof Bool)
+    (call Bool) (cursor U32)) Json
+  (if (lex-identifier (string-concat name ""))
+    (begin
+      (let scope (copy-map (list-get-or stack 0 (json-null))))
+      (let global-key (string-concat (if proof "lf:" "core:") (string-concat name "")))
+      (let local (map-get-or scope name (json-null)))
+      (let site (copy-map local))
+      ;; A named call denotes its global function even when a parameter
+      ;; has the same spelling. A parameter's own declaration comes first.
+      (let range (json-array (list Json (map-get-or site "start" (json-null)) (map-get-or site "end" (json-null)))))
+      (let use-local (if (map-has scope name) (if call (hit cursor range #t) #t) #f))
+      (let declaration (if use-local site (copy-map (map-get-or globals global-key (json-null)))))
+      (let result (if (map-has declaration "kind") declaration
+        (map-put (offsets (json-null)) "kind" (json-string "syntax"))))
+      (json-object (map-put result "name" (json-string name))))
+    (json-null)))
+
+(def find-symbol () ((globals (Map Json)) (stack (List Json)) (form Json) (span Json)
+    (cursor U32) (proof Bool)) Json
+  (begin
+    (let loc (items span))
+    (let row (items form))
+    (let op (head (json-array row)))
+    (let-mut answer (json-null))
+    (let-mut i 0)
+    (for-each node (items (json-array row))
+      (begin
+        (let site (child (json-array loc) i))
+        (let leaf (string-equal (json-kind node) "string"))
+        (let quoted (if (if proof #t (is-zero i)) #f (if (string-equal op "quote") #t (string-equal op "symbol"))))
+        (drop (if (if quoted #f (hit cursor (child (json-array loc) i) leaf))
+          (begin
+            (let frames (scopes (items (json-array stack)) (json-array row) (json-array loc) i cursor))
+            (let table (copy-map (json-object globals)))
+            (let target (if (lex-equal i 1) (if (string-equal op "core") #t
+              (if (string-equal op "by-run") #t (string-equal op "by-affine"))) #f))
+            (let found (if leaf
+              (symbol-at table frames (atom node) (if target #f proof) (if target #t (is-zero i)) cursor)
+              (find-symbol table frames node site cursor proof)))
+            (assign-root answer found)
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    answer))
+
+(def editor-symbol () ((image Json) (cursor U32)) Json
+  (begin
+    (let data (copy-map image))
+    (let staged (if (is-zero (list-len (items (map-get-or data "phases" (json-null))))) #f #t))
+    (let syntax (map-get-or data "input" (json-null)))
+    (let spans (map-get-or data "spans" (json-null)))
+    (let nodes (if staged (list Json syntax) (items syntax)))
+    (let sites (if staged (list Json spans) (items spans)))
+    (let n (list-len nodes))
+    (let roots (join-args nodes (items (map-get-or data "proofs" (json-null)))))
+    (let ranges (join-args sites (items (map-get-or data "proofSpans" (json-null)))))
+    (let globals (collect-all (map-empty Json) (items (json-array roots)) (items (json-array ranges))))
+    (let-mut i 0)
+    (let-mut answer (json-null))
+    (for-each root roots
+      (begin
+        (let site (list-get-or ranges i (json-null)))
+        (drop (if (hit cursor (list-get-or ranges i (json-null)) #f)
+          (begin
+            (assign-root answer (find-symbol (copy-map (json-object globals)) (list Json) root site
+              cursor (i64-ge (u32-to-i64 i) (u32-to-i64 n))))
+            (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    answer))

@@ -1,0 +1,107 @@
+;; Review an unsaved, closed buffer. The caller owns the snapshot, path
+;; label and delivery of the result. Neither inspection nor navigation
+;; executes the user's definitions or asks the host to open a file.
+(import "../../stdlib/cmtt.risp" cmtt-prepare-restricted-report)
+(import "../../stdlib/cmtt/syntax.risp" items atom copy-map render)
+(import "../../stdlib/cmtt/diagnostics.risp" diagnostic problem during)
+(import "editor.risp" editor-action)
+(import "symbols.risp" editor-symbol)
+(export editor-review)
+
+(def review-error () ((source String) (message String) (offset U32)) Json
+  (begin
+    (let size (bytes-len (bytes-from-utf8 (string-concat source ""))))
+    (let pos (if (i64-le (u32-to-i64 offset) size) offset 0))
+    (let issue (during "editor" (problem "InterfaceError" message pos)))
+    (let report (copy-map (diagnostic source issue)))
+    (json-object (map-put report "checker" (json-string "risp-restricted")))))
+
+(def signatures () ((image Json)) String
+  (begin
+    (let data (copy-map image))
+    (let types (copy-map (map-get-or data "signatures" (json-null))))
+    (let-mut lines (list String "Checked · No expressions run" "" "Public signatures"))
+    (for-each name (items (map-get-or data "public" (json-null)))
+      (begin
+        (let key (atom name))
+        (let sig (copy-map (map-get-or types key (json-null))))
+        (let line (string-join (list String key (render (map-get-or sig "parameters" (json-null)))
+          "→" (render (map-get-or sig "result" (json-null)))) " "))
+        (assign-root lines (list-push lines line))
+        (unit)))
+    (let n (list-len (items (map-get-or data "proofs" (json-null)))))
+    (string-join (list-push lines (string-concat "Checked LF blocks  " (format-u32 n))) "\n")))
+
+(def stages () ((image Json)) String
+  (begin
+    (let data (copy-map image))
+    (let history (items (map-get-or data "phases" (json-null))))
+    (let trace (if (is-zero (list-len history)) "No staged envelope in this draft."
+      (string-join (list-map history (fn-val render)) "\n\n")))
+    (let forms (items (map-get-or data "forms" (json-null))))
+    (let linked (string-join (list-map forms (fn-val render)) "\n"))
+    (string-join (list String trace "Residual definitions" linked) "\n\n")))
+
+(def syntax-help () ((name String)) String
+  (if (string-equal name "add") "Adds two U32 values, wrapping modulo 2^32."
+  (if (string-equal name "if") "Checks both branches and evaluates only the selected one."
+  (if (if (string-equal name "box") #t (string-equal name "code"))
+    "Builds a code package in a fresh parameter scope."
+  (if (if (string-equal name "clo") #t (string-equal name "splice"))
+    "Gets a package from the preceding phase and supplies its arguments here."
+  (if (string-equal name "lift") "Packages a scalar computed by the generator."
+  (if (string-equal name "by-run") "Checks a word computation up to its written derivation height."
+  (if (string-equal name "by-affine") "Derives the coefficients of a word function modulo 2^32."
+    "No declaration in this buffer."))))))))
+
+(def navigation () ((detail Json) (jump Bool)) String
+  (begin
+    (let site (copy-map detail))
+    (let kind (atom (map-get-or site "kind" (json-null))))
+    (let name (atom (map-get-or site "name" (json-null))))
+    (let defined (map-has site "declaration"))
+    (let target (if (if defined jump #f)
+      (string-join (list String "JUMP" (json-stringify (map-get-or site "start" (json-null)))
+        (json-stringify (map-get-or site "end" (json-null)))) " ") "-"))
+    (let content (if defined (render (map-get-or site "declaration" (json-null)))
+      (syntax-help (string-concat name ""))))
+    (string-join (list String target (string-join (list String kind name) " ") content) "\n")))
+
+;; Produce the same program image for all modes. Text is a presentation
+;; of that checked snapshot, never a second staging or proof replay.
+(def editor-review () ((source String) (budget U32) (mode String) (cursor U32)) Json
+  (begin
+    ;; Accept only the two read-only requests from the source editor
+    ;; controller. Run, save and session management belong to the host.
+    (let requests (editor-action (string-concat mode "") #f #f #f))
+    (let request (list-get-or requests 0 ""))
+    (let check (string-equal request "start-review"))
+    (let trace (string-equal mode "stages"))
+    (let jump (string-equal mode "definition"))
+    (let browse (if jump #t (string-equal mode "explain")))
+    (if (if check #t (string-equal request "inspect"))
+      (begin
+        (let report (copy-map (cmtt-prepare-restricted-report (string-concat source "") budget)))
+        (if (map-has report "program")
+          (begin
+            (let image (map-get-or report "program" (json-null)))
+            (let tagged (map-put report "mode" (json-string mode)))
+            (if browse
+              (begin
+                (let hit (editor-symbol image cursor))
+                (if (string-equal (json-kind hit) "null")
+                  (review-error source "Place the cursor on a symbol in the source." cursor)
+                  (begin
+                    (let info (copy-map hit))
+                    (let text (navigation (json-object info) jump))
+                    (let selected (map-put tagged "symbol" (json-object info)))
+                    (json-object (map-put selected "text" (json-string text))))))
+              (begin
+                (let text (if check (signatures image) (if trace (stages image)
+                  (begin
+                    (let data (copy-map image))
+                    (string-concat "No imports in this closed module.\nPublic functions  "
+                      (render (map-get-or data "public" (json-null))))))))
+                (json-object (map-put tagged "text" (json-string text))))))
+          (json-object report)))
+      (review-error source "Unknown editor review mode." cursor))))

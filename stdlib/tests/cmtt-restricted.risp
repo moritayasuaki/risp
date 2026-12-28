@@ -1,0 +1,121 @@
+;; The same assertions run under both 'test' and a grant-free 'restricted'
+;; invocation of the linked script. main must have an empty effect row.
+(import "../cmtt.risp" cmtt-check-restricted cmtt-prepare-restricted
+  cmtt-prepare-restricted-report cmtt-verify-lf-restricted)
+(import "../cmtt/syntax.risp" items atom render copy-map same-node)
+(import "../cmtt/reader.risp" core-read)
+(import "std/test" expect)
+(export main test-local-ordinary test-local-lf-blocks test-local-generated-proof
+  test-local-program-failures test-local-template-checks test-local-restrictions)
+
+(def result () ((report Json) (class String) (phase String)) (Result Unit)
+  (begin
+    (let data (copy-map report))
+    (let yes (string-equal class ""))
+    (let-ok labelled (expect (string-equal (atom (map-get-or data "checker" (json-null))) "risp-restricted")
+      "missing checker identity"))
+    (let-ok flag (expect (same-node (map-get-or data "ok" (json-null)) (json-bool yes))
+      (json-stringify (json-object data))))
+    (if yes (ok (unit))
+      (begin
+        (let-ok atomic (expect (if (map-has data "program") #f #t) "partial program returned"))
+        (let-ok kind (expect (string-equal (atom (map-get-or data "class" (json-null))) class)
+          (json-stringify (json-object data))))
+        (expect (string-equal (atom (map-get-or data "phase" (json-null))) phase)
+          (json-stringify (json-object data)))))))
+
+(def inc () () String
+  "(staged 1 (base) (emit inc (U32) U32 (code ((x U32)) U32 (add x (splice () U32 (lift U32 1))))))")
+
+(def fact () ((height String)) String
+  (string-join (list String "(lf (theorem at41 (Returns (core inc) 41 42) (by-run inc 41 " height ")))") ""))
+
+(def test-local-ordinary () () (Result Unit)
+  (begin
+    ;; Checking a definition must never execute its body.
+    (let-ok loop (result (cmtt-check-restricted "(def loop () () U32 (loop))") "" ""))
+    (let-ok ordinary (result (cmtt-check-restricted (string-join (list String (fact "3")
+      "(def inc () ((x U32)) U32 (add x 1))"
+      "(lf (theorem affine (WordAffine (core inc) 1 1) (by-affine inc)))") "\n")) "" ""))
+    (let-ok moved (result (cmtt-check-restricted "(def twice () ((x Datum)) Datum (cons x x))")
+      "StaticError" "check"))
+    (let-ok wrong (result (cmtt-check-restricted "(def dead () () U32 (if #t 1 #f))") "StaticError" "check"))
+    (result (cmtt-check-restricted "(def bad () () U32 (missing))") "FrontError" "check")))
+
+(def test-local-lf-blocks () () (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(lf (family Prop type) (family Holds (Pi (p Prop) type)))"
+      "(lf (theorem id (Pi (p Prop) (Pi (h (Holds p)) (Holds p))) (lam p (lam h h))))") "\n"))
+    (let-ok checked (result (cmtt-check-restricted (string-concat source "")) "" ""))
+    (let-ok trees (core-read source))
+    (let-ok structured (cmtt-verify-lf-restricted trees))
+    (let bad (json-array (list Json (json-string "lf") (json-string "theorem bad Word 1"))))
+    (let-ok safe (match-result (cmtt-verify-lf-restricted (list Json bad))
+      (ok _ (err Unit "accepted a multi-token atom"))
+      (err _ (ok (unit)))))
+    (let-ok protected (result (cmtt-check-restricted "(lf (rule fake Word))") "StaticError" "proof"))
+    (result (cmtt-check-restricted "(lf (family Prop type) (theorem bad Prop 1))")
+      "StaticError" "proof")))
+
+(def test-local-generated-proof () () (Result Unit)
+  (begin
+    (let source (string-join (list String (inc) (fact "5")) "\n"))
+    (let-ok checked (cmtt-prepare-restricted source))
+    (let image (copy-map checked))
+    (let-ok marker (expect (string-equal (atom (map-get-or image "checker" (json-null))) "risp-restricted")
+      "unmarked image"))
+    (let-ok public (expect (string-equal (render (map-get-or image "public" (json-null))) "(inc)") "private leak"))
+    (let-ok kept (expect (string-equal (render (map-get-or image "proofs" (json-null)))
+      (string-join (list String "(" (fact "5") ")") "")) "lost proof trees"))
+    (let forms (items (map-get-or image "forms" (json-null))))
+    (let-ok linked (result (cmtt-check-restricted (string-join (list-map forms (fn-val render)) "\n")) "" ""))
+    (let ctx (string-join (list String (fact "4")
+      "(contextual (phases 2) (base) (emit inc (U32) U32"
+      "(box () (Code (U32) U32) (box ((x U32)) U32 (add x 1)))))") "\n"))
+    (result (cmtt-prepare-restricted-report ctx 100) "" "")))
+
+(def test-local-program-failures () () (Result Unit)
+  (begin
+    (let-ok read (result (cmtt-check-restricted " (lf") "ReadError" "read"))
+    (let-ok bound (result (cmtt-prepare-restricted-report (string-concat (inc) (fact "4")) 50)
+      "StaticError" "proof"))
+    (let-ok forged (result (cmtt-prepare-restricted-report (string-concat (inc)
+      "(lf (theorem guessed WordFn (core __cm-package-1)))") 50) "FrontError" "proof"))
+    (let-ok stale (result (cmtt-prepare-restricted-report (string-concat (inc)
+      "(lf (theorem stale (Returns (core inc) 41 43) (by-run inc 41 5)))") 50) "StaticError" "proof"))
+    (let-ok out (result (cmtt-prepare-restricted-report (string-concat (inc) (fact "5")) 0) "Limit" "build"))
+    (result (cmtt-check-restricted (string-join (list String
+      "(def loop () ((x U32)) U32 (loop x))"
+      "(lf (theorem bad (Returns (core loop) 0 0) (by-run loop 0 4294967295)))") "\n")) "Limit" "proof")))
+
+(def test-local-template-checks () () (Result Unit)
+  (begin
+    (let source "(staged 1 (base) (emit bad () U32 (if #t (lift U32 42) (code () U32 #f))))")
+    (let report (copy-map (cmtt-prepare-restricted-report source 0)))
+    (let-ok dead (result (json-object report) "StaticError" "check"))
+    (let-ok site (expect (string-equal (json-stringify (map-get-or report "offset" (json-null))) "68")
+      "lost template site"))
+    (let-ok unknown (result (cmtt-prepare-restricted-report
+      "(contextual (emit bad (box () U32 (missing))))" 0) "FrontError" "check"))
+    (result (cmtt-prepare-restricted-report
+      "(staged 1 (base) (emit x () Unit (if #t (lift Unit (unit)) (code () Unit (print 42)))))" 0)
+      "FrontError" "check")))
+
+(def test-local-restrictions () () (Result Unit)
+  (begin
+    (let-ok stage (result (cmtt-check-restricted (inc)) "FrontError" "check"))
+    (let-ok import (result (cmtt-check-restricted "(import \"std/test\" expect)") "FrontError" "check"))
+    (let-ok export (result (cmtt-check-restricted "(export unknown)") "FrontError" "check"))
+    (let-ok generic (result (cmtt-check-restricted "(def id (A) ((x A)) A x)") "FrontError" "check"))
+    (let-ok host (result (cmtt-check-restricted "(def run () () Unit (print 1))") "FrontError" "check"))
+    (result (cmtt-check-restricted "(lf (theorem f WordFn (file-writer f)))") "FrontError" "proof")))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok ordinary (test-local-ordinary))
+    (let-ok blocks (test-local-lf-blocks))
+    (let-ok generated (test-local-generated-proof))
+    (let-ok failures (test-local-program-failures))
+    (let-ok templates (test-local-template-checks))
+    (test-local-restrictions)))

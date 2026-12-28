@@ -1,0 +1,337 @@
+;; Denote a checked generator by applying its code to symbolic arguments.
+;; This interpreter never elaborates, allocates packages or runs a pass.
+;; A scope stack records the environments at successive quotation levels.
+;; A value is a word expression, (suspended parameters body stack type), or
+;; (lifted expression). Each evaluation returns remaining fuel and a value.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../../stdlib/cmtt/syntax.risp" atom items tail head copy-map join-args)
+(import "../../stdlib/cmtt/phase-core.risp" after-fields)
+(import "affine.risp" linear)
+(import "std/test" expect)
+(export staged-expression phase-expression ordinary-expression)
+
+(def extend () ((scopes (List Json)) (name String) (value Json)) (List Json)
+  (begin
+    (let current (copy-map (list-get-or scopes 0 (json-null))))
+    (let fresh (json-object (map-put current name value)))
+    (join-args (list Json fresh) (tail (json-array scopes)))))
+
+;; Sharing in lets can expand an expression exponentially. Bound the
+;; expanded syntax as well as the visits needed to interpret it.
+(def bounded () ((fuel U32) (v Json)) (Result (Pair U32 Json))
+  (begin
+    (let-ok small (expect (i64-le (bytes-len (bytes-from-utf8 (json-stringify v))) +16384)
+      "staging proof expression too large"))
+    (ok (pair fuel v))))
+
+(def suspend () ((params Json) (ty Json) (body Json) (scopes (List Json))) Json
+  (json-array (list Json (json-string "suspended") params body (json-array scopes) ty)))
+
+;; Each activation starts with a fresh local environment. A splice inside
+;; its body will refer to the captured stack, never to the dynamic caller.
+(def enter () ((defs (Map Json)) (fuel U32) (code Json) (args (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let xs (items code))
+    (let tag (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal tag "lifted")
+      (begin
+        (let-ok empty (expect (is-zero (list-len args)) "expected nullary lift in staging proof"))
+        (ok (pair fuel (list-get-or xs 1 (json-null)))))
+      (begin
+        (let params (items (list-get-or xs 1 (json-null))))
+        (let-ok shape (expect (if (string-equal tag "suspended")
+          (lex-equal (list-len params) (list-len args)) #f) "invalid code application in staging proof"))
+        (let-ok env (list-fold params (ok (map-empty Json))
+          (lambda ((prior (Result (Map Json))) (param Json)) (Result (Map Json))
+            (begin
+              (let-ok local prior)
+              (let p (items param))
+              (let i (if (string-equal (atom (list-get-or p 0 (json-null))) "mut") 1 0))
+              (let-ok owned (expect (lex-equal (list-len p) (add i 2))
+                "staging proof needs owned parameters"))
+              (let arg (list-get-or args (map-len local) (json-null)))
+              (ok (map-put local (atom (list-get-or p i (json-null))) arg))))))
+        (let scopes (join-args (list Json (json-object env)) (items (list-get-or xs 3 (json-null)))))
+        (interpret defs scopes fuel (list-get-or xs 2 (json-null)))))))
+
+(def call () ((defs (Map Json)) (scopes (List Json)) (fuel U32) (code Json) (actuals (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let globals (json-object (copy-map (json-object defs))))
+    (let-ok evaluated (list-fold actuals (ok (pair fuel (list Json)))
+      (lambda ((prior (Result (Pair U32 (List Json)))) (expr Json)) (Result (Pair U32 (List Json)))
+        (begin
+          (let-ok acc prior)
+          (let-ok next (interpret (copy-map globals) (items (json-array scopes)) (field acc 0) expr))
+          (ok (pair (field next 0) (list-push (field acc 1) (field next 1))))))))
+    (enter defs (field evaluated 0) code (field evaluated 1))))
+
+;; Match by the declared interface. Explicit clo labels can be different
+;; from the producer's local parameter names. All actuals use one scope.
+(def named () ((params Json) (actuals Json)) (Result (List Json))
+  (begin
+    (let entries (items actuals))
+    (let formals (items params))
+    (let-ok arity (expect (lex-equal (list-len formals) (list-len entries))
+      "staging proof expected a total substitution"))
+    (list-fold formals (ok (list Json))
+      (lambda ((prior (Result (List Json))) (param Json)) (Result (List Json))
+        (begin
+          (let-ok ordered prior)
+          (let label (head param))
+          (let found (list-filter (items (json-array entries))
+            (lambda ((entry Json)) Bool (string-equal (head entry) label))))
+          (let-ok exactly-one (expect (lex-equal (list-len found) 1) "invalid named substitution in staging proof"))
+          (let hit (items (list-get-or found 0 (json-null))))
+          (ok (list-push ordered (list-get-or hit 1 (json-null)))))))))
+
+(def escape () ((defs (Map Json)) (scopes (List Json)) (fuel U32) (xs (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let short (lex-equal (list-len xs) 3))
+    (let producer (list-get-or xs (if short 1 3) (json-null)))
+    (let-ok out (interpret (copy-map (json-object defs)) (tail (json-array scopes)) fuel producer))
+    (let code (items (field out 1)))
+    (let-ok args (if (string-equal (atom (list-get-or xs 0 (json-null))) "splice")
+      (ok (after-fields xs 4))
+      (named (if short (list-get-or code 1 (json-null)) (list-get-or xs 1 (json-null)))
+        (list-get-or xs (if short 2 4) (json-null)))))
+    (call defs scopes (field out 0) (json-array code) args)))
+
+(def statements () ((defs (Map Json)) (scopes (List Json)) (fuel U32) (xs (List Json)) (i U32))
+    (Result (Pair U32 Json))
+  (if (lex-equal (add i 1) (list-len xs))
+    (interpret defs scopes fuel (list-get-or xs i (json-null)))
+    (begin
+      (let row (items (list-get-or xs i (json-null))))
+      (let op (atom (list-get-or row 0 (json-null))))
+      (let binding (string-equal op "let"))
+      (let-ok allowed (expect (if binding #t (string-equal op "drop"))
+        "unsupported statement in staging proof"))
+      (let rhs (list-get-or row (lex-sub (list-len row) 1) (json-null)))
+      (let-ok value (interpret (copy-map (json-object defs)) (items (json-array scopes)) fuel rhs))
+      (let next (if binding (extend scopes (atom (list-get-or row 1 (json-null))) (field value 1)) scopes))
+      (statements defs next (field value 0) xs (add i 1)))))
+
+;; Only closed tests can select a branch for an affine projection.
+(def known-test () ((test Json)) (Pair Bool Bool)
+  (begin
+    (let values (list Json test))
+    (let zero (string-equal (head (list-get-or values 0 (json-null))) "zero"))
+    (let raw (list-get-or values 0 (json-null)))
+    (let input (if zero (list-get-or (items raw) 1 (json-null)) raw))
+    (match-result (linear input)
+      (ok ab (pair (is-zero (field ab 0))
+        (if (is-zero (field ab 1)) zero (if zero #f #t))))
+      (err why (pair #f #f)))))
+
+(def conditional () ((defs (Map Json)) (scopes (List Json)) (fuel U32) (xs (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let-ok test (interpret (copy-map (json-object defs)) (items (json-array scopes))
+      fuel (list-get-or xs 1 (json-null))))
+    (let values (list Json (field test 1)))
+    (let known (known-test (list-get-or values 0 (json-null))))
+    (let-ok decided (expect (field known 0) "affine proof requires a closed test"))
+    (interpret defs scopes (field test 0) (list-get-or xs (if (field known 1) 2 3) (json-null)))))
+
+(def interpret () ((defs (Map Json)) (scopes (List Json)) (fuel U32) (expr Json))
+    (Result (Pair U32 Json))
+  (begin
+    (let-ok avail (expect (if (is-zero fuel) #f #t) "staging proof evaluation limit reached"))
+    (let left (lex-sub fuel 1))
+    (if (string-equal (json-kind expr) "string")
+      (begin
+        (let id (atom expr))
+        (let n (parse-u32 id))
+        (if (string-equal id "#t") (ok (pair left (json-string "1")))
+        (if (string-equal id "#f") (ok (pair left (json-string "0")))
+        (if (if (field n 0) (if (string-contains id "+") #f #t) #f)
+          (ok (pair left (json-string (format-u32 (field n 1)))))
+          (begin
+            (let local (copy-map (list-get-or scopes 0 (json-null))))
+            (let-ok bound (expect (map-has local id) (string-concat "unsupported staging proof atom " id)))
+            (ok (pair left (map-get-or local id (json-null)))))))))
+      (begin
+        (let xs (items expr))
+        (let op (atom (list-get-or xs 0 (json-null))))
+        (let a (list-get-or xs 1 (json-null)))
+        (let b (list-get-or xs 2 (json-null)))
+        (let c (list-get-or xs 3 (json-null)))
+        (if (if (string-equal op "box") #t (string-equal op "code"))
+          (bounded left (suspend a b c scopes))
+        (if (string-equal op "lift")
+          (begin
+            (let-ok v (interpret defs scopes left b))
+            (bounded (field v 0) (json-array (list Json (json-string "lifted") (field v 1)))))
+        (if (if (string-equal op "splice") #t (string-equal op "clo"))
+          (escape defs scopes left xs)
+        (if (string-equal op "begin") (statements defs scopes left xs 1)
+        (if (if (string-equal op "let") #t (string-equal op "glet"))
+          (begin
+            (let gen (string-equal op "glet"))
+            (let-ok init (interpret (copy-map (json-object defs)) (items (json-array scopes)) left (if gen c b)))
+            (let local (extend scopes (if gen (atom a) (head a)) (field init 1)))
+            (interpret defs local (field init 0) (list-get-or xs (if gen 4 3) (json-null))))
+        (if (string-equal op "if") (conditional defs scopes left xs)
+        (if (string-equal op "is-zero")
+          (begin
+            (let-ok x (interpret defs scopes left a))
+            (bounded (field x 0) (json-array (list Json (json-string "zero") (field x 1)))))
+        (if (string-equal op "add")
+          (begin
+            (let-ok x (interpret (copy-map (json-object defs)) (items (json-array scopes)) left a))
+            (let-ok y (interpret defs scopes (field x 0) b))
+            (bounded (field y 0) (json-array (list Json (json-string "add") (field x 1) (field y 1)))))
+          (begin
+            (let-ok known (expect (map-has defs op) (string-concat "unsupported staging proof operation " op)))
+            (let callee (map-get-or defs op (json-null)))
+            (call defs scopes left callee (tail (json-array xs))))))))))))))))
+
+;; The LF reflection rule covers an owned U32 argument and a U32 result.
+(def signature () ((params Json) (ty Json) (declared Bool)) (Result Unit)
+  (begin
+    (let inputs (items params))
+    (let param (list-get-or inputs 0 (json-null)))
+    (let word (if declared (string-equal (atom param) "U32")
+      (begin
+        (let binding (items param))
+        (if (lex-equal (list-len binding) 2)
+          (string-equal (atom (list-get-or binding 1 (json-null))) "U32") #f))))
+    (expect (if (lex-equal (list-len inputs) 1)
+      (if word (string-equal (atom ty) "U32") #f) #f)
+      "affine proof requires an owned U32 argument and a U32 result")))
+
+;; Complete the generators before supplying the symbolic input.
+;; Each final closure retains its own lexical environments.
+(def complete () ((defs (Map Json)) (fuel U32) (value Json) (depth U32)) (Result (Pair U32 Json))
+  (begin
+    (let-ok valid (expect (if (is-zero depth) #f (i64-le (u32-to-i64 depth) +128))
+      "invalid depth in staging proof"))
+    (if (lex-equal depth 1)
+      (begin
+        (let closure (items value))
+        (let-ok word (signature (list-get-or closure 1 (json-null)) (list-get-or closure 4 (json-null)) #f))
+        (ok (pair fuel (json-array closure))))
+      (begin
+        (let-ok next (enter (copy-map (json-object defs)) fuel value (list Json)))
+        (complete defs (field next 0) (field next 1) (lex-sub depth 1))))))
+
+(def finish () ((globals (Map Json)) (name String) (fuel U32)) (Result Json)
+  (begin
+    (let code (items (map-get-or globals name (json-null))))
+    (let-ok valid (signature (list-get-or code 1 (json-null)) (list-get-or code 4 (json-null)) #f))
+    (let-ok result (enter globals fuel (json-array code) (list Json (json-string "x"))))
+    (ok (field result 1))))
+
+(def definitions () ((defs (Map Json)) (rows (List Json))) (Result (Map Json))
+  (list-fold rows (ok defs)
+    (lambda ((prior (Result (Map Json))) (decl Json)) (Result (Map Json))
+      (begin
+        (let-ok acc prior)
+        (let xs (items decl))
+        (let name (atom (list-get-or xs 1 (json-null))))
+        (let-ok plain (expect (string-equal (atom (list-get-or xs 0 (json-null))) "def")
+          "staging proof requires ordinary definitions"))
+        (let-ok closed (expect (is-zero (list-len (items (list-get-or xs 2 (json-null)))))
+          "affine proofs require monomorphic definitions"))
+        (let-ok fresh (expect (if (map-has acc name) #f #t) "duplicate definition in staging proof"))
+        (let-ok unambiguous (expect (if (string-contains " box clo code splice lift glet "
+          (string-concat " " (string-concat name " "))) #f #t) "ambiguous staging proof function name"))
+        (let callee (suspend (list-get-or xs 3 (json-null)) (list-get-or xs 4 (json-null))
+          (list-get-or xs 5 (json-null)) (list Json)))
+        (ok (map-put acc name callee))))))
+
+(def ordinary-expression () ((forms (List Json)) (name String)) (Result Json)
+  (begin
+    (let rows (list-filter forms (lambda ((form Json)) Bool
+      (if (string-equal (head form) "export") #f #t))))
+    (let-ok defs (definitions (map-empty Json) rows))
+    (finish defs name 512)))
+
+(def simple-module () ((scopes (List Json)) (rows (List Json)) (name String) (fuel U32))
+    (Result Json)
+  (begin
+    (let row (items (list-get-or rows 0 (json-null))))
+    (let key (atom (list-get-or row 1 (json-null))))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (let-ok box (interpret (map-empty Json) (items (json-array scopes)) fuel (list-get-or row 2 (json-null))))
+    (if (string-equal op "letbox")
+      (simple-module (extend scopes key (field box 1)) (tail (json-array rows)) name (field box 0))
+      (begin
+        (let-ok valid (expect (if (string-equal op "emit") (string-equal key name) #f)
+          "expected named emit in staging proof"))
+        (let-ok closure (complete (map-empty Json) (field box 0) (field box 1) 1))
+        (finish (map-put (map-empty Json) (string-concat name "") (field closure 1)) name (field closure 0))))))
+
+;; At the source, interpret each quotation. At a snapshot, start from
+;; the corresponding package in that snapshot's own root table.
+(def generated () ((rows (List Json)) (defs (Map Json)) (roots Json) (depth U32)
+                   (name String)) (Result Json)
+  (begin
+    (let root-rows (items roots))
+    (let phase (string-equal (head (json-array root-rows)) "roots"))
+    (let bindings (tail (json-array root-rows)))
+    (let emits (list-filter rows (lambda ((row Json)) Bool (string-equal (head row) "emit"))))
+    (let requested (string-concat name ""))
+    (let-ok closures (list-fold emits (ok (pair 512 (copy-map (json-object defs))))
+      (lambda ((prior (Result (Pair U32 (Map Json)))) (decl Json)) (Result (Pair U32 (Map Json)))
+        (begin
+          (let-ok state prior)
+          (let env (field state 1))
+          (let xs (items decl))
+          (let id (atom (list-get-or xs 1 (json-null))))
+          (let-ok fresh (expect (if (map-has env id) #f #t) "duplicate emit in staging proof"))
+          (let-ok word (signature (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null)) #t))
+          (let-ok root (if phase
+            (begin
+              (let wanted (string-concat id ""))
+              (let found (list-filter (items (json-array bindings))
+                (lambda ((row Json)) Bool (string-equal (head row) wanted))))
+              (let-ok one (expect (lex-equal (list-len found) 1) "missing phase root in proof"))
+              (let binding (items (list-get-or found 0 (json-null))))
+              (let key (atom (list-get-or binding 1 (json-null))))
+              (ok (pair 512 (map-get-or defs key (json-null)))))
+            (interpret (copy-map (json-object defs)) (list Json (json-object (map-empty Json)))
+              512 (list-get-or xs 4 (json-null)))))
+          (let-ok closure (complete (copy-map (json-object defs)) (field root 0) (field root 1) depth))
+          (let fuel (if (string-equal id requested) (field closure 0) (field state 0)))
+          (ok (pair fuel (map-put env id (field closure 1))))))))
+    (finish (field closures 1) name (field closures 0))))
+
+(def staged-expression () ((program Json) (name String)) (Result Json)
+  (begin
+    (let xs (items program))
+    (let scopes (list Json (json-object (map-empty Json))))
+    (let tag (atom (list-get-or xs 0 (json-null))))
+    (let core (string-equal tag "staged"))
+    (let-ok known (expect (if core #t (string-equal tag "contextual")) "expected a staged proof input"))
+    (let header (list-get-or xs 1 (json-null)))
+    (if (if core #t (string-equal (head header) "phases"))
+      (begin
+        (let n (if core (atom (list-get-or xs 1 (json-null)))
+          (atom (list-get-or (items (list-get-or xs 1 (json-null))) 1 (json-null)))))
+        (let-ok depth (from-checked (parse-u32 n) "invalid phase count in staging proof"))
+        (let-ok defs (definitions (map-empty Json) (tail (list-get-or xs 2 (json-null)))))
+        (generated xs defs (json-null) depth name))
+      (simple-module scopes (tail (json-array xs)) name 512))))
+
+;; A snapshot shows new definitions only. Collect earlier allocations
+;; before entering the latest root. No source generator is replayed here.
+(def phase-expression () ((staged Json) (snapshots (List Json)) (name String)) (Result Json)
+  (begin
+    (let xs (items staged))
+    (let-ok depth (from-checked (parse-u32 (atom (list-get-or xs 1 (json-null))))
+      "invalid phase count in proof"))
+    (let count (list-len snapshots))
+    (let-ok valid (expect (if (is-zero count) #f (i64-le (u32-to-i64 count) (u32-to-i64 depth)))
+      "invalid phase history in proof"))
+    (let-ok base (definitions (map-empty Json) (tail (list-get-or xs 2 (json-null)))))
+    (let last (items (list-get-or snapshots (lex-sub count 1) (json-null))))
+    (let-ok defs (list-fold snapshots (ok base)
+      (lambda ((prior (Result (Map Json))) (step Json)) (Result (Map Json))
+        (begin
+          (let-ok acc prior)
+          (definitions acc (tail (list-get-or (items step) 2 (json-null))))))))
+    (generated xs defs (list-get-or last 3 (json-null)) (add (lex-sub depth count) 1) name)))

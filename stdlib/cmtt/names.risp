@@ -1,0 +1,44 @@
+;; Allocate a namespace disjoint from all source identifiers, including
+;; imports and references in discarded bodies. Keep stable names in the
+;; common case. A set of N stems rules out at most N of our N+1 choices.
+(import "syntax.risp" items atom)
+(export fresh-prefix realize)
+
+(def collect () ((used (Map Bool)) (tree Json)) (Map Bool)
+  (if (string-equal (json-kind tree) "array")
+    (list-fold (items tree) used (fn-val collect))
+    (begin
+      (let id (atom tree))
+      (if (string-contains id "__cm")
+        (map-put used (list-get-or (string-split id "-") 0 "") #t)
+        used))))
+
+(def fresh-prefix () ((tree Json)) String
+  (begin
+    (let used (collect (map-empty Bool) tree))
+    (let-mut candidate "__cm")
+    (let-mut i 0)
+    (for-each ignored (map-keys used)
+      (begin
+        (drop (if (map-has used candidate)
+          (begin (assign-root candidate (string-concat "__cm" (format-u32 i))) (unit))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (string-concat candidate "-")))
+
+;; @ cannot start a source token. A checked tree can therefore contain
+;; @package-N, @arg-N etc. only where the evaluator inserted a private
+;; reference. Resolve the entire token, never substrings in user data.
+(def realize () ((prefix String) (tree Json)) Json
+  (if (string-equal (json-kind tree) "array")
+    (json-array (list-map (items tree)
+      (lambda ((part Json)) Json (realize (string-concat prefix "") part))))
+    (begin
+      (let id (atom tree))
+      (if (string-contains id "@")
+        (begin
+          (let parts (string-split (string-concat id "") "@"))
+          (if (string-equal (list-get-or parts 0 "") "")
+            (json-string (string-concat prefix (list-get-or parts 1 ""))) (json-string id)))
+        (json-string id)))))

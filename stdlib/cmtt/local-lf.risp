@@ -1,0 +1,320 @@
+;; Restricted LF. Check declarations in order, storing only checked normal
+;; forms. Keys for families, constants and lexical binders are disjoint.
+(import "../../bootstrap/reader.risp" lex-identifier lex-equal lex-sub)
+(import "syntax.risp" items atom head tail copy-map same-node)
+(import "locations.risp" child)
+(import "diagnostics.risp" problem during start-of number index-of)
+(import "local-lf-normal.risp" lf-fault lf-require lf-tick lf-value lf-open lf-weaken lf-apply)
+(import "local-word.risp" word-type)
+(export local-lf)
+
+(def builtin () ((name String)) Bool
+  (string-contains (string-join (list String
+    " Word WordFn Returns WordAffine WordBase WordStep WordEquivalent WordGroup WordGroupBase WordGroupStep"
+    "FileWriter WritesText WriterFactory LogsThenWritesCaptured WriteTarget WriteExpr WritesFile ") " ")
+    (string-join (list String " " name " ") "")))
+
+(def binding () ((name String) (site U32)) (Result Unit)
+  (begin
+    (let-ok valid (lf-require (lex-identifier (string-concat name "")) "FrontError"
+      "expected an LF identifier" site))
+    (let reserved (if (builtin (string-concat name "")) #t
+      (string-contains (string-join (list String
+        " lf family rule theorem type Pi lam app the core by-run by-affine word-induction"
+        "by-word-base by-word-step word-group mutual-induction by-mutual-base by-mutual-step"
+        "file-writer by-write-file writer-factory by-writer-factory"
+        "write-target by-write ") " ") (string-join (list String " " name " ") ""))))
+    (lf-require (if reserved #f #t) "FrontError" "reserved LF binder name" site)))
+
+(def pi () ((domain Json) (body Json)) Json
+  (json-array (list Json (json-string "Pi") domain body)))
+
+(def kind-tail () ((args (List String))) Json
+  (list-fold args (json-string "type")
+    (lambda ((body Json) (name String)) Json (pi (json-string name) body))))
+
+(def initial () ((defs (List Json)) (public (List Json))) (Map Json)
+  (begin
+    (let visible (map-put (map-put (map-empty Json) "defs" (json-array defs)) "public" (json-array public)))
+    (let-mut env (map-put visible "level" (number 0)))
+    (for-each name (list String "Word" "WordFn" "WordGroup" "FileWriter" "WriterFactory" "WriteTarget" "WriteExpr")
+      (begin (assign-root env (map-put env (string-concat "kind:" name) (json-string "type"))) (unit)))
+    (for-each name (list String "Returns" "WordAffine")
+      (begin
+        (assign-root env (map-put env (string-concat "kind:" name)
+          (kind-tail (list String "Word" "Word" "WordFn"))))
+        (unit)))
+    (for-each name (list String "WordBase" "WordStep" "WordEquivalent")
+      (begin
+        (assign-root env (map-put env (string-concat "kind:" name) (kind-tail (list String "WordFn" "WordFn"))))
+        (unit)))
+    (for-each name (list String "WordGroupBase" "WordGroupStep")
+      (begin
+        (assign-root env (map-put env (string-concat "kind:" name) (kind-tail (list String "WordGroup"))))
+        (unit)))
+    (assign-root env (map-put env "kind:WritesText" (kind-tail (list String "FileWriter"))))
+    (assign-root env (map-put env "kind:LogsThenWritesCaptured" (kind-tail (list String "WriterFactory"))))
+    (map-put env "kind:WritesFile" (kind-tail (list String "WriteExpr" "WriteExpr" "WriteTarget")))))
+
+;; Each local's type is valid at its declaration level. On lookup it must
+;; be weakened past all intervening binders, including the local itself.
+(def extend () ((env (Map Json)) (name String) (domain Json)) (Map Json)
+  (begin
+    (let level (index-of (map-get-or env "level" (json-null))))
+    (let local (json-array (list Json (number level) domain)))
+    (map-put (map-put env (string-concat "local:" name) local) "level" (number (add level 1)))))
+
+(def shape () ((row (List Json)) (n U32) (site U32)) (Result Unit)
+  (lf-require (lex-equal (list-len row) n) "FrontError" "malformed LF expression" site))
+
+;; A family is fully applied. Each actual is checked against the domain
+;; obtained by opening the preceding binders with the actual values.
+(def family () ((env (Map Json)) (fuel U32) (depth U32) (name String) (args (List Json)) (span Json))
+    (Result (Pair U32 Json))
+  (begin
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let key (string-concat "kind:" (string-concat name "")))
+    (let-ok exists (lf-require (map-has env key) "FrontError" "unresolved LF family" site))
+    (let kind (map-get-or env key (json-null)))
+    (let start (pair fuel (pair kind (list Json (json-string name)))))
+    (let-ok final (list-fold args (ok start)
+      (lambda ((prior (Result (Pair U32 (Pair Json (List Json))))) (arg Json))
+          (Result (Pair U32 (Pair Json (List Json))))
+        (begin
+          (let-ok state prior)
+          (let ty (items (field (field state 1) 0)))
+          (let values (field (field state 1) 1))
+          (let i (list-len values))
+          (let at (start-of (child (json-array loc) i)))
+          (let-ok more (lf-require (string-equal (head (json-array ty)) "Pi") "StaticError"
+            "too many family indices" at))
+          (let-ok next (term (copy-map (json-object env)) (field state 0) (add depth 1)
+            arg (child (json-array loc) i) (list-get-or ty 1 (json-null))))
+          (let value (list Json (field next 1)))
+          (let-ok cod (lf-open (field next 0) (add depth 1) at
+            (list-get-or ty 2 (json-null)) (list-get-or value 0 (json-null))))
+          (let row (list-push values (list-get-or value 0 (json-null))))
+          (let-ok bounded (lf-value (field cod 0) (json-array row) at))
+          (ok (pair (field cod 0) (pair (field cod 1) row)))))))
+    (let-ok complete (lf-require (string-equal (atom (field (field final 1) 0)) "type")
+      "StaticError" "missing family index" site))
+    (let values (field (field final 1) 1))
+    (let ty (if (lex-equal (list-len values) 1) (list-get-or values 0 (json-null)) (json-array values)))
+    (lf-value (field final 0) ty site)))
+
+(def formation () ((env (Map Json)) (fuel U32) (depth U32) (expr Json) (span Json) (kind Bool))
+    (Result (Pair U32 Json))
+  (begin
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let-ok left (lf-tick fuel depth site))
+    (let leaf (json-as-string expr))
+    (let xs (items expr))
+    (let op (if (field leaf 0) (field leaf 1) (head (json-array xs))))
+    (if (if kind (if (field leaf 0) (string-equal op "type") #f) #f)
+      (ok (pair left (json-string "type")))
+    (if (string-equal op "Pi")
+      (begin
+        (let-ok product (shape (items (json-array xs)) 3 site))
+        (let binder (items (list-get-or xs 1 (json-null))))
+        (let arg (items (child (json-array loc) 1)))
+        (let-ok syntax (shape (items (json-array binder)) 2 (start-of (json-array arg))))
+        (let name (atom (list-get-or binder 0 (json-null))))
+        (let-ok valid (binding (string-concat name "") (start-of (child (json-array arg) 0))))
+        (let-ok domain (formation (copy-map (json-object env)) left (add depth 1)
+          (list-get-or binder 1 (json-null)) (child (json-array arg) 1) #f))
+        (let a (list Json (field domain 1)))
+        (let local (extend env name (list-get-or a 0 (json-null))))
+        (let-ok cod (formation local (field domain 0) (add depth 1)
+          (list-get-or xs 2 (json-null)) (child (json-array loc) 2) kind))
+        (lf-value (field cod 0) (pi (list-get-or a 0 (json-null)) (field cod 1)) site))
+      (begin
+        (let-ok type-form (lf-require (if kind #f #t) "FrontError" "expected an LF kind" site))
+        (let-ok applied (lf-require (if (field leaf 0) #t (i64-gt (u32-to-i64 (list-len xs)) +1))
+          "FrontError" "empty family application" site))
+        (family env left depth op (tail (json-array xs)) (json-array loc)))))))
+
+(def term () ((env (Map Json)) (fuel U32) (depth U32) (expr Json) (span Json) (expected Json))
+    (Result (Pair U32 Json))
+  (begin
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let-ok left (lf-tick fuel depth site))
+    (let t (list Json expr))
+    (if (string-equal (head (list-get-or t 0 (json-null))) "lam")
+      (begin
+        (let xs (items (list-get-or t 0 (json-null))))
+        (let-ok syntax (shape (items (json-array xs)) 3 site))
+        (let name (atom (list-get-or xs 1 (json-null))))
+        (let-ok valid (binding (string-concat name "") (start-of (child (json-array loc) 1))))
+        (let ty (items expected))
+        (let-ok product (lf-require (string-equal (head (json-array ty)) "Pi") "StaticError"
+          "lambda needs an expected Pi type" site))
+        (let local (extend env name (list-get-or ty 1 (json-null))))
+        (let-ok body (term local left (add depth 1) (list-get-or xs 2 (json-null))
+          (child (json-array loc) 2) (list-get-or ty 2 (json-null))))
+        (lf-value (field body 0) (json-array (list Json (json-string "lam") (field body 1))) site))
+      (begin
+        (let-ok found (infer env left (add depth 1) (list-get-or t 0 (json-null)) (json-array loc)))
+        (let-ok equal (lf-require (same-node (field (field found 1) 1) expected)
+          "StaticError" "LF type mismatch" site))
+        (lf-value (field found 0) (field (field found 1) 0) site)))))
+
+(def reference () ((env (Map Json)) (fuel U32) (depth U32) (name String) (site U32))
+    (Result (Pair U32 (Pair Json Json)))
+  (begin
+    (let parsed (parse-u32 (string-concat name "")))
+    (let binder (string-concat "local:" (string-concat name "")))
+    (let constant (string-concat "term:" (string-concat name "")))
+    (if (if (field parsed 0) (if (string-contains name "+") #f #t) #f)
+      (ok (pair fuel (pair (json-string (format-u32 (field parsed 1))) (json-string "Word"))))
+    (if (map-has env binder)
+      (begin
+        (let entry (items (map-get-or env binder (json-null))))
+        (let level (index-of (map-get-or env "level" (json-null))))
+        (let at (index-of (list-get-or entry 0 (json-null))))
+        (let gap (lex-sub level at))
+        (let-ok ty (lf-weaken fuel (add depth 1) site (list-get-or entry 1 (json-null)) gap))
+        (ok (pair (field ty 0) (pair (number (lex-sub gap 1)) (field ty 1)))))
+      (begin
+        (let-ok exists (lf-require (map-has env constant) "FrontError" "unresolved LF term" site))
+        (let entry (items (map-get-or env constant (json-null))))
+        (ok (pair fuel (pair (list-get-or entry 0 (json-null)) (list-get-or entry 1 (json-null))))))))))
+
+;; Evidence is opaque. In a given module, function, input and derivation
+;; height determine the result uniquely. Canonicalize both word literals.
+(def evidence () ((env (Map Json)) (fuel U32) (xs (List Json)) (span Json))
+    (Result (Pair U32 (Pair Json Json)))
+  (begin
+    (let result (word-type (items (map-get-or env "defs" (json-null)))
+      (items (map-get-or env "public" (json-null))) (json-array xs) span))
+    (let issue (field result 1))
+    (if (string-equal (json-kind issue) "null")
+      (begin
+        (let value (if (string-equal (head (json-array xs)) "by-run")
+          (begin
+            (let input (parse-u32 (atom (list-get-or xs 2 (json-null)))))
+            (let height (parse-u32 (atom (list-get-or xs 3 (json-null)))))
+            (json-array (list Json (json-string "by-run") (list-get-or xs 1 (json-null))
+              (json-string (format-u32 (field input 1))) (json-string (format-u32 (field height 1))))))
+          (json-array xs)))
+        (ok (pair fuel (pair value (field result 0)))))
+      (err (Pair U32 (Pair Json Json)) (json-stringify issue)))))
+
+(def infer () ((env (Map Json)) (fuel U32) (depth U32) (expr Json) (span Json))
+    (Result (Pair U32 (Pair Json Json)))
+  (begin
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let-ok left (lf-tick fuel depth site))
+    (if (string-equal (json-kind expr) "string")
+      (reference env left depth (atom expr) site)
+      (begin
+        (let xs (items expr))
+        (let op (head (json-array xs)))
+        (if (string-equal op "the")
+          (begin
+            (let-ok syntax (shape (items (json-array xs)) 3 site))
+            (let-ok ty (formation (copy-map (json-object env)) left (add depth 1)
+              (list-get-or xs 1 (json-null)) (child (json-array loc) 1) #f))
+            (let target (list Json (field ty 1)))
+            (let-ok checked (term env (field ty 0) (add depth 1) (list-get-or xs 2 (json-null))
+              (child (json-array loc) 2) (list-get-or target 0 (json-null))))
+            (ok (pair (field checked 0) (pair (field checked 1) (list-get-or target 0 (json-null))))))
+        (if (string-equal op "app")
+          (begin
+            (let-ok syntax (shape (items (json-array xs)) 3 site))
+            (let-ok fn (infer (copy-map (json-object env)) left (add depth 1)
+              (list-get-or xs 1 (json-null)) (child (json-array loc) 1)))
+            (let ty (items (field (field fn 1) 1)))
+            (let-ok product (lf-require (string-equal (head (json-array ty)) "Pi") "StaticError"
+              "application needs a Pi type" site))
+            (let-ok value (term env (field fn 0) (add depth 1) (list-get-or xs 2 (json-null))
+              (child (json-array loc) 2) (list-get-or ty 1 (json-null))))
+            (let arg (list Json (field value 1)))
+            (let-ok cod (lf-open (field value 0) (add depth 1) site
+              (list-get-or ty 2 (json-null)) (list-get-or arg 0 (json-null))))
+            (let-ok applied (lf-apply (field cod 0) (add depth 1) site
+              (field (field fn 1) 0) (list-get-or arg 0 (json-null))))
+            (ok (pair (field applied 0) (pair (field applied 1) (field cod 1)))))
+        (if (string-equal op "lam")
+          (err (Pair U32 (Pair Json Json)) (lf-fault "StaticError" "lambda needs an expected Pi type" site))
+          (evidence env left xs (json-array loc)))))))))
+
+(def allowed-rule () ((ty Json)) Bool
+  (if (string-equal (json-kind ty) "string")
+    (if (builtin (atom ty)) #f #t)
+    (begin
+      (let row (items ty))
+      (let name (head (json-array row)))
+      (if (string-equal name "Pi") (allowed-rule (list-get-or row 2 (json-null)))
+        (if (builtin name) #f #t)))))
+
+(def declare () ((env (Map Json)) (fuel U32) (decl Json) (span Json)) (Result (Pair U32 (Map Json)))
+  (begin
+    (let xs (items decl))
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let tag (head (json-array xs)))
+    (let kind (string-equal tag "family"))
+    (let theorem (string-equal tag "theorem"))
+    (let-ok known (lf-require (if kind #t (if theorem #t (string-equal tag "rule")))
+      "FrontError" "malformed LF declaration" site))
+    (let-ok syntax (shape (items (json-array xs)) (if theorem 4 3) site))
+    (let name (atom (list-get-or xs 1 (json-null))))
+    (let-ok valid (binding (string-concat name "") (start-of (child (json-array loc) 1))))
+    (let family-key (string-concat "kind:" (string-concat name "")))
+    (let term-key (string-concat "term:" (string-concat name "")))
+    (let-ok fresh (lf-require (if (map-has env family-key) #f (if (map-has env term-key) #f #t))
+      "FrontError" "duplicate LF declaration" site))
+    (let-ok ty (formation (copy-map (json-object env)) fuel 0 (list-get-or xs 2 (json-null))
+      (child (json-array loc) 2) kind))
+    (if kind (ok (pair (field ty 0) (map-put env family-key (field ty 1))))
+      (begin
+        (let target (list Json (field ty 1)))
+        (let-ok checked (if theorem
+          (term (copy-map (json-object env)) (field ty 0) 0 (list-get-or xs 3 (json-null))
+            (child (json-array loc) 3) (list-get-or target 0 (json-null)))
+          (begin
+            (let-ok safe (lf-require (allowed-rule (list-get-or target 0 (json-null)))
+              "StaticError" "a rule must conclude in a user family" site))
+            (ok (pair (field ty 0) (json-string name))))))
+        (let entry (json-array (list Json (field checked 1) (list-get-or target 0 (json-null)))))
+        (ok (pair (field checked 0) (map-put env term-key entry)))))))
+
+(def block () ((env (Map Json)) (fuel U32) (tree Json) (span Json)) (Result (Pair U32 (Map Json)))
+  (begin
+    (let forms (items tree))
+    (let loc (items span))
+    (let-ok syntax (lf-require (string-equal (head (json-array forms)) "lf")
+      "FrontError" "expected LF block" (start-of (json-array loc))))
+    (let-mut state (ok (pair fuel env)))
+    (let-mut i 1)
+    (for-each decl (tail (json-array forms))
+      (begin
+        (assign-root state (match-result state
+          (ok prior (declare (field prior 1) (field prior 0) decl (child (json-array loc) i)))
+          (err why (err (Pair U32 (Map Json)) why))))
+        (assign-root i (add i 1))
+        (unit)))
+    state))
+
+;; Called only after the restricted ordinary checker has accepted every
+;; definition. Never execute guest code, look up a file or launch a tool.
+(def local-lf () ((defs (List Json)) (public (List Json)) (blocks (List Json)) (spans (List Json))) Json
+  (begin
+    (let-mut state (ok (pair 1000000 (initial defs public))))
+    (let-mut i 0)
+    (for-each tree blocks
+      (begin
+        (assign-root state (match-result state
+          (ok prior (block (field prior 1) (field prior 0) tree (list-get-or spans i (json-null))))
+          (err why (err (Pair U32 (Map Json)) why))))
+        (assign-root i (add i 1))
+        (unit)))
+    (match-result state
+      (ok _ (json-null))
+      (err raw (during "proof" (match-result (from-tagged (json-parse raw))
+        (ok issue issue)
+        (err _ (problem "HostError" "invalid LF diagnostic" 0))))))))

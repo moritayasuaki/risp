@@ -1,0 +1,70 @@
+;; This is the boundary between the concrete syntax of each pass and
+;; the small arithmetic language that the LF kernel can reflect.
+(import "../../stdlib/cmtt/syntax.risp" atom head items tail same-node join-args)
+(import "staging.risp" staged-expression phase-expression ordinary-expression)
+(import "std/test" expect)
+(export exported-names interpret-step check-interface)
+
+(def named () ((forms (List Json)) (tag String)) (List Json)
+  (list-map (list-filter forms (lambda ((row Json)) Bool (string-equal (head row) tag)))
+    (lambda ((row Json)) Json (list-get-or (items row) 1 (json-null)))))
+
+;; An explicit (export), even an empty one, supersedes implicit exports.
+(def ordinary-names () ((forms (List Json)) (tag String)) (List Json)
+  (begin
+    (let exports (list-filter (items (json-array forms))
+      (lambda ((row Json)) Bool (string-equal (head row) "export"))))
+    (if (is-zero (list-len exports)) (named forms tag)
+      (list-fold exports (list Json)
+        (lambda ((names (List Json)) (row Json)) (List Json) (join-args names (tail row)))))))
+
+(def base-names () ((program Json)) (List Json)
+  (begin
+    (let base (list-get-or (items program) 2 (json-null)))
+    (let row (items base))
+    (if (string-equal (atom (list-get-or row 0 (json-null))) "base")
+      (named (tail (json-array row)) "def") (list Json))))
+
+(def is-staged () ((tag String)) Bool
+  (if (string-equal tag "staged") #t (string-equal tag "contextual")))
+
+;; Keep inline LF in the certified source tree. Interpret only its
+;; executable forms, after whole-program preparation has checked the LF.
+(def executable () ((row (List Json))) (List Json)
+  (list-filter (tail (json-array row)) (lambda ((form Json)) Bool
+    (if (string-equal (head form) "lf") #f #t))))
+
+(def exported-names () ((step Json) (staged Json)) (List Json)
+  (begin
+    (let row (items step))
+    (let tag (atom (list-get-or row 0 (json-null))))
+    (if (string-equal tag "source")
+      (begin
+        (let forms (executable row))
+        (if (is-staged (head (list-get-or forms 0 (json-null))))
+          (exported-names (list-get-or forms 0 (json-null)) staged)
+          (ordinary-names forms "def")))
+    (if (is-staged (string-concat tag ""))
+      (join-args (base-names (json-array row)) (named row "emit"))
+    (if (string-equal tag "phase")
+      (begin
+        (let roots (tail (list-get-or row 3 (json-null))))
+        (join-args (base-names staged) (list-map roots
+          (lambda ((binding Json)) Json (list-get-or (items binding) 0 (json-null))))))
+      (ordinary-names (tail (json-array row)) "def"))))))
+
+(def check-interface () ((step Json) (staged Json) (names (List Json))) (Result Unit)
+  (expect (same-node (json-array (exported-names step staged)) (json-array names))
+    "the public interface changed"))
+
+(def interpret-step () ((step Json) (staged Json) (phases (List Json)) (name String)) (Result Json)
+  (begin
+    (let row (items step))
+    (let tag (atom (list-get-or row 0 (json-null))))
+    (if (string-equal tag "staged") (staged-expression (json-array row) name)
+    (if (string-equal tag "phase") (phase-expression staged phases name)
+      (begin
+        (let forms (if (string-equal tag "source") (executable row) (tail (json-array row))))
+        (if (is-staged (head (list-get-or forms 0 (json-null))))
+          (staged-expression (list-get-or forms 0 (json-null)) name)
+          (ordinary-expression forms name)))))))

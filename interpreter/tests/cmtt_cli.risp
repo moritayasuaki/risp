@@ -1,0 +1,183 @@
+;; Exercise the Risp front end through a real script invocation. Supply
+;; stdin and check the exit status separately from its JSON or text output.
+(import "../../stdlib/cmtt/binary.risp" risp-path risp-output)
+(import "../../stdlib/cmtt/syntax.risp" atom items copy-map same-node)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+(import "std/os" with-temp-file)
+
+(def example () () String "examples/generated-inc.risp")
+
+(def inc-context () () String
+  "(contextual (phases 1) (base) (emit inc (U32) U32 (box ((x U32)) U32 (add x 1))))")
+
+(def cli () ((args (List String)) (input String) (status U32)) (Result String)
+  (begin
+    (let argv (list-fold args (list String (risp-path) "interpreter/cli.risp")
+      (lambda ((before (List String)) (arg String)) (List String) (list-push before arg))))
+    (let-ok child (try-pipeline-bytes (list (List String) argv) (bytes-from-utf8 input)))
+    (let-ok text (bytes-to-utf8 (field child 1)))
+    (let code (list-get-or (field child 0) 0 255))
+    (let-ok valid (expect (lex-equal code status)
+      (string-join (list String "unexpected CLI status" (format-u32 code) (string-concat text "")) " ")))
+    (ok (string-trim text))))
+
+(def report () ((args (List String)) (input String) (status U32)) (Result Json)
+  (begin
+    (let-ok text (cli args input status))
+    (let-ok data (json-parse text))
+    (ok data)))
+
+(def part () ((node Json) (key String)) Json
+  (map-get-or (copy-map node) key (json-null)))
+
+(def test-cli-check-and-analysis () () (Result Unit)
+  (begin
+    (let-ok file (report (list String "check" "--json" (example)) "" 0))
+    (let-ok good (expect (same-node (part file "ok") (json-bool #t)) "valid inline LF rejected"))
+    (let bad (string-concat (inc-context)
+      " (lf (theorem false (Returns (core inc) 41 43) (by-run inc 41 32)))"))
+    (let-ok interface (cli (list String "analyze" "-") (string-concat bad "") 0))
+    (let-ok static (expect (string-equal interface "Analyzed (inc)") interface))
+    (let-ok invalid (report (list String "check" "-" "--json") bad 1))
+    (let failure (copy-map invalid))
+    (let-ok proof (expect (string-equal (atom (map-get-or failure "class" (json-null))) "StaticError")
+      "false theorem accepted"))
+    (let-ok replay (expect (string-equal (atom (map-get-or failure "phase" (json-null))) "proof")
+      "check must replay LF"))
+    (let-ok out (report (list String "--budget" "0" "check" "--json" (example)) "" 1))
+    (expect (string-equal (atom (part out "class")) "Limit") "ignored build budget")))
+
+(def test-cli-prepare-contextual () () (Result Unit)
+  (begin
+    (let-ok image (report (list String "--in-process" "prepare" "-") (inc-context) 0))
+    (let data (copy-map image))
+    (let-ok chosen (expect (string-equal (atom (map-get-or data "checker" (json-null))) "risp-restricted")
+      "expected the in-process checker"))
+    (let public (part (map-get-or data "program" (json-null)) "public"))
+    (let-ok names (expect (same-node public (json-array (list Json (json-string "inc")))) "private helper leaked"))
+    (let-ok called (cli (list String "run" "-" "inc" "(word 41)") (inc-context) 0))
+    (expect (string-equal called "(word 42)") called)))
+
+(def test-cli-origins-and-private-names () () (Result Unit)
+  (begin
+    (let-ok description (report (list String "describe" (example)) "" 0))
+    (let data (copy-map description))
+    (let-ok ready (expect (string-equal (atom (map-get-or data "status" (json-null))) "Ready") "expected Ready"))
+    (let-ok names (expect (same-node (map-get-or data "public" (json-null))
+      (json-array (list Json (json-string "inc")))) "incorrect public names"))
+    (let-ok module (expect (string-contains (atom (map-get-or data "residual" (json-null))) "(def inc ")
+      "missing residual definition"))
+    (let-ok origins (report (list String "origins" (example)) "" 0))
+    (let table (items origins))
+    (let-ok same (expect (same-node (json-array table) (map-get-or data "origins" (json-null)))
+      "origin reports disagree"))
+    ;; A call to the first private lift would succeed without arguments
+    ;; if the entry point failed to enforce the public boundary.
+    (let lift (copy-map (list-get-or table 0 (json-null))))
+    (let-ok kind (expect (string-equal (atom (map-get-or lift "kind" (json-null))) "lift") "missing lift"))
+    (let name (atom (map-get-or lift "name" (json-null))))
+    (let-ok hidden (try-run-process (risp-path) (list String "interpreter/cli.risp" "run" (example) name)))
+    (expect (if (is-zero (field hidden 0)) #f #t) "private lift was callable")))
+
+(def run-inc () ((module String)) (Result Unit)
+  (begin
+    (let-ok result (risp-output (list String (risp-path) "run" "-" "inc" "(word 41)") module
+      "invalid residual program"))
+    (expect (string-equal (string-trim result) "(word 42)") result)))
+
+(def test-cli-residual-and-compiler () () (Result Unit)
+  (begin
+    (let-ok residual (cli (list String "residual" (example)) "" 0))
+    (let-ok private (expect (string-contains residual "(export inc)") "missing export boundary"))
+    (let-ok direct (run-inc residual))
+    ;; The native binary alone does not recognize this envelope.
+    (let-ok compiled (cli (list String "compile" "-" "--emit" "residual") (inc-context) 0))
+    (run-inc compiled)))
+
+(def test-cli-editor-definition () () (Result Unit)
+  (begin
+    ;; In generated-inc, byte 146 is the inc reference in (core inc).
+    ;; The declaration to select is the original emit at bytes [27, 30).
+    (let-ok review (report (list String "editor" "definition" (example) "146") "" 0))
+    (let data (copy-map review))
+    (let-ok local (expect (string-equal (atom (map-get-or data "checker" (json-null))) "risp-restricted")
+      "editor must use the in-process checker"))
+    (let marker (atom (map-get-or data "text" (json-null))))
+    (expect (string-contains marker "JUMP 27 30") marker)))
+
+(def test-workspace-stdio-and-status () () (Result Unit)
+  (begin
+    (let input "(def main () ((args (List String))) U32 (begin (print (list-get-or args 0 \"\")) 17))")
+    (let command (list String (risp-path) "tasks" "cmtt" "-" "--argument with spaces"))
+    (let-ok output (try-pipeline-bytes (list (List String) command) (bytes-from-utf8 input)))
+    (let-ok status (expect (lex-equal (list-get-or (field output 0) 0 255) 17) "lost script exit code"))
+    (let-ok text (bytes-to-utf8 (field output 1)))
+    (expect (string-equal (string-trim text) "--argument with spaces") "script argument changed")))
+
+(def test-relative-import-and-portable-residual () () (Result Unit)
+  (begin
+    (let path "examples/task-runner/demo/main.risp")
+    (let-ok name (cli (list String "analyze" (string-concat path "")) "" 0))
+    (let-ok visible (expect (string-equal name "Analyzed (main)") name))
+    (let-ok text (cli (list String "residual" path) "" 0))
+    (let-ok names (risp-output (list String (risp-path) "check" "-") text "broken relative import"))
+    (expect (string-equal (string-trim names) "Ready (main)") "linked helper leaked")))
+
+(def test-source-bytes () () (Result Unit)
+  (begin
+    (let src "#!risp\r\n(def one () () U32 1)\r\n(lf (family Prop type))\r\n")
+    (let-ok summary (report (list String "describe" "-") (string-concat src "") 0))
+    (let text (atom (part summary "residual")))
+    (let-ok bytes (expect (string-equal text
+      "       \n(def one () () U32 1)\r\n                       \r\n") "changed source positions"))
+    (let-ok compiled (cli (list String "compile" "-" "--emit" "residual") src 0))
+    (let-ok one (expect (string-equal compiled "(def one () () U32 1)") compiled))
+    (let-ok tail (bytes-from-list (list U32 255)))
+    (let bad (bytes-concat (bytes-from-utf8 ";;hi\n") tail))
+    (let command (list String (risp-path) "interpreter/cli.risp" "check" "--json" "-"))
+    (let-ok output (try-pipeline-bytes (list (List String) command) bad))
+    (let-ok failed (expect (lex-equal (list-get-or (field output 0) 0 0) 1) "accepted invalid UTF-8"))
+    (let-ok diagnostic (bytes-to-utf8 (field output 1)))
+    (let-ok issue (json-parse diagnostic))
+    (expect (string-equal (json-stringify (part issue "offset")) "5") "lost bad UTF-8 offset")))
+
+(def test-execution-after-proof-only () () (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((file String)) (Result Unit)
+    (begin
+      (let source (string-concat (inc-context)
+        " (lf (theorem false (Returns (core inc) 41 43) (by-run inc 41 32)))"))
+      (let-ok wrote (try-write-file (string-concat file "") source))
+      (let-ok output (try-run-process (risp-path)
+        (list String "interpreter/cli.risp" "run" file "inc" "(word 41)")))
+      (let-ok failed (expect (lex-equal (field output 0) 1) "ran without proof"))
+      (let streams (field output 1))
+      (let-ok issue (expect (string-contains (field streams 1) "StaticError") "expected an LF failure"))
+      (expect (string-equal (field streams 0) "") "published a value after a bad proof")))))
+
+(def test-contextual-datum-producer () () (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((file String)) (Result Unit)
+    (begin
+      (let src (string-concat "(contextual (phases 1) (base) (emit declarations () Datum "
+        "(box () Datum (quote (contextual (emit answer (box () U32 42)))))))"))
+      (let-ok wrote (try-write-file (string-concat file "") src))
+      (let-ok output (cli (list String "compile" (string-concat file "") "--producer" "declarations"
+        "--emit" "residual") "" 0))
+      (let-ok good (expect (string-contains output "(export answer)") output))
+      (let-ok reject (try-run-process (risp-path) (list String "interpreter/cli.risp" "--budget" "0"
+        "compile" file "--producer" "declarations" "--emit" "residual")))
+      (let streams (field reject 1))
+      (expect (if (is-zero (field reject 0)) #f (string-contains (field streams 1) "budget exhausted"))
+        "producer bypassed the generator budget")))))
+
+(def test-in-process-no-fallback () () (Result Unit)
+  (begin
+    (let mode (list String "interpreter/cli.risp" "--in-process" "check" "--json" (example)))
+    (let-ok run (try-run-process-with (risp-path) mode "" (map-put (map-empty String) "RISP" "/missing/risp") 30000))
+    (let-ok good (expect (is-zero (field run 0)) "in-process check required a child"))
+    (let streams (field run 1))
+    (let-ok data (json-parse (field streams 0)))
+    (let-ok checker (expect (string-equal (atom (part data "checker")) "risp-restricted") "lost checker tag"))
+    (let-ok bad (report (list String "--in-process" "check" "--json" "-")
+      "(import \"std/test\" expect) (def f () () U32 42)" 1))
+    (expect (string-equal (atom (part bad "checker")) "risp-restricted") "retried through native linker")))

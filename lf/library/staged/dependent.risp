@@ -4,14 +4,15 @@
 (import "../tactic/syntax.risp" items atom head copy-map)
 (import "../data/terms.risp" pis lams apps join-args)
 (import "../universe/library.risp" replay-universes)
-(import "context.risp" walk ordered-arguments)
+(import "../../../stdlib/cmtt/context.risp" walk ordered-arguments)
+(import "../../../stdlib/cmtt/names.risp" fresh-prefix realize)
 (import "erasure.risp" erase-proof)
 (import "std/test" expect)
 (export dependent-stage dependent-runtime)
 
-;; Only clo can refer to these declarations. The source language reserves
-;; the __cm namespace, including in level and local binder positions.
-(def private-id () ((name String)) Json (json-string (string-concat "__cm-b-" name)))
+;; Bind a private reference only when lowering a checked closure. Resolve
+;; it after expansion so that no handwritten term can refer to a helper.
+(def private-id () ((name String)) Json (json-string (string-concat "@b-" name)))
 
 (def expand-closure () ((modal (Map Json)) (levels (List Json)) (term Json)) (Result Json)
   (begin
@@ -54,6 +55,7 @@
 
 (def dependent-terms () ((levels (List Json)) (rows (List Json))) (Result (List Json))
   (begin
+    (let prefix (fresh-prefix (json-array (list Json (json-array levels) (json-array rows)))))
     (let-ok done (list-fold rows (ok (pair (map-empty Json) (list Json (json-string "universes"))))
       (lambda ((prior (Result (Pair (Map Json) (List Json)))) (decl Json))
           (Result (Pair (Map Json) (List Json)))
@@ -66,7 +68,7 @@
           (let box (items (list-get-or row 2 (json-null))))
           (let next (map-put modal (atom (list-get-or row 1 (json-null))) (list-get-or box 1 (json-null))))
           (ok (pair next (list-push (field state 1) expanded)))))))
-    (ok (field done 1))))
+    (ok (items (realize prefix (json-array (field done 1)))))))
 
 ;; Both exits replay the entire module. Runtime extraction needs the
 ;; normal forms from that same replay, even for a proof-only result.

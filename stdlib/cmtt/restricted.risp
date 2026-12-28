@@ -1,0 +1,119 @@
+;; Closed programs only. These callbacks have no host operations and no
+;; fallback. Neither an import nor an executable callback is a capability
+;; available to the checked program.
+(import "diagnostics.risp" front during number check-result)
+(import "syntax.risp" items atom head tail copy-map validate-tree)
+(import "local-core.risp" local-core)
+(import "local-lf.risp" local-lf)
+(import "prepare.risp" prepare-with)
+(import "executable.risp" normalize)
+(export restricted-report check-restricted verify-lf)
+
+;; The phased linker emits one final export directive. Accept explicit
+;; local exports in ordinary inputs too, checking membership and uniqueness.
+;; File resolution and imports are outside this checker.
+(def module-issue () ((forms (List Json)) (spans (List Json)) (proofs Bool)) Json
+  (begin
+    (let-mut defs (list Json))
+    (let-mut sites (list Json))
+    (let-mut known (map-empty Bool))
+    (let-mut exports (map-empty Json))
+    (let-mut issue (json-null))
+    (let-mut i 0)
+    (for-each form forms
+      (begin
+        (let site (list-get-or spans i (json-null)))
+        (let row (items form))
+        (let op (head (json-array row)))
+        (drop (if (string-equal (json-kind issue) "null")
+          (if (string-equal op "def")
+            (begin
+              (let name (atom (list-get-or row 1 (json-null))))
+              (assign-root known (map-put known name #t))
+              (assign-root defs (list-push defs (json-array row)))
+              (assign-root sites (list-push sites site))
+              (unit))
+          (if (if proofs #f (string-equal op "export"))
+            (begin
+              (let positions (items (list-get-or (items site) 2 (json-null))))
+              (let-mut j 1)
+              (for-each entry (tail (json-array row))
+                (begin
+                  (let name (atom entry))
+                  (let pos (list-get-or positions j (json-null)))
+                  (drop (if (map-has exports name)
+                    (begin (assign-root issue (front "duplicate export" pos)) (unit))
+                    (begin (assign-root exports (map-put exports name pos)) (unit))))
+                  (assign-root j (add j 1))
+                  (unit)))
+              (unit))
+            (begin
+              (let why (if (string-equal op "export") "inline LF cannot accompany an explicit export"
+                "restricted checking requires local ordinary definitions"))
+              (assign-root issue (front why site))
+              (unit))))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (for-each name (map-keys exports)
+      (if (if (map-has known name) #f (string-equal (json-kind issue) "null"))
+        (begin
+          (assign-root issue (front "undefined export" (map-get-or exports name (json-null))))
+          (unit))
+        (unit)))
+    (if (string-equal (json-kind issue) "null") (local-core defs sites) issue)))
+
+(def check-forms () ((forms (List Json)) (span Json)) Json
+  (module-issue forms (items (list-get-or (items span) 2 (json-null))) #f))
+
+;; Staged programs have already passed check-forms twice, on the
+;; templates and the final executable. Proofs can see only public names,
+;; while replay can follow internal calls in the exact checked residual.
+(def verify () ((source String) (program Json) (generated Bool)) Json
+  (begin
+    (let data (copy-map program))
+    (let blocks (items (map-get-or data "proofs" (json-null))))
+    (let proofs (if (is-zero (list-len blocks)) #f #t))
+    (let issue (if generated (json-null)
+      (module-issue (items (map-get-or data "forms" (json-null)))
+        (items (map-get-or data "spans" (json-null))) proofs)))
+    (if (string-equal (json-kind issue) "null")
+      (if proofs (local-lf (items (map-get-or data "residual" (json-null)))
+        (items (map-get-or data "public" (json-null))) blocks
+        (items (map-get-or data "proofSpans" (json-null)))) (json-null))
+      (during "check" issue))))
+
+;; Make the trust boundary explicit, including on extracted images.
+(def restricted-report () ((source String) (budget U32)) Json
+  (begin
+    (let result (prepare-with source budget (fn-val normalize) (fn-val check-forms) (fn-val verify)))
+    (let report (map-put (copy-map result) "checker" (json-string "risp-restricted")))
+    (if (map-has report "program")
+      (begin
+        (let image (copy-map (map-get-or report "program" (json-null))))
+        (let tagged (json-object (map-put image "checker" (json-string "risp-restricted"))))
+        (json-object (map-put report "program" tagged)))
+      (json-object report))))
+
+(def no-stage () ((tree Json)) (Result Json)
+  (err Json "expected ordinary code and LF blocks, found a staging envelope"))
+
+;; A check-only request must never execute a generator, even when it has
+;; enough fuel. Its success verdict carries no runnable program.
+(def check-restricted () ((source String)) Json
+  (begin
+    (let result (prepare-with source 0 (fn-val no-stage) (fn-val check-forms) (fn-val verify)))
+    (let report (map-put (copy-map result) "checker" (json-string "risp-restricted")))
+    (if (map-has report "program")
+      (begin
+        (let fields (map-put (map-empty Json) "version" (number 1)))
+        (let yes (map-put fields "ok" (json-bool #t)))
+        (json-object (map-put yes "checker" (json-string "risp-restricted"))))
+      (json-object report))))
+
+;; Structured LF clients already have token trees. Validate the tokens
+;; before replay, without emitting text, and expose no executable bindings.
+(def verify-lf () ((blocks (List Json))) (Result Unit)
+  (begin
+    (let-ok valid (validate-tree (json-array blocks)))
+    (check-result (local-lf (list Json) (list Json) blocks (list Json)))))

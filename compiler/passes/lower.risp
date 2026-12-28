@@ -1,0 +1,155 @@
+;; A-normal form for checked scalar runtime definitions. Lowering returns
+;; the accumulated let statements and a typed atom (value type). The scope
+;; maps names to typed atoms and @name to the result type of a direct call.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "../../lf/library/tactic/syntax.risp" atom items tail copy-map)
+(import "../../lf/library/data/terms.risp" join-args)
+(import "std/test" expect)
+(export lower-module)
+
+(def scalar () ((ty Json)) (Result Unit)
+  (begin
+    (let t (atom ty))
+    (expect (if (string-equal t "Unit") #t (if (string-equal t "U32") #t (string-equal t "Bool")))
+      "lowering expects Unit, U32 or Bool")))
+
+(def typed () ((x Json) (ty Json)) Json (json-array (list Json x ty)))
+(def value () ((binding Json)) Json (list-get-or (items binding) 0 (json-null)))
+(def call-key () ((name String)) String (string-concat "@" name))
+
+;; Preserve the original interface, including parameter names. Choose a
+;; prefix absent from the whole input before introducing a single binder.
+(def fresh-prefix () ((source String) (prefix String)) String
+  (if (string-contains source prefix)
+    (fresh-prefix source (string-concat "_" prefix)) prefix))
+
+(def bind () ((prefix String) (defs (List Json)) (ty Json) (rhs Json))
+    (Result (Pair (List Json) Json))
+  (begin
+    (let id (string-concat prefix (format-u32 (list-len defs))))
+    (let type-name (atom ty))
+    (let stmt (json-array (list Json (json-string "let") (json-string (string-concat id ""))
+      (json-string (string-concat type-name "")) rhs)))
+    (ok (pair (list-push defs stmt) (typed (json-string id) (json-string type-name))))))
+
+(def region () ((defs (List Json)) (last Json)) Json
+  (if (is-zero (list-len defs)) last
+    (json-array (join-args (list Json (json-string "begin")) (list-push defs last)))))
+
+(def leaf () ((scope (Map Json)) (x Json)) (Result Json)
+  (begin
+    (let name (atom x))
+    (if (map-has scope name) (ok (map-get-or scope name (json-null)))
+    (if (if (string-equal name "#t") #t (string-equal name "#f"))
+      (ok (typed (json-string name) (json-string "Bool")))
+      (begin
+        (let word (parse-u32 name))
+        (let-ok valid (expect (if (string-contains name "+") #f (field word 0))
+          "unsupported scalar atom in lowering"))
+        (ok (typed (json-string name) (json-string "U32"))))))))
+
+;; A lexical let extends only the scope of subsequent statements. Its
+;; initializer has already been evaluated exactly once, even for a drop.
+(def sequence () ((scope (Map Json)) (prefix String) (defs (List Json)) (xs (List Json)) (i U32))
+    (Result (Pair (List Json) Json))
+  (if (lex-equal (add i 1) (list-len xs))
+    (lower scope prefix defs (list-get-or xs i (json-null)))
+    (begin
+      (let stmt (items (list-get-or xs i (json-null))))
+      (let op (atom (list-get-or stmt 0 (json-null))))
+      (let binding (string-equal op "let"))
+      (let-ok allowed (expect (if binding #t (string-equal op "drop"))
+        (string-concat "unsupported statement in lowering: " op)))
+      (let init (list-get-or stmt (lex-sub (list-len stmt) 1) (json-null)))
+      (let-ok rhs (lower (copy-map (json-object scope)) (string-concat prefix "") defs init))
+      (let next (if binding (map-put scope (atom (list-get-or stmt 1 (json-null))) (field rhs 1)) scope))
+      (sequence next prefix (field rhs 0) xs (add i 1)))))
+
+;; Only the test contributes statements to the enclosing region. Each arm
+;; starts its own statement sequence under the same incoming environment.
+(def branch () ((scope (Map Json)) (prefix String) (defs (List Json)) (xs (List Json)))
+    (Result (Pair (List Json) Json))
+  (begin
+    (let-ok test (lower (copy-map (json-object scope)) (string-concat prefix "") defs
+      (list-get-or xs 1 (json-null))))
+    (let stem (string-concat prefix (format-u32 (list-len (field test 0)))))
+    (let-ok yes (lower (copy-map (json-object scope)) (string-concat stem "t-") (list Json)
+      (list-get-or xs 2 (json-null))))
+    (let-ok no (lower scope (string-concat stem "f-") (list Json) (list-get-or xs 3 (json-null))))
+    (let result (items (field yes 1)))
+    (let rhs (json-array (list Json (json-string "if") (value (field test 1))
+      (region (field yes 0) (list-get-or result 0 (json-null)))
+      (region (field no 0) (value (field no 1))))))
+    (bind prefix (field test 0) (list-get-or result 1 (json-null)) rhs)))
+
+(def lower () ((scope (Map Json)) (prefix String) (defs (List Json)) (expr Json))
+    (Result (Pair (List Json) Json))
+  (if (string-equal (json-kind expr) "string")
+    (begin (let-ok x (leaf scope expr)) (ok (pair defs x)))
+    (begin
+      (let xs (items expr))
+      (let op (atom (list-get-or xs 0 (json-null))))
+      (if (string-equal op "unit") (ok (pair defs (typed (json-array xs) (json-string "Unit"))))
+      (if (string-equal op "begin") (sequence scope prefix defs xs 1)
+      (if (string-equal op "if") (branch scope prefix defs xs)
+        (begin
+          (let key (call-key (string-concat op "")))
+          (let-ok known (expect (map-has scope key)
+            (string-concat "unsupported operation in lowering: " op)))
+          (let ty (map-get-or scope key (json-null)))
+          ;; Thread the statement list left to right across arguments.
+          (let nested (string-concat prefix ""))
+          (let-ok call (list-fold (tail (json-array xs)) (ok (pair defs (list Json (json-string op))))
+            (lambda ((prior (Result (Pair (List Json) (List Json)))) (arg Json))
+                (Result (Pair (List Json) (List Json)))
+              (begin
+                (let-ok acc prior)
+                (let-ok next (lower (copy-map (json-object scope)) (string-concat nested "") (field acc 0) arg))
+                (ok (pair (field next 0) (list-push (field acc 1) (value (field next 1)))))))))
+          (bind prefix (field call 0) ty (json-array (field call 1))))))))))
+
+(def parameter () ((prior (Result (Map Json))) (entry Json)) (Result (Map Json))
+  (begin
+    (let-ok scope prior)
+    (let p (items entry))
+    (let i (if (string-equal (atom (list-get-or p 0 (json-null))) "mut") 1 0))
+    (let-ok owned (expect (lex-equal (list-len p) (add i 2)) "lowering needs owned parameters"))
+    (let-ok valid (scalar (list-get-or p (add i 1) (json-null))))
+    (let x (atom (list-get-or p i (json-null))))
+    (ok (map-put scope (string-concat x "") (typed (json-string x) (list-get-or p (add i 1) (json-null)))))))
+
+(def lower-definition () ((globals (Map Json)) (prefix String) (xs (List Json))) (Result Json)
+  (if (string-equal (atom (list-get-or xs 0 (json-null))) "export") (ok (json-array xs))
+    (begin
+      (let params (items (list-get-or xs 3 (json-null))))
+      (let-ok scope (list-fold params (ok globals) (fn-val parameter)))
+      (let-ok body (lower scope prefix (list Json) (list-get-or xs 5 (json-null))))
+      (ok (json-array (list Json (list-get-or xs 0 (json-null)) (list-get-or xs 1 (json-null))
+        (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null)) (list-get-or xs 4 (json-null))
+        (region (field body 0) (value (field body 1)))))))))
+
+;; Collect signatures first so recursive and forward calls work identically.
+(def signature () ((prior (Result (Map Json))) (form Json)) (Result (Map Json))
+  (begin
+    (let-ok globals prior)
+    (let xs (items form))
+    (let op (atom (list-get-or xs 0 (json-null))))
+    (if (string-equal op "export") (ok globals)
+      (begin
+        (let-ok ordinary (expect (if (string-equal op "def")
+          (is-zero (list-len (items (list-get-or xs 2 (json-null))))) #f)
+          "lowering expects monomorphic definitions"))
+        (let-ok valid (scalar (list-get-or xs 4 (json-null))))
+        (ok (map-put globals (call-key (atom (list-get-or xs 1 (json-null)))) (list-get-or xs 4 (json-null))))))))
+
+(def lower-module () ((forms (List Json))) (Result (List Json))
+  (begin
+    (let ops (map-put (map-put (map-empty Json) "@add" (json-string "U32")) "@is-zero" (json-string "Bool")))
+    (let prefix (fresh-prefix (json-stringify (json-array forms)) "__anf-"))
+    (let-ok globals (list-fold (items (json-array forms)) (ok ops) (fn-val signature)))
+    (list-fold forms (ok (list Json))
+      (lambda ((prior (Result (List Json))) (form Json)) (Result (List Json))
+        (begin
+          (let-ok acc prior)
+          (let-ok next (lower-definition (copy-map (json-object globals)) (string-concat prefix "") (items form)))
+          (ok (list-push acc next)))))))

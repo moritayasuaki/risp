@@ -1,0 +1,73 @@
+;; The interpreter's run command exposes Datum as a tagged tree (see
+;; interpreter/src/host.rs). Decode only proper lists and unquoted atoms.
+;; Nothing printed by a producer is evaluated as Risp code.
+(import "../../bootstrap/reader.risp" boot-read lex-equal lex-identifier)
+(import "syntax.risp" atom items)
+(import "std/test" expect)
+(import "binary.risp" risp-path risp-output)
+(export decode unwrap read-host read-datum read-program)
+
+(def scalar () ((kind String) (value String)) Bool
+  (if (string-equal kind "sym") (lex-identifier value)
+    (if (string-equal kind "num")
+      (begin (let number (parse-u32 value)) (field number 0))
+      (if (string-equal kind "bool")
+        (if (string-equal value "#t") #t (string-equal value "#f")) #f))))
+
+;; Accumulate all the elements of a cons chain before closing its list.
+(def decode () ((node Json) (acc (List Json)) (syntax String)) (Result Json)
+  (begin
+    (let text (json-as-string node))
+    (let row (items node))
+    (let kind (atom (list-get-or row 0 (json-null))))
+    (if (string-equal (field text 1) "nil") (ok (json-array acc))
+      (if (string-equal kind "cons")
+        (begin
+          (let-ok shape (expect (lex-equal (list-len row) 3) "invalid cons cell"))
+          (let-ok first (decode (list-get-or row 1 (json-null)) (list Json) (string-concat syntax "")))
+          (decode (list-get-or row 2 (json-null)) (list-push acc first) syntax))
+        (begin
+          (let-ok proper (expect (is-zero (list-len acc)) (string-concat "expected a proper list in " syntax)))
+          (let value (atom (list-get-or row 1 (json-null))))
+          (let-ok valid (expect (if (lex-equal (list-len row) 2)
+            (scalar kind (string-concat value "")) #f) "invalid datum atom"))
+          (ok (json-string value)))))))
+
+(def unwrap () ((node Json) (kind String)) (Result Json)
+  (begin
+    (let fields (items node))
+    (let-ok shape (expect (if (lex-equal (list-len fields) 2)
+      (string-equal (atom (list-get-or fields 0 (json-null))) kind) #f)
+      (string-concat "expected " kind)))
+    (ok (list-get-or fields 1 (json-null)))))
+
+;; For the interpreter's regular one-line output, translate the same token
+;; tree to JSON arrays in bulk. Quoted errors and very deep expressions
+;; use the general reader. Both paths still validate every Datum below.
+(def read-host () ((output String)) (Result (List Json))
+  (begin
+    (let-ok canonical (regex-test "^[a-zA-Z0-9#()_ >-]+\\n?$" output))
+    (if canonical
+      (begin
+        (let-ok quoted (regex-replace "([a-zA-Z0-9#_>-]+)" (string-trim output) "\"$1\""))
+        (let opened (string-join (string-split quoted "(") "["))
+        (let closed (string-join (string-split opened ")") "]"))
+        (match-result (from-tagged (json-parse (string-join (string-split closed " ") ",")))
+          (ok node (ok (list Json node)))
+          (err why (boot-read output))))
+      (boot-read output))))
+
+;; Decode syntax only. This grants no declaration role or proof authority.
+(def read-datum () ((output String)) (Result Json)
+  (begin
+    (let-ok forms (read-host output))
+    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one datum"))
+    (let-ok raw (unwrap (list-get-or forms 0 (json-null)) "datum"))
+    (decode raw (list Json) "contextual syntax")))
+
+;; The producer is a trusted Risp function returning one quoted Datum.
+(def read-program () ((file String) (producer String)) (Result Json)
+  (begin
+    (let-ok output (risp-output (list String (risp-path) "run" file producer) ""
+      "could not read contextual code"))
+    (read-datum output)))

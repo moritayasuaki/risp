@@ -41,14 +41,14 @@
     (let-ok empty (exhausted "outputs" 0))
     (boundary "outputs" 4)))
 
-;; Five visits to construct the outer package, one to call it and two
-;; to evaluate the inner lift. Resetting the budget would accept seven.
+;; Five visits to construct the outer package and two to evaluate
+;; the inner lift. Calling a phase root directly costs no extra visit.
 (def two-builds () () Datum
   (quote (contextual (phases 2) (base)
     (emit answer () U32 (box () (Code () U32) (lift U32 42))))))
 
 (def test-budget-across-phases () () (Result Unit)
-  (boundary "two-builds" 8))
+  (boundary "two-builds" 7))
 
 ;; One lift and three visits per fold for the fold, count and initializer.
 ;; Each inner step consumes another three visits for (add y 1).

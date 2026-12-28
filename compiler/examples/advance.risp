@@ -1,0 +1,12 @@
+;; Build a generator, then use it to specialize an open function.
+;; The named arguments are deliberately in reverse order.
+(contextual (phases 2) (base)
+  (emit advance (U32) U32
+    (glet offset (Code (U32 U32) U32)
+      (box ((a U32) (b U32)) U32 (add a b))
+      (box () (Code (U32) U32)
+        (glet step U32
+          (clo ((a U32) (b U32)) U32 offset ((b 2) (a 1)))
+          (box ((x U32)) U32
+            (add (add x (add 4294967295 1))
+                 (clo () U32 (lift U32 step) ()))))))))
