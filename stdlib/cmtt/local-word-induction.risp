@@ -1,0 +1,99 @@
+;; Opaque elimination rules for word induction. Each premise is indexed
+;; by the complete ordered group and compares every corresponding member.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" items atom head tail copy-map same-node join-args)
+(import "diagnostics.risp" number start-of)
+(import "locations.risp" child)
+(import "local-lf-normal.risp" lf-tick lf-require)
+(import "local-word-core.risp" word-arity)
+(import "local-word-case.risp" reflect-function)
+(export induction-type induction-op)
+
+(def induction-op () ((op String)) Bool
+  (string-contains " word-induction by-word-base by-word-step word-group mutual-induction by-mutual-base by-mutual-step "
+    (string-join (list String " " op " ") "")))
+
+(def function-arity () ((env (Map Json)) (name String) (site Json)) (Result U32)
+  (word-arity (copy-map (map-get-or env "module" (json-null)))
+    (items (map-get-or env "public" (json-null))) name (start-of site)))
+
+(def register () ((env (Map Json)) (pairs (List Json)) (loc (List Json)) (group Bool))
+    (Result (Pair (Map Json) (Map Json)))
+  (begin
+    (let-mut state (ok (pair (map-empty Json) (map-empty Json))))
+    (let-mut i 0)
+    (for-each member pairs
+      (begin
+        (assign-root state (begin
+          (let-ok prior state)
+          (let l (field prior 0))
+          (let r (field prior 1))
+          (let site (if group (items (child (json-array loc) (add i 1))) (items (json-array loc))))
+          (let row (items member))
+          (let f (atom (list-get-or row 0 (json-null))))
+          (let g (atom (list-get-or row 1 (json-null))))
+          (let first (if group 0 1))
+          (let-ok n (function-arity (copy-map (json-object env)) (string-concat f "") (child (json-array site) first)))
+          (let-ok m (function-arity (copy-map (json-object env)) (string-concat g "") (child (json-array site) (add first 1))))
+          (let-ok arity (lf-require (lex-equal n m) "StaticError" "word induction requires matching arity"
+            (start-of (child (json-array site) (add first 1)))))
+          (let-ok disjoint (lf-require (if (map-has l f) #f (if (map-has r g) #f #t))
+            "StaticError" "duplicate member in word group" (start-of (json-array site))))
+          (ok (pair (map-put l f (number i)) (map-put r g (number i))))))
+        (assign-root i (add i 1))
+        (unit)))
+    state))
+
+(def index () ((pairing Json)) (List Json)
+  (list-map (items pairing) (lambda ((name Json)) Json (json-array (list Json (json-string "core") name)))))
+
+(def law () ((family String) (indices (List Json))) Json
+  (json-array (join-args (list Json (json-string family)) indices)))
+
+(def product () ((domain Json) (range Json)) Json
+  (json-array (list Json (json-string "Pi") domain range)))
+
+(def induction-type () ((env (Map Json)) (fuel U32) (depth U32) (xs (List Json)) (loc (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let op (head (json-array xs)))
+    (let group (if (string-contains op "mutual") #t (string-equal op "word-group")))
+    (let args (tail (json-array xs)))
+    (let pairs (if group args (list Json (json-array args))))
+    (let site (start-of (json-array loc)))
+    (let-ok members (register (copy-map (json-object env)) (items (json-array pairs)) loc group))
+    (let target (index (list-get-or pairs 0 (json-null))))
+    (let indices (if group
+      (list Json (law "word-group" (items (json-array pairs)))) (items (json-array target))))
+    (let base (if group "WordGroupBase" "WordBase"))
+    (let step (if group "WordGroupStep" "WordStep"))
+    (if (string-equal op "word-group") (ok (pair fuel (json-string "WordGroup")))
+    (if (string-contains op "induction")
+      (begin
+        (let claim (law "WordEquivalent" target))
+        (let later (product (law step (items (json-array indices))) claim))
+        (ok (pair fuel (product (law base indices) later))))
+      (begin
+        (let successor (string-contains op "step"))
+        (let family (if successor step base))
+        (let module (map-put (map-empty Json) "module" (map-get-or env "module" (json-null))))
+        (let visible (map-put module "public" (map-get-or env "public" (json-null))))
+        (let root (map-put visible "site" (number site)))
+        (let l (map-put (copy-map (json-object root)) "members" (if group (json-object (field members 0)) (json-null))))
+        (let r (map-put root "members" (if group (json-object (field members 1)) (json-null))))
+        (let-mut work (ok fuel))
+        (for-each member pairs
+          (begin
+            (assign-root work (begin
+              (let-ok before work)
+              (let row (items member))
+              (let f (atom (list-get-or row 0 (json-null))))
+              (let g (atom (list-get-or row 1 (json-null))))
+              (let-ok a (reflect-function (copy-map (json-object l)) before depth (string-concat f "") successor))
+              (let-ok b (reflect-function (copy-map (json-object r)) (field a 0) depth (string-concat g "") successor))
+              (let-ok equal (lf-require (same-node (field a 1) (field b 1)) "StaticError"
+                (string-join (list String "LF" (string-concat family "") "mismatch for" f "and" g) " ") site))
+              (ok (field b 0))))
+            (unit)))
+        (let-ok left work)
+        (ok (pair left (law family indices))))))))

@@ -1,0 +1,98 @@
+;; The restricted checker resolves only built-in standard interfaces.
+(import "../cmtt/local-imports.risp" standard-scope standard-exports)
+(import "../cmtt/reader.risp" core-read-spans core-read)
+(import "../cmtt/syntax.risp" atom items same-node head tail copy-map)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def resolve () ((source String)) (Result (Pair (Map Json) Json))
+  (begin
+    (let-ok tree (core-read-spans source))
+    (ok (standard-scope (field tree 0) (field tree 1)))))
+
+(def rejects () ((source String) (reason String) (offset U32)) (Result Unit)
+  (begin
+    (let-ok result (resolve source))
+    (let issue (copy-map (field result 1)))
+    (let-ok what (expect (string-equal (atom (map-get-or issue "class" (json-null))) "FrontError")
+      (json-stringify (json-object issue))))
+    (let-ok why (expect (string-contains (atom (map-get-or issue "message" (json-null))) reason)
+      (json-stringify (json-object issue))))
+    (expect (string-equal (json-stringify (map-get-or issue "offset" (json-null))) (format-u32 offset))
+      (json-stringify (json-object issue)))))
+
+(def test-restricted-import-scopes () () (Result Unit)
+  (begin
+    (let-ok result (resolve (string-join (list String
+      "(import \"std/test\" (expect as verify))"
+      "(def f () () Unit (unit))"
+      "(import \"std/test\" (expect as verify))"
+      "(import \"std/cor\\u{65}\")"
+      "(export f)") "\n")))
+    (let scope (field result 0))
+    (let-ok check (expect (string-equal (json-kind (field result 1)) "null")
+      (json-stringify (field result 1))))
+    (let-ok count (expect (lex-equal (map-len scope) 4) "unexpected import count"))
+    (let-ok hidden (expect (if (map-has scope "expect") #f #t) "original name leaked"))
+    (let sig (items (map-get-or scope "verify" (json-null))))
+    (let-ok local (expect (string-equal (atom (list-get-or sig 1 (json-null))) "verify") "lost alias"))
+    (let-ok public (expect (map-has scope "spine") "implicit wildcard export missing"))
+    (expect (map-has scope "is-cons") "implicit shared-parameter function missing")))
+
+(def test-restricted-import-boundary () () (Result Unit)
+  (begin
+    (let-ok file (rejects "  (import \"./local.risp\")" "embedded" 2))
+    (let-ok package (rejects "(import \"pkg/util\")" "embedded" 0))
+    (let-ok unknown (rejects "(import \"std/other\")" "unknown standard module" 0))
+    (let-ok hidden (rejects "(import \"std/cli\" schema)" "does not export" 0))
+    (let-ok quoted (rejects "(import core)" "quoted" 0))
+    (let-ok keyword (rejects "(import \"std/core\" (spine to size))" "expected as" 26))
+    (let-ok name (rejects "(import \"std/core\" (spine as add))" "binding name" 29))
+    (let-ok shape (rejects "(import \"std/core\" (spine size))" "as alias" 19))
+    (rejects "(import \"std/core\" (is-cons as same) (spine as same))" "ambiguous import" 0)))
+
+;; Only this drift test opens files. Compare signature trees including
+;; generic bounds, parameter names, passing modes and result types.
+(def interface () ((module String)) (Result Unit)
+  (begin
+    (let file (string-join (list String "stdlib/" (string-concat module "") ".risp") ""))
+    (let-ok source (try-read-file file))
+    (let-ok forms (core-read source))
+    (let-mut explicit #f)
+    (let-mut public (map-empty Bool))
+    (let-mut defs (map-empty Json))
+    (for-each form forms
+      (begin
+        (let r (items form))
+        (if (string-equal (head (json-array r)) "export")
+          (begin
+            (assign-root explicit #t)
+            (for-each n (tail (json-array r))
+              (begin (assign-root public (map-put public (atom n) #t)) (unit)))
+            (unit))
+          (if (string-equal (head (json-array r)) "def")
+            (begin
+              (let name (atom (list-get-or r 1 (json-null))))
+              (let sig (json-array (list Json (list-get-or r 0 (json-null)) (list-get-or r 1 (json-null))
+                (list-get-or r 2 (json-null)) (list-get-or r 3 (json-null)) (list-get-or r 4 (json-null))
+                (json-null))))
+              (assign-root defs (map-put defs name sig)) (unit))
+            (unit)))))
+    (let path (string-concat "std/" module))
+    (let expected (standard-exports (string-concat path "")))
+    (let-ok count (expect (lex-equal (list-len expected) (if explicit (map-len public) (map-len defs)))
+      (string-concat "export count drift in " (string-concat path ""))))
+    (let-mut matched #t)
+    (for-each row expected
+      (begin
+        (let r (items row))
+        (let name (atom (list-get-or r 1 (json-null))))
+        (let visible (if explicit (map-has public name) #t))
+        (let same (same-node (json-array r) (map-get-or defs name (json-null))))
+        (assign-root matched (if matched (if visible same #f) #f)) (unit)))
+    (expect matched (string-concat "signature drift in " path))))
+
+(def test-restricted-standard-interfaces-match-sources () () (Result Unit)
+  (list-fold (list String "test" "core" "cli" "http" "sqlite" "json" "csv" "date" "os")
+    (ok (unit)) (lambda ((before (Result Unit)) (module String)) (Result Unit)
+      (begin (let-ok valid before) (interface module)))))

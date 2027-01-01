@@ -1,0 +1,187 @@
+;; A CPS body must use the original parameter on every normal path.
+;; A handler may also resume inside a strict operand. Check where its
+;; answer continuation can be split before allowing this extra case.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom head items tail)
+(import "locations.risp" child)
+(import "diagnostics.risp" first-error)
+(import "local-types.risp" binder bad either is missing formal-name formal-type)
+(export require-tail handler-check handler-check-with)
+
+(def member () ((name String) (words String)) Bool
+  (string-contains words (string-join (list String " " name " ") "")))
+
+(def required () ((loc (List Json))) Json
+  (bad "every normal CPS path must resume or tail-forward its continuation" (json-array loc)))
+
+(def direct () ((key String) (row (List Json))) Bool
+  (if (lex-equal (list-len row) 3)
+    (if (is (list-get-or row 0 (json-null)) "resume")
+      (is (list-get-or row 1 (json-null)) key) #f) #f))
+
+;; Transfers count only in call argument positions. A symbol, quotation,
+;; type annotation or call operator with the same spelling is inert.
+(def forwarded () ((key String) (row (List Json))) Bool
+  (begin
+    (let n (list-len row))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (i64-lt (u32-to-i64 n) +2) #f
+    (if (is (list-get-or row (lex-sub n 1) (json-null)) key)
+      (if (string-equal op "invoke") (i64-ge (u32-to-i64 n) +3)
+        (if (string-equal (head (list-get-or row 0 (json-null))) "inst") #t (binder op)))
+      #f))))
+
+(def closed-answer () ((ty Json)) Bool
+  (if (string-equal (json-kind ty) "array")
+    (list-fold (items ty) #t (lambda ((valid Bool) (component Json)) Bool
+      (if valid (closed-answer component) #f)))
+    (member (atom ty) " Unit Bool U32 Symbol Datum I64 F64 Date Bytes Json String Result List Map Pair Fn ")))
+
+;; A resumption inside a different function, a loop or an inner handler
+;; is not a resumption of this handler. Captures are checked independently.
+(def contains-resume () ((key String) (term Json)) Bool
+  (begin
+    (let row (items term))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (direct (string-concat key "") (items (json-array row))) #t
+    (if (member op " quote symbol lambda cont handle for-each ") #f
+      (list-fold row #f (lambda ((seen Bool) (part Json)) Bool
+        (if seen #t (contains-resume (string-concat key "") part))))))))
+
+(def extract () ((key String) (row (List Json)) (loc (List Json)) (err-fn Bool)) Json
+  (if (direct (string-concat key "") (items (json-array row))) (json-null)
+    (begin
+      (let op (atom (list-get-or row 0 (json-null))))
+      (let n (list-len row))
+      (let-mut found n)
+      (let-mut i 0)
+      (for-each part (items (json-array row))
+        (begin
+          (drop (if (if (lex-equal found n) (contains-resume (string-concat key "") part) #f)
+            (begin (assign-root found i) (unit)) (unit)))
+          (assign-root i (add i 1))
+          (unit)))
+      (let first (if (member (string-concat op "") " let let-ok let-mut assign-root replace-place write-ref ")
+        (if (is-zero n) 0 (lex-sub n 1))
+        (if (if (member (string-concat op "") " perform list result-err ") #t
+            (if err-fn #f (string-equal op "err"))) 2 1)))
+      (let blocked (if (if (lex-equal found 1) (member (string-concat op "") " if match-datum match-result ") #f)
+        #f (member op " if begin match-datum match-result match-ref resume fn-val field borrow for-each handle cont lambda ")))
+      (if (lex-equal found n) (bad "expected a direct handler resume" (json-array loc))
+      (if blocked (bad "place this resume in its own let binding in the clause" (json-array loc))
+      (if (i64-lt (u32-to-i64 found) (u32-to-i64 first)) (bad "resume must occur in a value position" (json-array loc))
+        (begin
+          (let-mut j 0)
+          (let-mut issue (json-null))
+          (for-each arg (items (json-array row))
+            (begin
+              (let earlier (if (i64-ge (u32-to-i64 j) (u32-to-i64 first))
+                (i64-lt (u32-to-i64 j) (u32-to-i64 found)) #f))
+              (drop (if (if earlier (either (head arg) "share" "reborrow") #f)
+                (begin
+                  (assign-root issue (first-error issue (bad "a borrow cannot cross resume; bind the answer before borrowing"
+                    (child (json-array loc) j))))
+                  (unit)) (unit)))
+              (assign-root j (add j 1))
+              (unit)))
+          (first-error issue (extract key (items (list-get-or row found (json-null)))
+            (items (child (json-array loc) found)) err-fn)))))))))
+
+(def finish () ((key String) (tree Json) (site Json) (closed Bool) (err-fn Bool)) Json
+  (if closed (extract key (items tree) (items site) err-fn)
+    (bad "a non-tail handler needs a closed answer type without Cont" site)))
+
+(def block-tail () ((key String) (row (List Json)) (loc (List Json))
+    (handler Bool) (closed Bool) (err-fn Bool)) Json
+  (begin
+    (let end (lex-sub (list-len row) 1))
+    (let-mut i 1)
+    (let-mut done #f)
+    (let-mut early #f)
+    (let-mut issue (json-null))
+    (for-each x (tail (json-array row))
+      (begin
+        (drop (if done (unit)
+          (begin
+            (let stmt (items x))
+            (let op (atom (list-get-or stmt 0 (json-null))))
+            (let span (child (json-array loc) i))
+            (let transfer (contains-resume (string-concat key "") (json-array stmt)))
+            (let split (if handler transfer #f))
+            (assign-root early (if early #t (if (lex-equal i end) #f transfer)))
+            (let shadows (if (member (string-concat op "") " let let-mut let-ok borrow ")
+              (is (list-get-or stmt 1 (json-null)) (string-concat key "")) #f))
+            (assign-root done (if (lex-equal i end) #t (if split #t (if shadows #t (string-equal op "let-ok")))))
+            (if done
+              (begin
+                (assign-root issue
+                  (if (lex-equal i end) (tail-check (string-concat key "") (json-array stmt) span handler closed err-fn)
+                  (if split (finish (string-concat key "") (json-array stmt) span closed err-fn)
+                  (if shadows (required (items (child (json-array loc) end)))
+                    (bad "let-ok can return without resuming; handle both result branches explicitly" (json-array loc))))))
+                (unit)) (unit)))))
+        (assign-root i (add i 1))
+        (unit)))
+    (if done
+      (if (if handler #f early)
+        (first-error issue (bad "resume and forwarding a continuation require tail position" (json-array loc)))
+        issue)
+      (required loc))))
+
+(def match-tail () ((key String) (row (List Json)) (loc (List Json))
+    (handler Bool) (closed Bool) (err-fn Bool)) Json
+  (begin
+    (let result (is (list-get-or row 0 (json-null)) "match-result"))
+    (let-mut issue (json-null))
+    (let-mut i 2)
+    (for-each arm (tail (json-array (tail (json-array row))))
+      (begin
+        (let pieces (items arm))
+        (let n (list-len pieces))
+        (let end (if (is-zero n) 0 (lex-sub n 1)))
+        (let names (list-get-or pieces 1 (json-null)))
+        (let compare (string-concat key ""))
+        (let shadows (if (lex-equal n 3)
+          (if result (is names (string-concat key ""))
+            (list-fold (items names) #f (lambda ((found Bool) (name Json)) Bool
+              (if found #t (is name (string-concat compare "")))))) #f))
+        (let site (child (child (json-array loc) i) end))
+        (let here (if shadows (required (items site))
+          (tail-check (string-concat key "") (list-get-or pieces end (json-null)) site handler closed err-fn)))
+        (assign-root issue (first-error issue here))
+        (assign-root i (add i 1))
+        (unit)))
+    (if (lex-equal i 2) (required loc) issue)))
+
+(def tail-check () ((key String) (tree Json) (span Json) (handler Bool) (closed Bool) (err-fn Bool)) Json
+  (begin
+    (let row (items tree))
+    (let loc (items span))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (let split-test (if handler (contains-resume (string-concat key "") (list-get-or row 1 (json-null))) #f))
+    (if (direct (string-concat key "") (items (json-array row))) (json-null)
+    (if (string-equal op "begin") (block-tail key row loc handler closed err-fn)
+    (if (if split-test #f (string-equal op "if"))
+      (first-error (tail-check (string-concat key "") (list-get-or row 2 (json-null))
+          (child (json-array loc) 2) handler closed err-fn)
+        (tail-check key (list-get-or row 3 (json-null)) (child (json-array loc) 3) handler closed err-fn))
+    (if (if split-test #f (member op " match-datum match-ref match-result "))
+      (match-tail key row loc handler closed err-fn)
+    (if (if handler (contains-resume (string-concat key "") (json-array row)) #f)
+      (finish key (json-array row) (json-array loc) closed err-fn)
+    (if (forwarded key row) (json-null) (required loc)))))))))
+
+(def require-tail () ((params Json) (body Json) (site Json)) Json
+  (begin
+    (let ps (items params))
+    (let n (list-len ps))
+    (let last (if (is-zero n) 0 (lex-sub n 1)))
+    (if (string-equal (head (formal-type (list-get-or ps last (json-null)))) "Cont")
+      (tail-check (formal-name (list-get-or ps last (json-null))) body site #f #f #f)
+      (json-null))))
+
+(def handler-check-with () ((key String) (rhs Json) (span Json) (answer Json) (err-fn Bool)) Json
+  (tail-check key rhs span #t (closed-answer answer) err-fn))
+
+(def handler-check () ((key String) (rhs Json) (span Json) (answer Json)) Json
+  (handler-check-with key rhs span answer #f))

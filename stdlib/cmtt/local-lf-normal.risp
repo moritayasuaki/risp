@@ -4,7 +4,7 @@
 (import "../../bootstrap/reader.risp" lex-equal lex-sub)
 (import "syntax.risp" atom items)
 (import "diagnostics.risp" problem number index-of)
-(export lf-fault lf-require lf-tick lf-value lf-open lf-weaken lf-apply)
+(export lf-fault lf-require lf-tick lf-value lf-open lf-weaken lf-apply opaque-op)
 
 ;; Risp Result carries a String on failure. Transport only the diagnostic
 ;; through that channel. All semantic objects stay structured.
@@ -35,6 +35,13 @@
       (lf-open fuel (add depth 1) site (list-get-or (field xs 1) 1 (json-null)) a)
       (lf-value fuel (json-array (list Json (json-string "app") f a)) site))))
 
+(def opaque-op () ((name String)) Bool
+  (string-contains (string-join (list String
+    " core by-run by-affine word-induction by-word-base by-word-step word-group"
+    "mutual-induction by-mutual-base by-mutual-step file-writer by-write-file"
+    "writer-factory by-writer-factory write-target by-write ") " ")
+    (string-join (list String " " name " ") "")))
+
 ;; Opening removes one binder, and weakening adds binders at the cutoff.
 ;; Reapply normalized functions after substitution to reduce new redexes.
 (def change () ((fuel U32) (depth U32) (site U32) (term Json) (arg Json) (shift U32) (cut U32))
@@ -53,31 +60,35 @@
       (begin
         (let xs (items term))
         (let op (atom (list-get-or xs 0 (json-null))))
-        (let application (string-equal op "app"))
-        (let payload (list Json arg))
-        (let-ok done (list-fold xs (ok (pair left (list Json)))
-          (lambda ((prior (Result (Pair U32 (List Json)))) (node Json)) (Result (Pair U32 (List Json)))
-            (begin
-              (let-ok state prior)
-              (let row (field state 1))
-              (let i (list-len row))
-              (let nested (if (string-equal op "Pi") (lex-equal i 2)
-                (if (string-equal op "lam") (lex-equal i 1) #f)))
-              (let-ok next (if (is-zero i) (ok (pair (field state 0) node))
-                (change (field state 0) (add depth 1) site node (list-get-or payload 0 (json-null))
-                  shift (if nested (add cut 1) cut))))
-              ;; Check the prefix as well as the finished value. A family
-              ;; can repeat one large argument across many indices.
-              (let out (list-push row (field next 1)))
-              (let-ok bounded (if (i64-gt (u32-to-i64 i) +2)
-                (lf-value (field next 0) (json-array out) site)
-                (ok (pair (field next 0) (json-null)))))
-              (ok (pair (field bounded 0) out))))))
-        (let values (field done 1))
-        (if application
-          (lf-apply (field done 0) (add depth 1) site
-            (list-get-or values 1 (json-null)) (list-get-or values 2 (json-null)))
-          (lf-value (field done 0) (json-array values) site)))
+        ;; A word-group contains raw pairs of executable names. A name
+        ;; like app or lam in such a pair never denotes an LF constructor.
+        (if (opaque-op (string-concat op "")) (ok (pair left (json-array xs)))
+          (begin
+            (let application (string-equal op "app"))
+            (let payload (list Json arg))
+            (let-ok done (list-fold xs (ok (pair left (list Json)))
+              (lambda ((prior (Result (Pair U32 (List Json)))) (node Json)) (Result (Pair U32 (List Json)))
+                (begin
+                  (let-ok state prior)
+                  (let row (field state 1))
+                  (let i (list-len row))
+                  (let nested (if (string-equal op "Pi") (lex-equal i 2)
+                    (if (string-equal op "lam") (lex-equal i 1) #f)))
+                  (let-ok next (if (is-zero i) (ok (pair (field state 0) node))
+                    (change (field state 0) (add depth 1) site node (list-get-or payload 0 (json-null))
+                      shift (if nested (add cut 1) cut))))
+                  ;; Check the prefix as well as the finished value. A family
+                  ;; can repeat one large argument across many indices.
+                  (let out (list-push row (field next 1)))
+                  (let-ok bounded (if (i64-gt (u32-to-i64 i) +2)
+                    (lf-value (field next 0) (json-array out) site)
+                    (ok (pair (field next 0) (json-null)))))
+                  (ok (pair (field bounded 0) out))))))
+            (let values (field done 1))
+            (if application
+              (lf-apply (field done 0) (add depth 1) site
+                (list-get-or values 1 (json-null)) (list-get-or values 2 (json-null)))
+              (lf-value (field done 0) (json-array values) site)))))
       (ok (pair left term))))))
 
 (def lf-open () ((fuel U32) (depth U32) (site U32) (term Json) (arg Json)) (Result (Pair U32 Json))

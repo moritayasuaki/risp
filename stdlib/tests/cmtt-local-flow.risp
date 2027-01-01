@@ -1,0 +1,129 @@
+;; Native check --json outcomes and byte offsets, exercised here entirely
+;; through the public in-process API. All subjects remain inert source.
+(import "../cmtt.risp" cmtt-check-restricted)
+(import "../cmtt/syntax.risp" atom copy-map same-node)
+(import "std/test" expect)
+
+(def checked () ((source String) (wanted String) (offset U32)) (Result Unit)
+  (begin
+    (let result (copy-map (cmtt-check-restricted (string-concat source ""))))
+    (let class (atom (map-get-or result "class" (json-null))))
+    (let pos (json-stringify (map-get-or result "offset" (json-null))))
+    (let yes (string-equal wanted ""))
+    (let flag (same-node (map-get-or result "ok" (json-null)) (json-bool yes)))
+    (expect (if flag (if (string-equal class wanted) (if yes #t (string-equal pos (format-u32 offset))) #f) #f)
+      (string-join (list String source "expected" wanted (format-u32 offset) "received" class pos
+        (atom (map-get-or result "message" (json-null)))) " "))))
+
+(def handler () ((body String)) String
+  (string-join (list String
+    "(effect E (read () U32)) (def read () ((shared x U32) (y U32)) U32 y) "
+    "(def f () () U32 (handle (perform E.read) (E.read (k) " body ")))") ""))
+
+(def relay () ((body String)) String
+  (string-join (list String "(def relay () ((v U32) (k (Cont U32 U32))) U32 " body ")") ""))
+
+(def test-partial-moves () () (Result Unit)
+  (begin
+    (let-ok pair-ok (checked "(def f () ((p (Pair Datum Datum))) Datum (cons (field p 0) (field p 1)))" "" 0))
+    (let-ok pair-bad (checked "(def f () ((p (Pair Datum Datum))) Datum (cons (field p 0) (field p 0)))" "StaticError" 59))
+    (let-ok pair-after (checked "(def f () ((p (Pair Datum Datum))) (Pair Datum Datum) (begin (drop (field p 0)) p))" "StaticError" 80))
+    (let-ok assign-ok (checked "(def f () ((mut p (Pair Datum Datum))) (Pair Datum Datum) (begin (drop (field p 0)) (assign-root p (pair (quote ()) (quote ()))) p))" "" 0))
+    (checked "(def f () ((mut p (Pair Datum Datum))) (Pair Datum Datum) (begin (drop (field p 0)) (replace-place (field p 0) (quote ())) p))" "StaticError" 84)))
+
+(def test-branch-and-loop-moves () () (Result Unit)
+  (begin
+    (let-ok if-bad (checked "(def f () ((d Datum)) Datum (if (begin (drop d) #t) d (cons d d)))" "StaticError" 52))
+    (let-ok if-ok (checked "(def f () ((d Datum)) Datum (if #t d d))" "" 0))
+    (let-ok shadow-ok (checked "(def f () ((d Datum)) Datum (begin (let d d) d))" "" 0))
+    (let-ok shadow-bad (checked "(def f () ((d Datum)) Datum (begin (let d d) (drop d) d))" "StaticError" 54))
+    (let-ok copy-ok (checked "(def f ((A Copy)) ((d A)) A (begin (drop d) d))" "" 0))
+    (let-ok copy-bad (checked "(def f ((A)) ((d A)) A (begin (drop d) d))" "StaticError" 39))
+    (let-ok loop-bad (checked "(def f () ((d Datum)) Unit (for-each x (list U32 1) (begin (drop d) (unit))))" "StaticError" 65))
+    (checked "(def f () ((mut d Datum)) Unit (for-each x (list U32 1) (begin (drop d) (assign-root d (quote ())) (unit))))" "" 0)))
+
+(def test-loan-liveness () () (Result Unit)
+  (begin
+    (let-ok loan-bad (checked "(def f () ((mut d U32)) U32 (begin (borrow x shared d) (assign-root d 3) (load x)))" "StaticError" 55))
+    (let-ok loan-ok (checked "(def f () ((mut d U32)) U32 (begin (borrow x shared d) (touch x) (assign-root d 3) d))" "" 0))
+    (let-ok loan-dead (checked "(def f () ((mut d U32)) U32 (begin (borrow x unique d) (assign-root d 3) d))" "" 0))
+    (let-ok loan-own (checked "(def f () ((mut d U32)) U32 (begin (borrow x unique d) (write-ref x 2) (load x)))" "" 0))
+    (let-ok loan-overlap (checked "(def f () ((mut p (Pair U32 U32))) U32 (begin (borrow x unique (field p 0)) (replace-place (field p 0) 3) (load x)))" "StaticError" 76))
+    (let-ok loan-disjoint (checked "(def f () ((mut p (Pair U32 U32))) U32 (begin (borrow x unique (field p 0)) (replace-place (field p 1) 3) (load x)))" "" 0))
+    (let-ok loan-issue (checked "(def f () ((mut d U32)) U32 (begin (borrow x unique d) (borrow y shared d) (load x)))" "StaticError" 55))
+    (let-ok loan-loop (checked "(def f () ((mut d U32)) Unit (begin (borrow x shared d) (for-each i (list U32 1) (begin (touch x) (assign-root d 2) (unit)))))" "StaticError" 98))
+    (checked "(def f () ((mut d U32)) (Result U32) (begin (borrow x shared d) (let-ok v (ok 1)) (assign-root d 2) (ok (load x))))" "StaticError" 82)))
+
+(def test-call-and-view-borrows () () (Result Unit)
+  (begin
+    (let-ok share-bad (checked "(def f () ((mut d U32)) U32 (g (share d) (begin (assign-root d 1) 2))) (def g () ((shared a U32) (b U32)) U32 b)" "StaticError" 48))
+    (let-ok share-ok (checked "(def f () ((mut d U32)) U32 (g (share d) d)) (def g () ((shared a U32) (b U32)) U32 b)" "" 0))
+    (let-ok reborrow-bad (checked "(def f () ((mut d U32)) U32 (begin (borrow x shared d) (g (reborrow x) (begin (assign-root d 1) 2)))) (def g () ((shared a U32) (b U32)) U32 b)" "StaticError" 78))
+    (let-ok via-bad (checked "(def f () ((mut p (Pair U32 U32))) U32 (begin (borrow x (via fst) p) (replace-place (field p 1) 3) (load x))) (view fst (a) ((r (ref a (Pair U32 U32)))) (ref a U32) (project r 0))" "StaticError" 69))
+    (checked "(def f () ((mut p (Pair U32 U32))) U32 (begin (borrow x (via fst) p) (drop (field p 1)) (load x))) (view fst (a) ((r (ref-mut a (Pair U32 U32)))) (ref-mut a U32) (project r 0))" "StaticError" 75)))
+
+(def test-pattern-ownership () () (Result Unit)
+  (begin
+    (let-ok result-bad (checked "(def f () ((d Datum)) Datum (match-result (ok d) (ok d (cons d d)) (err e (quote ()))))" "StaticError" 63))
+    (let-ok datum-bad (checked "(def f () ((d Datum)) Datum (match-datum d (nil (quote ())) (bool (b) (bool->datum b)) (num (n) (u32->datum n)) (sym (s) (symbol->datum s)) (cons (x y) (cons x x))))" "StaticError" 160))
+    (checked "(def f () ((mut d Datum)) Unit (begin (borrow x shared d) (match-ref x (nil (unit)) (bool (b) (unit)) (num (n) (unit)) (sym (s) (unit)) (cons (a b) (begin (assign-root d (quote ())) (touch b) (unit))))))" "StaticError" 155)))
+
+(def test-closure-ownership () () (Result Unit)
+  (begin
+    (let-ok closure-bad (checked "(def f () ((d Datum)) Datum (begin (drop (lambda () Datum d)) d))" "StaticError" 62))
+    (let-ok closure-inner (checked "(def f () ((d Datum)) (Fn () Datum) (lambda () Datum (cons d d)))" "StaticError" 61))
+    (let-ok closure-mut (checked "(def f () ((mut d U32)) (Fn () U32) (lambda () U32 d))" "FrontError" 36))
+    (let-ok closure-shadow (checked "(def f () ((mut d U32)) (Fn (U32) U32) (lambda ((d U32)) U32 d))" "" 0))
+    (let-ok closure-generic (checked "(def f ((A)) ((d A)) (Fn () U32) (lambda () U32 (begin (drop d) 0)))" "FrontError" 33))
+    (let-ok closure-borrow (checked "(def f () ((shared d U32)) (Fn () U32) (lambda () U32 (load d)))" "FrontError" 39))
+    (checked "(def f () ((mut d U32)) (Fn () U32) (begin (borrow x shared d) (lambda () U32 (load x))))" "FrontError" 63)))
+
+(def test-inspection () () (Result Unit)
+  (begin
+    (let-ok inspect-ok (checked "(def f () ((d String)) String (begin (drop (string-trim d)) d))" "" 0))
+    (let-ok inspect-bad (checked "(def f () ((d String)) String (begin (drop (string-trim (begin d))) d))" "StaticError" 68))
+    (checked "(def f () ((x (List U32))) U32 (begin (drop (list-push x 0)) (list-len x)))" "StaticError" 71)))
+
+(def test-cps () () (Result Unit)
+  (begin
+    (let-ok direct (checked (relay "(resume k v)") "" 0))
+    (let-ok each-branch (checked (relay "(if #t (resume k 1) (resume k 2))") "" 0))
+    (let-ok missing-branch (checked (relay "(if #t (resume k 1) 2)") "StaticError" 67))
+    (let-ok non-tail (checked (relay "(add (resume k 1) 3)") "StaticError" 47))
+    (let-ok let-answer (checked (relay "(begin (let x (resume k 42)) (add x 1))") "StaticError" 76))
+    (let-ok shadow (checked (relay "(begin (let k 1) (add 1 k))") "StaticError" 64))
+    (let-ok twice (checked (relay "(begin (drop (resume k 1)) (resume k 3))") "StaticError" 47))
+    (let-ok forward (checked (relay "(relay 1 k)") "" 0))
+    (let-ok argument (checked (relay "(add (relay 1 k) v)") "StaticError" 47))
+    (checked (relay "(begin (let x k) (resume x v))") "StaticError" 61)))
+
+(def test-resumption () () (Result Unit)
+  (begin
+    (let-ok direct (checked (handler "(resume k 42)") "" 0))
+    (let-ok each-branch (checked (handler "(if #t (resume k 1) (resume k 2))") "" 0))
+    (let-ok missing-branch (checked (handler "(if #t (resume k 1) 2)") "StaticError" 144))
+    (let-ok strict (checked (handler "(add (resume k 1) 3)") "" 0))
+    (let-ok twice (checked (handler "(add (resume k 1) (resume k 2))") "StaticError" 124))
+    (let-ok nested-branch (checked (handler "(add (if #t (resume k 1) (resume k 2)) 2)") "StaticError" 129))
+    (let-ok let-answer (checked (handler "(begin (let x (resume k 42)) (add x 1))") "" 0))
+    (let-ok discard (checked (handler "(begin (resume k 42) 1)") "" 0))
+    (let-ok twice-stmt (checked (handler "(begin (drop (resume k 1)) (resume k 3))") "StaticError" 131))
+    (let-ok early-exit (checked "(effect E (read () (Result U32))) (def f () () (Result U32) (handle (perform E.read) (E.read (k) (begin (let-ok x (ok 1)) (resume k (ok x))))))" "StaticError" 97))
+    (let-ok shadow (checked (handler "(begin (let k 1) (add 1 k))") "StaticError" 141))
+    (let-ok test-resume (checked (handler "(if (is-zero (resume k 1)) 2 3)") "" 0))
+    (let-ok scrutinee (checked (handler "(match-result (ok (resume k 1)) (ok x x) (err msg 2))") "" 0))
+    (let-ok conditional-let (checked (handler "(begin (let x (if #t (resume k 1) 0)) x)") "StaticError" 138))
+    (checked (handler "(begin (drop (quote (resume k 2))) 0)") "StaticError" 159)))
+
+(def test-answer-captures () () (Result Unit)
+  (begin
+    (let-ok mutable (checked (handler "(begin (let-mut x 0) (let y (resume k 1)) (add x y))") "FrontError" 171))
+    (let-ok loan (checked (handler "(begin (let x 0) (borrow p shared x) (let y (resume k 1)) (add (load p) y))") "FrontError" 193))
+    (let-ok immutable (checked (handler "(begin (let x 0) (let y (resume k 1)) (add x y))") "" 0))
+    (let-ok fresh-mutable (checked (handler "(begin (let x 0) (let y (resume k 1)) (let-mut x 2) (add x y))") "" 0))
+    (let-ok shadowed (checked (handler "(begin (let-mut x 0) (let y (resume k 1)) (let x 2) (add x y))") "" 0))
+    (let-ok mutable-unused (checked (handler "(begin (let-mut x 0) (let y (resume k 1)) (add 1 y))") "" 0))
+    (let-ok earlier (checked (handler "(begin (let-mut x 0) (let y (add x (resume k 1))) (add 1 y))") "" 0))
+    (let-ok later (checked (handler "(begin (let-mut x 0) (let y (add (resume k 1) x)) (add 1 y))") "FrontError" 170))
+    (let-ok argument (checked (handler "(begin (let-mut x 0) (let y (resume k x)) (add 1 y))") "" 0))
+    (checked (handler "(begin (let x 3) (read (share x) (resume k 2)))") "StaticError" 147)))

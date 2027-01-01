@@ -1,0 +1,123 @@
+;; Instantiation, places, access modes and tail transfers are checked
+;; before the ownership pass. No evaluated values enter this environment.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" atom items head tail copy-map)
+(import "locations.risp" child)
+(import "diagnostics.risp" first-error front)
+(import "local-types.risp" bad invalid equal-type arg text size is either prefix check-type
+  copy-type substitute mode formal-type fn-type unary-type lookup)
+(export place-info borrow-info instantiate collect-scope)
+
+(def collect-scope () ((defs (Map Json))) (Map Json)
+  (begin
+    (let-mut env (map-empty Json))
+    (for-each key (map-keys defs)
+      (begin
+        (let row (items (map-get-or defs key (json-null))))
+        (drop (if (is (list-get-or row 0 (json-null)) "effect")
+          (for-each operation (tail (json-array (tail (json-array row))))
+            (begin
+              (let op (items operation))
+              (let id (string-join (list String "o:" (string-concat key "") "."
+                    (atom (list-get-or op 0 (json-null)))) ""))
+              (assign-root env (map-put env id (json-array op)))
+              (unit)))
+          (begin
+            (let id (prefix (if (is (list-get-or row 0 (json-null)) "def") "f:" "v:") (string-concat key "")))
+            (assign-root env (map-put env id (json-array row)))
+            (unit))))
+        (unit)))
+    env))
+
+(def place-info () ((env (Map Json)) (term Json) (span Json) (handle-name Bool))
+    (Pair Json Json)
+  (begin
+    (let loc (items span))
+    (if (string-equal (json-kind term) "string")
+      (begin
+        (let name (atom term))
+        (let found (items (lookup env (string-concat name ""))))
+        (let tag (atom (list-get-or found 0 (json-null))))
+        (let valid (if handle-name (either tag "unique" "shared") (either tag "mut" "owned")))
+        (if valid
+          (pair (json-array found) (if (string-equal (head (list-get-or found 1 (json-null))) "Cont")
+            (bad "a continuation may only be resumed or forwarded in tail position" (json-array loc))
+            (json-null)))
+          (pair (json-null) (front (if handle-name "expected a reference binder"
+            (string-concat "unresolved or wrong binding sort: " name)) (json-array loc)))))
+      (begin
+        (let row (items term))
+        (if (if handle-name #f (if (is (list-get-or row 0 (json-null)) "field") (size (json-array row) 3) #f))
+          (begin
+            (let base (place-info env (list-get-or row 1 (json-null)) (child (json-array loc) 1) #f))
+            (let info (items (field base 0)))
+            (let index (atom (list-get-or row 2 (json-null))))
+            (let pair-ty (items (list-get-or info 1 (json-null))))
+            (let issue (if (either (string-concat index "") "0" "1")
+              (if (is (list-get-or pair-ty 0 (json-null)) "Pair") (json-null)
+                (bad "field projects a non-pair type" (json-array loc)))
+              (front "expected field index 0 or 1" (child (json-array loc) 2))))
+            (let k (if (string-equal index "0") (list-get-or pair-ty 1 (json-null))
+                (list-get-or pair-ty 2 (json-null))))
+            (pair (unary-type (atom (list-get-or info 0 (json-null))) k) (first-error (field base 1) issue)))
+          (pair (json-null) (front "expected owner place" (json-array loc))))))))
+
+(def borrow-info () ((env (Map Json)) (row (List Json)) (loc (List Json))) (Pair Json Json)
+  (begin
+    (let owner (place-info (copy-map (json-object env)) (list-get-or row 3 (json-null))
+        (child (json-array loc) 3) #f))
+    (let info (items (field owner 0)))
+    (let via-view (string-equal (head (list-get-or row 2 (json-null))) "via"))
+    (let view-row (items (lookup env (prefix "v:" (text (list-get-or row 2 (json-null)) 1)))))
+    (let input (arg (arg (list-get-or view-row 3 (json-null)) 0) 1))
+    (let exclusive (if via-view (string-equal (head (list-get-or view-row 4 (json-null))) "ref-mut")
+        (is (list-get-or row 2 (json-null)) "unique")))
+    (let issue (if via-view
+      (if (if (size (list-get-or row 2 (json-null)) 2) (is (list-get-or view-row 0 (json-null)) "view") #f)
+        (equal-type (list-get-or info 1 (json-null)) (arg input 2) (json-array loc))
+        (front "unknown view" (child (json-array loc) 2)))
+      (invalid (either (atom (list-get-or row 2 (json-null))) "unique" "shared") "invalid borrow mode"
+        (child (json-array loc) 2))))
+    (let mutability (if (if exclusive (is (list-get-or info 0 (json-null)) "owned") #f)
+      (bad "exclusive borrow requires mutable root" (json-array loc)) (json-null)))
+    (let ty (if via-view (arg (list-get-or view-row 4 (json-null)) 2) (list-get-or info 1 (json-null))))
+    (pair (unary-type (if exclusive "unique" "shared") ty)
+      (first-error (field owner 1) (first-error issue mutability)))))
+
+;; A call and fn-val use the same substitution and Copy obligations.
+(def instantiate () ((env (Map Json)) (decl (List Json)) (args (List Json))
+    (site Json) (positions Json) (first U32) (value Bool)) (Pair Json Json)
+  (begin
+    (let loc (items site))
+    (let sites (items positions))
+    (let generics (items (list-get-or decl 2 (json-null))))
+    (let-mut issue (invalid (if (is (list-get-or decl 0 (json-null)) "def")
+      (lex-equal (list-len generics) (list-len args)) #f)
+      "wrong type argument arity" (json-array loc)))
+    (let-mut table (map-empty Json))
+    (let-mut i 0)
+    (for-each ty (items (json-array args))
+      (begin
+        (let generic (items (list-get-or generics i (json-null))))
+        (let here (check-type (copy-map (json-object env)) ty (child (json-array sites) (add first i)) #f))
+        (assign-root issue (first-error issue here))
+        (drop (if (is (list-get-or generic 1 (json-null)) "Copy")
+          (if (copy-type (copy-map (json-object env)) (list-get-or args i (json-null))) (unit)
+            (begin (assign-root issue
+                (first-error issue (bad "type argument fails Copy bound" (json-array loc)))) (unit)))
+          (unit)))
+        (assign-root table (map-put table (atom (list-get-or generic 0 (json-null)))
+            (list-get-or args i (json-null))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let-mut ins (list Json))
+    (for-each p (items (list-get-or decl 3 (json-null)))
+      (begin
+        (let param (items p))
+        (drop (if (if value (string-equal (mode (json-array param)) "shared") #f)
+          (begin (assign-root issue
+              (first-error issue (bad "function value needs owned parameters" (json-array loc)))) (unit))
+          (unit)))
+        (assign-root ins (list-push ins (substitute (copy-map (json-object table)) (formal-type (json-array param)))))
+        (unit)))
+    (pair (fn-type ins (substitute table (list-get-or decl 4 (json-null)))) issue)))

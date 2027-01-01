@@ -98,17 +98,21 @@
       "lost template site"))
     (let-ok unknown (result (cmtt-prepare-restricted-report
       "(contextual (emit bad (box () U32 (missing))))" 0) "FrontError" "check"))
-    (result (cmtt-prepare-restricted-report
+    (let-ok host (result (cmtt-prepare-restricted-report
       "(staged 1 (base) (emit x () Unit (if #t (lift Unit (unit)) (code () Unit (print 42)))))" 0)
-      "FrontError" "check")))
+      "StaticError" "check"))
+    (result (cmtt-prepare-restricted-report
+      "(staged 1 (base) (emit x () Unit (if #t (lift Unit (unit)) (code () Unit (print \"safe\")))))" 0)
+      "Limit" "build")))
 
 (def test-local-restrictions () () (Result Unit)
   (begin
     (let-ok stage (result (cmtt-check-restricted (inc)) "FrontError" "check"))
-    (let-ok import (result (cmtt-check-restricted "(import \"std/test\" expect)") "FrontError" "check"))
+    (let-ok import (result (cmtt-check-restricted "(import \"std/test\" expect)") "" ""))
+    (let-ok external (result (cmtt-check-restricted "(import \"local.risp\" expect)") "FrontError" "check"))
     (let-ok export (result (cmtt-check-restricted "(export unknown)") "FrontError" "check"))
     (let-ok generic (result (cmtt-check-restricted "(def id (A) ((x A)) A x)") "FrontError" "check"))
-    (let-ok host (result (cmtt-check-restricted "(def run () () Unit (print 1))") "FrontError" "check"))
+    (let-ok host (result (cmtt-check-restricted "(def run () () Unit (print 1))") "StaticError" "check"))
     (result (cmtt-check-restricted "(lf (theorem f WordFn (file-writer f)))") "FrontError" "proof")))
 
 (def main () () (Result Unit)

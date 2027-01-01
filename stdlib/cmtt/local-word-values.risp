@@ -1,0 +1,128 @@
+;; Structured, inert values for pure replay. Quoted proper lists keep
+;; their source spine until a match forces a single constructor.
+(import "syntax.risp" items head atom tail copy-map)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+(export quoted arm capture primitive-op primitive unpack-result)
+
+(def tagged () ((tag String) (arg Json)) Json
+  (json-array (list Json (json-string tag) arg)))
+
+(def quoted () ((node Json)) Json
+  (if (string-equal (json-kind node) "array")
+    (begin
+      (let xs (items node))
+      (if (is-zero (list-len xs)) (json-array (list Json (json-string "nil")))
+        (tagged "quoted" (json-array xs))))
+    (begin
+      (let token (atom node))
+      (let n (parse-u32 (string-concat token "")))
+      (if (field n 0) (tagged "num" (json-string (format-u32 (field n 1))))
+        (if (if (string-equal token "#t") #t (string-equal token "#f"))
+          (tagged "bool" (json-string token)) (tagged "sym" (json-string token)))))))
+
+(def unpack () ((value Json)) (List Json)
+  (begin
+    (let row (items value))
+    (if (string-equal (head (json-array row)) "quoted")
+      (begin
+        (let xs (items (list-get-or row 1 (json-null))))
+        (list Json (json-string "cons") (quoted (list-get-or xs 0 (json-null)))
+          (quoted (json-array (tail (json-array xs))))))
+      row)))
+
+;; Match payload names shadow the enclosing bindings in this arm only.
+(def arm () ((scope (Map Json)) (xs (List Json)) (value Json)) (Result (Pair (Map Json) Json))
+  (begin
+    (let row (unpack value))
+    (let tag (head (json-array row)))
+    (let index (if (string-equal tag "cons") 6 (if (string-equal tag "sym") 5
+      (if (string-equal tag "num") 4 (if (if (string-equal tag "bool") #t (string-equal tag "err")) 3 2)))))
+    (let branch (items (list-get-or xs index (json-null))))
+    (let-ok valid (expect (string-equal tag (head (json-array branch))) "unsupported replay pattern"))
+    (let bind (list-get-or branch 1 (json-null)))
+    (let names (if (string-equal tag "nil") (list Json)
+      (if (if (string-equal tag "ok") #t (string-equal tag "err")) (list Json bind) (items bind))))
+    (let-mut local scope)
+    (let-mut i 1)
+    (for-each name names
+      (begin
+        (assign-root local (map-put local (atom name) (list-get-or row i (json-null))))
+        (assign-root i (add i 1))
+        (unit)))
+    (ok (pair local (list-get-or branch (if (string-equal tag "nil") 1 2) (json-null))))))
+
+;; Include all possible lexical references, including those used only by
+;; a nested closure. Extra shadowed cells can only consume more budget.
+(def capture () ((expr Json) (scope (Map Json)) (saved (Map Json))) (Map Json)
+  (if (string-equal (json-kind expr) "array")
+    (begin
+      (let row (items expr))
+      (if (string-equal (head (json-array row)) "quote") saved
+        (list-fold row saved (lambda ((acc (Map Json)) (node Json)) (Map Json)
+          (capture node (copy-map (json-object scope)) acc)))))
+    (begin
+      (let key (atom expr))
+      (if (map-has scope key) (map-put saved (string-concat key "") (map-get-or scope key (json-null))) saved))))
+
+(def primitive-op () ((op String)) Bool
+  (string-contains (string-join (list String
+    " cons bool->datum u32->datum symbol->datum result-ok result-err from-checked from-tagged pair list list-len list-push list-get-or"
+    "parse-u32 string-concat string-equal string-contains string-trim symbol-equal format-u32"
+    "u32-to-i64 i64-equal i64-lt i64-le i64-gt i64-ge ") " ")
+    (string-join (list String " " op " ") "")))
+
+(def bool-value () ((b Bool)) Json (json-string (if b "#t" "#f")))
+
+(def compare-int () ((op String) (a String) (b String)) (Result Json)
+  (begin
+    (let-ok m (from-checked (parse-i64 a) "expected integer"))
+    (let-ok n (from-checked (parse-i64 b) "expected integer"))
+    (let equal (if (i64-le m n) (i64-ge m n) #f))
+    (ok (bool-value (if (string-equal op "i64-lt") (i64-lt m n)
+      (if (string-equal op "i64-le") (i64-le m n)
+      (if (string-equal op "i64-gt") (i64-gt m n)
+      (if (string-equal op "i64-ge") (i64-ge m n) equal))))))))
+
+(def unpack-result () ((value Json)) Json
+  (begin
+    (let row (items value))
+    (let data (items (list-get-or row 1 (json-null))))
+    (if (string-equal (head (json-array row)) "#t")
+      (tagged "ok" (list-get-or data 0 (json-null)))
+      (tagged "err" (list-get-or data 1 (json-null))))))
+
+(def primitive () ((op String) (args (List Json))) (Result Json)
+  (begin
+    (let a (list-get-or args 0 (json-null)))
+    (let b (list-get-or args 1 (json-null)))
+    (if (string-equal op "cons") (ok (json-array (list Json (json-string "cons") a b)))
+    (if (string-equal op "bool->datum") (ok (tagged "bool" a))
+    (if (string-equal op "u32->datum") (ok (tagged "num" a))
+    (if (string-equal op "symbol->datum") (ok (tagged "sym" a))
+    (if (string-equal op "result-ok") (ok (tagged "ok" a))
+    (if (string-equal op "result-err") (ok (tagged "err" a))
+    (if (string-equal op "from-tagged") (ok (unpack-result a))
+    (if (string-equal op "from-checked")
+      (begin
+        (let row (items a))
+        (ok (if (string-equal (head (json-array row)) "#t")
+          (tagged "ok" (list-get-or row 1 (json-null))) (tagged "err" b))))
+    (if (if (string-equal op "pair") #t (string-equal op "list")) (ok (json-array args))
+    (if (string-equal op "list-len") (ok (json-string (format-u32 (list-len (items a)))))
+    (if (string-equal op "list-push") (ok (json-array (list-push (items a) b)))
+    (if (string-equal op "list-get-or")
+      (begin
+        (let-ok i (from-checked (parse-u32 (atom b)) "expected list index"))
+        (ok (list-get-or (items a) i (list-get-or args 2 (json-null)))))
+    (if (string-equal op "parse-u32")
+      (begin
+        (let n (parse-u32 (atom a)))
+        (ok (json-array (list Json (bool-value (field n 0)) (json-string (format-u32 (field n 1)))))))
+    (if (string-equal op "string-concat") (ok (json-string (string-concat (atom a) (atom b))))
+    (if (string-equal op "string-contains") (ok (bool-value (string-contains (atom a) (atom b))))
+    (if (string-equal op "string-trim") (ok (json-string (string-trim (atom a))))
+    (if (if (string-equal op "string-equal") #t (string-equal op "symbol-equal"))
+      (ok (bool-value (string-equal (atom a) (atom b))))
+    (if (if (string-equal op "format-u32") #t (string-equal op "u32-to-i64")) (ok a)
+      (compare-int op (atom a) (atom b))))))))))))))))))))))

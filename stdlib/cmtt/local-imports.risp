@@ -1,0 +1,220 @@
+;; The same embedded standard modules as SourceId::Standard. Only their
+;; exported signatures are available here. No source is opened, no dummy
+;; body is checked as a program, and no imported function is evaluated.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "local-ops.risp" literal-string)
+(import "local-types.risp" binder make-pair unary-type fn-type)
+(import "syntax.risp" atom items tail same-node copy-map)
+(import "diagnostics.risp" front)
+(import "locations.risp" child)
+(export standard-scope standard-exports)
+
+(def argument () ((name String) (ty Json)) Json
+  (json-array (list Json (json-string name) ty)))
+
+(def declaration () ((name String) (params (List Json)) (result Json)) Json
+  (json-array (list Json (json-string "def") (json-string name)
+    (json-array (list Json)) (json-array params) result (json-null))))
+
+(def string-arg () ((name String)) Json (argument name (json-string "String")))
+(def strings () () Json (unary-type "List" (json-string "String")))
+(def specs () () Json (unary-type "List" (strings)))
+(def outcome () ((ty Json)) Json (unary-type "Result" ty))
+(def tagged () ((ty Json)) Json (make-pair (json-string "Bool") (make-pair ty (json-string "String"))))
+
+(def cli-signatures () () (List Json)
+  (list Json
+    (declaration "cli-flag" (list Json (string-arg "name") (string-arg "description")) (strings))
+    (declaration "cli-option" (list Json (string-arg "name") (string-arg "placeholder")
+      (string-arg "default") (string-arg "description")) (strings))
+    (declaration "cli-checked-option" (list Json (string-arg "name") (string-arg "placeholder")
+      (string-arg "default") (string-arg "pattern") (string-arg "description")) (strings))
+    (declaration "cli-argument" (list Json (string-arg "name") (string-arg "description")) (strings))
+    (declaration "cli-rest" (list Json (string-arg "name") (string-arg "description")) (strings))
+    (declaration "cli-parse" (list Json (argument "specs" (specs)) (argument "args" (strings)))
+      (outcome (make-pair (unary-type "Map" (json-string "String")) (strings))))
+    (declaration "cli-help" (list Json (string-arg "program") (string-arg "description")
+      (argument "specs" (specs))) (json-string "String"))))
+
+(def shared-datum () () (List Json)
+  (list Json (json-array (list Json (json-string "shared") (json-string "r") (json-string "Datum")))))
+
+(def core-signatures () () (List Json)
+  (list Json
+    (declaration "is-cons" (shared-datum) (json-string "Bool"))
+    (declaration "spine" (shared-datum) (json-string "U32"))
+    (declaration "singleton-symbol" (list Json (argument "s" (json-string "Symbol"))) (json-string "Datum"))))
+
+(def file-info-arg () () (List Json)
+  (list Json (argument "info" (make-pair (json-string "String")
+    (make-pair (json-string "I64") (json-string "I64"))))))
+
+(def os-signatures () () (List Json)
+  (begin
+    (let generic (json-array (list Json (json-array (list Json (json-string "T"))))))
+    (let use (fn-type (list Json (json-string "String")) (outcome (json-string "T"))))
+    (let params (json-array (list Json (argument "use" use))))
+    (list Json
+      (declaration "file-kind" (file-info-arg) (json-string "String"))
+      (declaration "file-size" (file-info-arg) (json-string "I64"))
+      (declaration "file-modified" (file-info-arg) (json-string "I64"))
+      (json-array (list Json (json-string "def") (json-string "with-temp-file") generic params
+        (outcome (json-string "T")) (json-null))))))
+
+(def request-args () () (List Json)
+  (list Json (string-arg "method") (string-arg "url")
+    (argument "headers" (unary-type "Map" (json-string "String"))) (string-arg "body")))
+
+(def response-type () () Json
+  (outcome (make-pair (json-string "U32") (make-pair (json-string "Json") (json-string "String")))))
+
+(def http-signatures () () (List Json)
+  (list Json
+    (declaration "http-request" (request-args) (tagged (json-string "Json")))
+    (declaration "http-get" (list Json (string-arg "url")) (tagged (json-string "Json")))
+    (declaration "http-post-json" (list Json (string-arg "url") (argument "value" (json-string "Json")))
+      (tagged (json-string "Json")))
+    (declaration "http-request-response" (request-args) (response-type))
+    (declaration "http-get-response" (list Json (string-arg "url")) (response-type))
+    (declaration "http-post-json-response" (list Json (string-arg "url")
+      (argument "value" (json-string "Json"))) (response-type))
+    (declaration "http-success" (list Json (argument "status" (json-string "U32"))) (json-string "Bool"))))
+
+(def sqlite-args () () (List Json)
+  (list Json (string-arg "path") (string-arg "statement")
+    (argument "params" (unary-type "List" (json-string "Json")))))
+
+(def sqlite-signatures () () (List Json)
+  (list Json
+    (declaration "sqlite-query" (sqlite-args) (tagged (json-string "Json")))
+    (declaration "sqlite-execute" (sqlite-args) (tagged (json-string "Json")))
+    (declaration "sqlite-transaction" (list Json (string-arg "path")
+      (argument "statements" (unary-type "List" (json-string "Json")))) (tagged (json-string "Json")))))
+
+(def date-arg () () (List Json) (list Json (argument "d" (json-string "Date"))))
+
+(def standard-exports () ((path String)) (List Json)
+  (if (string-equal path "std/core") (core-signatures)
+  (if (string-equal path "std/test")
+    (list Json (declaration "expect" (list Json (argument "condition" (json-string "Bool"))
+      (string-arg "message")) (outcome (json-string "Unit"))))
+  (if (string-equal path "std/cli") (cli-signatures)
+  (if (string-equal path "std/http") (http-signatures)
+  (if (string-equal path "std/sqlite") (sqlite-signatures)
+  (if (string-equal path "std/os") (os-signatures)
+  (if (string-equal path "std/json")
+    (list Json
+      (declaration "json-read-file" (list Json (string-arg "path")) (tagged (json-string "Json")))
+      (declaration "json-write-file" (list Json (string-arg "path") (argument "value" (json-string "Json")))
+        (tagged (json-string "Unit"))))
+  (if (string-equal path "std/csv")
+    (list Json
+      (declaration "csv-read-file" (list Json (string-arg "path")) (tagged (specs)))
+      (declaration "csv-write-file" (list Json (string-arg "path") (argument "rows" (specs)))
+        (tagged (json-string "Unit"))))
+  (if (string-equal path "std/date")
+    (list Json
+      (declaration "date-is-weekend" (date-arg) (json-string "Bool"))
+      (declaration "date-first-of-month" (date-arg) (json-string "Date"))
+      (declaration "date-start-of-week" (date-arg) (json-string "Date")))
+    (list Json)))))))))))
+
+;; Keep the original declaration until all imports have been read.
+;; Repeating an identical binding is fine. Different sources for one
+;; local name are ambiguous even when their types happen to coincide.
+(def select-one () ((env (Map Json)) (module String) (available (Map Json))
+    (item Json) (loc Json) (statement Json)) (Pair (Map Json) Json)
+  (begin
+    (let rename (string-equal (json-kind item) "array"))
+    (let parts (list Json item))
+    (let tree (list-get-or parts 0 (json-null)))
+    (let row (items tree))
+    (let sites (items loc))
+    (let actual (if rename (atom (list-get-or row 0 (json-null))) (atom (list-get-or parts 0 (json-null)))))
+    (let alias (if rename (atom (list-get-or row 2 (json-null))) (string-concat actual "")))
+    (let bad (if (if rename (if (lex-equal (list-len row) 3) #f #t) #f)
+      (front "expected (name as alias)" (json-array sites))
+      (if (if rename (string-equal (atom (list-get-or row 1 (json-null))) "as") #t)
+        (if (binder (string-concat actual ""))
+          (if (binder (string-concat alias "")) (json-null)
+            (front "expected nonreserved binding name" (child (json-array sites) 2)))
+          (front "expected nonreserved binding name"
+            (if rename (child (json-array sites) 0) (json-array sites))))
+        (front "expected as" (child (json-array sites) 1)))))
+    (if (string-equal (json-kind bad) "null")
+      (if (map-has available actual)
+        (begin
+          (let binding (list Json (json-string module) (map-get-or available actual (json-null))))
+          (let previous (map-get-or env alias (json-null)))
+          (if (if (map-has env alias) (same-node previous (json-array binding)) #t)
+            (pair (map-put env alias (json-array binding)) (json-null))
+            (pair env (front (string-join (list String "ambiguous import " alias "; choose an alias") "") statement))))
+        (pair env (front (string-join (list String module "does not export" actual) " ") statement)))
+      (pair env bad))))
+
+(def add-import () ((env (Map Json)) (form Json) (span Json)) (Pair (Map Json) Json)
+  (begin
+    (let row (items form))
+    (let sites (items span))
+    (match-result (literal-string (atom (list-get-or row 1 (json-null))))
+      (ok path
+        (begin
+          (let defs (standard-exports (string-concat path "")))
+          (if (is-zero (list-len defs))
+            (begin
+              (let std (string-equal (list-get-or (string-split (string-concat path "") "/") 0 "") "std"))
+              (let msg (if std (string-concat "unknown standard module " path)
+                "restricted source may import only embedded std/ modules"))
+              (pair env (front msg (json-array sites))))
+            (begin
+              (let-mut available (map-empty Json))
+              (for-each decl defs
+                (begin
+                  (let header (items decl))
+                  (let name (atom (list-get-or header 1 (json-null))))
+                  (assign-root available (map-put available name (json-array header))) (unit)))
+              (let wildcard (lex-equal (list-len row) 2))
+              (let selected (if wildcard (list-map (map-keys available) (lambda ((name String)) Json (json-string name)))
+                (tail (json-array (tail (json-array row))))))
+              (let-mut issue (json-null))
+              (let-mut scope env)
+              (let-mut i 2)
+              (for-each item selected
+                (begin
+                  (drop (if (string-equal (json-kind issue) "null")
+                    (begin
+                      (let checked (select-one scope (string-concat path "") (copy-map (json-object available))
+                        item (child (json-array sites) i) (json-array sites)))
+                      (assign-root scope (field checked 0))
+                      (assign-root issue (field checked 1))
+                      (unit)) (unit)))
+                  (assign-root i (add i 1)) (unit)))
+              (pair scope issue)))))
+      (err _ (pair env (front "expected quoted import path" (json-array sites)))))))
+
+(def standard-scope () ((forms (List Json)) (sites (List Json))) (Pair (Map Json) Json)
+  (begin
+    (let-mut scope (map-empty Json))
+    (let-mut issue (json-null))
+    (let-mut i 0)
+    (for-each form forms
+      (begin
+        (let r (items form))
+        (drop (if (if (string-equal (json-kind issue) "null")
+            (string-equal (atom (list-get-or r 0 (json-null))) "import") #f)
+          (begin
+            (let linked (add-import scope (json-array r) (list-get-or sites i (json-null))))
+            (assign-root scope (field linked 0))
+            (assign-root issue (field linked 1))
+            (unit)) (unit)))
+        (assign-root i (add i 1)) (unit)))
+    (let-mut defs (map-empty Json))
+    (for-each name (map-keys scope)
+      (begin
+        (let binding (items (map-get-or scope name (json-null))))
+        (let sig (items (list-get-or binding 1 (json-null))))
+        (let decl (json-array (list Json (json-string "def") (json-string (string-concat name ""))
+          (list-get-or sig 2 (json-null)) (list-get-or sig 3 (json-null))
+          (list-get-or sig 4 (json-null)) (json-null))))
+        (assign-root defs (map-put defs name decl)) (unit)))
+    (if (string-equal (json-kind issue) "null") (pair defs issue) (pair (map-empty Json) issue))))

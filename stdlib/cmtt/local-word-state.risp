@@ -1,0 +1,88 @@
+;; Immutable snapshots are sufficient for shared arguments. A local loan
+;; additionally records its checked owner place so writes update both the
+;; owner's pair tree and the value read through the unique handle.
+(import "syntax.risp" atom items head tail copy-map)
+(import "std/test" expect)
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(export replay-place loan write-place)
+
+(def replay-place () ((scope (Map Json)) (place Json)) (Result Json)
+  (if (string-equal (json-kind place) "string")
+    (begin
+      (let name (atom place))
+      (let-ok bound (expect (map-has scope name) "unbound replay variable"))
+      (ok (map-get-or scope name (json-null))))
+    (begin
+      (let row (items place))
+      (let-ok valid (expect (string-equal (head (json-array row)) "field") "unsupported replay place"))
+      (let-ok index (from-checked (parse-u32 (atom (list-get-or row 2 (json-null)))) "invalid field"))
+      (let-ok value (replay-place scope (list-get-or row 1 (json-null))))
+      (let fields (items value))
+      (let-ok size (expect (lex-equal (list-len fields) 2) "expected replay pair"))
+      (ok (list-get-or fields index (json-null))))))
+
+;; View locals are constants. Each local and the final projection cost
+;; one view level. For nested pairs also account for the constant tree.
+(def constant-fits () ((x Json) (height U32)) Bool
+  (if (is-zero height) #f
+    (begin
+      (let row (items x))
+      (if (string-equal (head (json-array row)) "pair")
+        (list-fold (tail (json-array row)) #t (lambda ((fits Bool) (member Json)) Bool
+          (if fits (constant-fits member (lex-sub height 1)) #f)))
+        #t))))
+
+(def projection () ((place Json) (expr Json) (height U32)) (Result Json)
+  (begin
+    (let row (items expr))
+    (let why "by-run exhausted written derivation height")
+    (let-ok room (expect (if (is-zero height) #f #t) (string-concat why "")))
+    (if (string-equal (head (json-array row)) "project")
+      (ok (list-fold (tail (json-array (tail (json-array row)))) place
+        (lambda ((p Json) (index Json)) Json
+          (json-array (list Json (json-string "field") p index)))))
+      (begin
+        (let-ok valid (expect (lex-equal (list-len row) 5) "invalid replay view"))
+        (let h (lex-sub height 1))
+        (let-ok fits (expect (constant-fits (list-get-or row 3 (json-null)) h) why))
+        (projection place (list-get-or row 4 (json-null)) h)))))
+
+(def loan () ((defs (Map Json)) (scope (Map Json)) (row (List Json)) (h U32)) (Result (Map Json))
+  (begin
+    (let name (atom (list-get-or row 1 (json-null))))
+    (let via-view (items (list-get-or row 2 (json-null))))
+    (let view-row (items (map-get-or defs (atom (list-get-or via-view 1 (json-null))) (json-null))))
+    (let owner (list-get-or row 3 (json-null)))
+    (let-ok address (if (is-zero (list-len via-view)) (ok owner)
+      (projection owner (list-get-or view-row 5 (json-null)) h)))
+    (let tree (list Json address))
+    (let-ok value (replay-place (copy-map (json-object scope)) (list-get-or tree 0 (json-null))))
+    (let record (map-put scope (string-concat "#loan:" (string-concat name "")) (list-get-or tree 0 (json-null))))
+    (ok (map-put record name value))))
+
+(def replace () ((scope (Map Json)) (place Json) (value Json)) (Result (Map Json))
+  (if (string-equal (json-kind place) "string")
+    (begin
+      (let root-name (atom place))
+      (let-ok small (expect (i64-le (bytes-len (bytes-from-utf8 (json-stringify value))) +16384)
+        "Limit(proof): restricted word replay budget exhausted"))
+      (ok (map-put scope root-name value)))
+    (begin
+      (let row (items place))
+      (let-ok old (replay-place (copy-map (json-object scope)) (list-get-or row 1 (json-null))))
+      (let fields (items old))
+      (let updated (if (string-equal (atom (list-get-or row 2 (json-null))) "0")
+        (list Json value (list-get-or fields 1 (json-null)))
+        (list Json (list-get-or fields 0 (json-null)) value)))
+      (replace scope (list-get-or row 1 (json-null)) (json-array updated)))))
+
+(def write-place () ((scope (Map Json)) (op String) (target Json) (value Json)) (Result (Map Json))
+  (if (string-equal op "write-ref")
+    (begin
+      (let name (atom target))
+      (let address (map-get-or scope (string-concat "#loan:" (string-concat name "")) (json-null)))
+      (let-ok local (expect (if (string-equal (json-kind address) "null") #f #t) "unknown replay loan"))
+      (let data (list Json value))
+      (let-ok next (replace scope address (list-get-or data 0 (json-null))))
+      (ok (map-put next name (list-get-or data 0 (json-null)))))
+    (replace scope target value)))

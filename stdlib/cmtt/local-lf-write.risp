@@ -1,0 +1,188 @@
+;; File proofs inspect the syntax of an already typechecked definition.
+;; No file is opened and the reflected function is never called.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" items atom head tail same-node copy-map)
+(import "local-lf-normal.risp" lf-fault lf-require lf-value)
+(import "local-ops.risp" literal-string)
+(import "diagnostics.risp" start-of number index-of)
+(import "locations.risp" child)
+(export write-type write-literal)
+
+(def write-literal () ((token String) (at U32)) (Result Json)
+  (match-result (literal-string token)
+    (ok value (ok (json-array (list Json (json-string "str") (json-string value)))))
+    (err why (err Json (lf-fault "FrontError" why at)))))
+
+(def valid () ((pred Bool) (why String) (site U32)) (Result Unit)
+  (lf-require pred "StaticError" why site))
+
+(def string-params () ((params (List Json))) Bool
+  (list-fold params #t (lambda ((good Bool) (arg Json)) Bool
+    (begin
+      (let row (items arg))
+      (if good (if (lex-equal (list-len row) 2)
+        (string-equal (atom (list-get-or row 1 (json-null))) "String") #f) #f)))))
+
+(def arguments () ((params (List Json)) (start U32) (outer (Map Json))) (Map Json)
+  (begin
+    (let-mut slots outer)
+    (let-mut i start)
+    (for-each param params
+      (begin
+        (let position (json-array (list Json (json-string "arg") (json-string (format-u32 i)))))
+        (assign-root slots (map-put slots (head param) (json-array (list Json (number 1) position))))
+        (assign-root i (add i 1))
+        (unit)))
+    slots))
+
+;; Count unfolded nodes even when a local let uses one earlier name twice.
+(def operand () ((scope (Map Json)) (expr Json) (site U32)) (Result (List Json))
+  (begin
+    (let leaf (json-as-string expr))
+    (let token (field leaf 1))
+    (let row (items expr))
+    (if (map-has scope token) (ok (items (map-get-or scope token (json-null))))
+    (if (string-contains token "\"")
+      (begin
+        (let-ok literal (write-literal token site))
+        (ok (list Json (number 1) literal)))
+    (if (string-equal (head (json-array row)) "string-concat")
+      (begin
+        (let-ok a (operand (copy-map (json-object scope)) (list-get-or row 1 (json-null)) site))
+        (let-ok b (operand scope (list-get-or row 2 (json-null)) site))
+        (let n (add 1 (add (index-of (list-get-or a 0 (json-null))) (index-of (list-get-or b 0 (json-null))))))
+        (let-ok small (lf-require (i64-le (u32-to-i64 n) +4096) "Limit"
+          "Limit(proof): unfolded write expression exceeds 4096 nodes" site))
+        (let value (json-array (list Json (json-string "cat") (list-get-or a 1 (json-null)) (list-get-or b 1 (json-null)))))
+        (let-ok bounded (lf-value 0 value site))
+        (ok (list Json (number n) (field bounded 1))))
+      (err (List Json) (lf-fault "StaticError"
+        "by-write expects string parameters, immutable string bindings, literals and string-concat" site)))))))
+
+(def writer () ((scope (Map Json)) (expr Json) (site U32)) (Result (Pair Json Json))
+  (begin
+    (let row (items expr))
+    (if (string-equal (head (json-array row)) "begin")
+      (begin
+        (let last (lex-sub (list-len row) 1))
+        (let-mut state (ok scope))
+        (let-mut i 1)
+        (for-each stmt (tail (json-array row))
+          (begin
+            (assign-root state (if (lex-equal i last) state
+              (begin
+                (let-ok env state)
+                (let bind (items stmt))
+                (let-ok allowed (valid (string-equal (head (json-array bind)) "let")
+                  "by-write permits only immutable String lets before the write" site))
+                (let rhs (list-get-or bind (lex-sub (list-len bind) 1) (json-null)))
+                (let-ok value (operand (copy-map (json-object env)) rhs site))
+                (ok (map-put env (atom (list-get-or bind 1 (json-null))) (json-array value))))))
+            (assign-root i (add i 1))
+            (unit)))
+        (let-ok env state)
+        (writer env (list-get-or row last (json-null)) site))
+      (begin
+        (let-ok write (valid (string-equal (head (json-array row)) "write-file")
+          "by-write requires exactly one write-file in the writer body" site))
+        (let-ok path (operand (copy-map (json-object scope)) (list-get-or row 1 (json-null)) site))
+        (let-ok text (operand scope (list-get-or row 2 (json-null)) site))
+        (ok (pair (list-get-or path 1 (json-null)) (list-get-or text 1 (json-null))))))))
+
+;; Exactly one literal log message, optionally wrapped in a drop.
+(def logged () ((body (List Json))) Bool
+  (begin
+    (let stmt (items (list-get-or body 1 (json-null))))
+    (let print-row (if (string-equal (head (json-array stmt)) "drop")
+      (items (list-get-or stmt 1 (json-null))) stmt))
+    (if (string-equal (head (json-array body)) "begin")
+    (if (lex-equal (list-len body) 3)
+    (if (string-equal (head (json-array print-row)) "eprint")
+      (string-contains (atom (list-get-or print-row 1 (json-null))) "\"") #f) #f) #f)))
+
+(def writes-inputs () ((body Json) (path String) (text String)) Bool
+  (same-node body (json-array (list Json (json-string "write-file") (json-string path) (json-string text)))))
+
+(def factory () ((params (List Json)) (body Json) (site U32) (legacy Bool)) (Result (Pair Json Json))
+  (begin
+    (let tree (list Json body))
+    (let row (items (list-get-or tree 0 (json-null))))
+    (let log (logged (items (json-array row))))
+    (let-ok created (valid (if legacy log #t)
+      "by-writer-factory: creation must issue exactly one eprint of a string literal before returning the callback" site))
+    (let fn (items (if log (list-get-or row 2 (json-null)) (list-get-or tree 0 (json-null)))))
+    (let args (items (list-get-or fn 1 (json-null))))
+    (let-ok kind (valid (string-equal (head (json-array fn)) "lambda")
+      "by-write expects a returned lambda, optionally preceded by one eprint of a string literal" site))
+    (let-ok owned (valid (string-params (items (json-array args)))
+      "by-write requires a private lifted lambda with immutable string parameters" site))
+    (let expr (list-get-or fn 3 (json-null)))
+    (if legacy
+      (begin
+        (let path (head (list-get-or params 0 (json-null))))
+        (let text (head (list-get-or args 0 (json-null))))
+        (let-ok exact (valid (if (string-equal path text) #f (writes-inputs expr path text))
+          "by-writer-factory: the returned lambda must capture the factory path and issue exactly one write-file of its input text to that path" site))
+        (ok (pair (json-null) (json-null))))
+      (begin
+        ;; Parameter names in the returned lambda shadow the enclosing ones.
+        (let count (list-len params))
+        (let outer (arguments params 0 (map-empty Json)))
+        (writer (arguments args count outer) expr site)))))
+
+(def write-type () ((table (Map Json)) (public (List Json)) (row (List Json)) (span Json)) (Result Json)
+  (begin
+    (let loc (items span))
+    (let site (start-of (json-array loc)))
+    (let at (start-of (child (json-array loc) 1)))
+    (let op (head (json-array row)))
+    (let name (atom (list-get-or row 1 (json-null))))
+    (let decl (items (map-get-or table name (json-null))))
+    (let params (items (list-get-or decl 3 (json-null))))
+    (let returns (list Json (list-get-or decl 4 (json-null))))
+    (let ty (items (list-get-or returns 0 (json-null))))
+    (let plain (string-equal (atom (list-get-or returns 0 (json-null))) "Unit"))
+    (let callback (if (string-equal (head (json-array ty)) "Fn")
+      (if (string-equal (atom (list-get-or ty 2 (json-null))) "Unit")
+        (list-fold (items (list-get-or ty 1 (json-null))) #t (lambda ((all Bool) (arg Json)) Bool
+          (if all (string-equal (atom arg) "String") #f))) #f) #f))
+    (let sought (string-concat name ""))
+    (let visible (list-fold public #f (lambda ((yes Bool) (value Json)) Bool
+      (if yes #t (string-equal sought (atom value))))))
+    (let-ok defined (valid (string-equal (head (json-array decl)) "def")
+      "file contract requires an executable definition" at))
+    (let eligible (if visible (if (is-zero (list-len (items (list-get-or decl 2 (json-null)))))
+      (string-params (items (json-array params))) #f) #f))
+    (let body (list-get-or decl 5 (json-null)))
+    (if (if (string-equal op "by-write-file") #t (string-equal op "file-writer"))
+      (begin
+        (let-ok sig (valid (if eligible (if plain (lex-equal (list-len params) 2) #f) #f)
+          "file-writer requires a public, monomorphic (String, String) to Unit function with immutable owned parameters" at))
+        (if (string-equal op "file-writer") (ok (json-string "FileWriter"))
+          (begin
+            (let-ok exact (valid (writes-inputs body (head (list-get-or params 0 (json-null)))
+              (head (list-get-or params 1 (json-null))))
+              "by-write-file requires exactly (write-file PATH TEXT) using the first and second parameters in that order" site))
+            (ok (json-array (list Json (json-string "WritesText")
+              (json-array (list Json (json-string "file-writer") (json-string name)))))))))
+    (if (if (string-equal op "by-writer-factory") #t (string-equal op "writer-factory"))
+      (begin
+        (let-ok sig (valid (if eligible (if callback (if (lex-equal (list-len params) 1)
+          (lex-equal (list-len (items (list-get-or ty 1 (json-null)))) 1) #f) #f) #f)
+          "writer-factory requires a public, monomorphic function with one immutable owned String parameter returning (Fn (String) Unit)" at))
+        (if (string-equal op "writer-factory") (ok (json-string "WriterFactory"))
+          (begin
+            (let-ok exact (factory params body site #t))
+            (ok (json-array (list Json (json-string "LogsThenWritesCaptured")
+              (json-array (list Json (json-string "writer-factory") (json-string name)))))))))
+      (begin
+        (let-ok valid-target (valid eligible
+          "write-target requires a public monomorphic function with immutable string parameters" at))
+        (let-ok sig (valid (if plain #t callback)
+          "write-target must return Unit or a string-argument callback returning Unit" at))
+        (if (string-equal op "write-target") (ok (json-string "WriteTarget"))
+          (begin
+            (let-ok indices (if plain (writer (arguments params 0 (map-empty Json)) body site)
+              (factory params body site #f)))
+            (let target (json-array (list Json (json-string "write-target") (json-string name))))
+            (ok (json-array (list Json (json-string "WritesFile") target (field indices 0) (field indices 1)))))))))))

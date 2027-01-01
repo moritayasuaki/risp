@@ -8,12 +8,12 @@
 (import "cmtt/direct.risp" direct-source)
 (import "cmtt/executable.risp" boxes normalize single-stage explicit-phases)
 (import "cmtt/phases.risp" check-phases run-phases run-linked stage-result)
-(import "cmtt/restricted.risp" restricted-report check-restricted verify-lf)
+(import "cmtt/restricted.risp" restricted-report check-restricted analyze-restricted verify-lf)
 (import "std/test" expect)
 (import "cmtt/prepare.risp" prepare-program)
 (import "cmtt/diagnostics.risp" program-result)
 (export cmtt-prepare cmtt-prepare-bounded cmtt-prepare-report
-  cmtt-check-restricted cmtt-verify-lf-restricted cmtt-prepare-restricted cmtt-prepare-restricted-report
+  cmtt-analyze-restricted cmtt-check-restricted cmtt-verify-lf-restricted cmtt-prepare-restricted cmtt-prepare-restricted-report
   cmtt-read cmtt-link cmtt-stage-source cmtt-stage cmtt-stage-linked cmtt-stage-source-linked
   read-contextual elaborate-contextual stage-contextual
   contextual-direct contextual-bounded contextual-residual map-contextual map-contextual-direct)
@@ -71,6 +71,9 @@
 
 (def cmtt-prepare () ((source String)) (Result Json)
   (cmtt-prepare-bounded source 1000000))
+
+(def cmtt-analyze-restricted () ((source String)) (Result (List Json))
+  (analyze-restricted source))
 
 (def cmtt-check-restricted () ((source String)) Json
   (check-restricted source))

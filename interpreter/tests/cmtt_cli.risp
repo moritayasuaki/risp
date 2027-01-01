@@ -179,8 +179,27 @@
     (let-ok data (json-parse (field streams 0)))
     (let-ok checker (expect (string-equal (atom (part data "checker")) "risp-restricted") "lost checker tag"))
     (let-ok bad (report (list String "--in-process" "check" "--json" "-")
-      "(import \"std/test\" expect) (def f () () U32 42)" 1))
+      "(import \"local.risp\" expect) (def f () () U32 42)" 1))
     (expect (string-equal (atom (part bad "checker")) "risp-restricted") "retried through native linker")))
+
+(def review-embedded () ((op String) (file String) (needle String)) (Result Unit)
+  (begin
+    (let mode (list String "interpreter/cli.risp" "--in-process" op file))
+    (let-ok run (try-run-process-with (risp-path) mode ""
+      (map-put (map-empty String) "RISP" "/missing/risp") 30000))
+    (let streams (field run 1))
+    (let-ok good (expect (is-zero (field run 0)) (field streams 1)))
+    (expect (string-contains (field streams 0) needle) "expected embedded import or public name")))
+
+(def test-in-process-embedded-imports () () (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((file String)) (Result Unit)
+    (begin
+      (let source (string-concat "(import \"std/core\" (singleton-symbol as make)) "
+        "(contextual (phases 1) (base) (emit f () Datum (box () Datum (make (symbol hey)))))"))
+      (let-ok wrote (try-write-file (string-concat file "") source))
+      (let-ok names (review-embedded "analyze" (string-concat file "") "Analyzed (f)"))
+      (let-ok image (review-embedded "describe" (string-concat file "") "risp-restricted"))
+      (review-embedded "residual" file "(import \"std/core\" (singleton-symbol as make))")))))
 
 (def linked-example () () String "interpreter/tests/cmtt/runtime.risp")
 

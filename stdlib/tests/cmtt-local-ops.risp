@@ -1,0 +1,119 @@
+;; Inputs to the primitive checker are type trees, never live operands.
+(import "../cmtt/local-ops.risp" literal-string literal-type op-arity op-inspects op-host check-op)
+(import "../cmtt/reader.risp" core-read core-read-spans)
+(import "../cmtt/syntax.risp" atom items tail render copy-map)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+
+(def check () ((spec String) (wanted String)) (Result Unit)
+  (begin
+    (let-ok fields (core-read (string-concat spec "")))
+    (let op (atom (list-get-or fields 0 (json-null))))
+    (let args (tail (json-array fields)))
+    (let size (op-arity (string-concat op "")))
+    (let-ok known (expect (field size 0) (string-concat "unknown " (string-concat op ""))))
+    (let-ok arity (expect (lex-equal (field size 1) (list-len args)) (string-concat "arity " (string-concat op ""))))
+    (let result (check-op op (items (json-array args)) args (json-null)))
+    (let issue (field result 1))
+    (let actual (if (string-equal (json-kind issue) "null") (render (field result 0))
+      (atom (map-get-or (copy-map issue) "class" (json-null)))))
+    (expect (string-equal wanted actual)
+      (string-join (list String spec "expected" wanted "got" actual) " "))))
+
+(def test-local-polymorphic-collections () () (Result Unit)
+  (begin
+    (let-ok a (check "list-get-or (List T) U32 T" "T"))
+    (let-ok b (check "list-map (List T) (Fn (T) (Pair Bool T))" "(List (Pair Bool T))"))
+    (let-ok c (check "list-fold (List T) V (Fn (V T) V)" "V"))
+    (let-ok d (check "list-filter (List (Map T)) (Fn ((Map T)) Bool)" "(List (Map T))"))
+    (let-ok e (check "list-sort (List Date)" "(List Date)"))
+    (let-ok f (check "list-sort-by (List T) (Fn (T) Symbol)" "(List T)"))
+    (let-ok g (check "map-keys (Map T)" "(List String)"))
+    (let-ok h (check "map-put (Map (List String)) String (List String)" "(Map (List String))"))
+    (check "map-get-or (Map T) String T" "T")))
+
+(def test-local-callback-and-operand-constraints () () (Result Unit)
+  (list-fold (list String
+      "list-map (List String) (Fn (Bool) Bool)"
+      "list-fold (List U32) Bool (Fn (U32 Bool) Bool)"
+      "list-fold (List U32) Bool (Fn (Bool U32) U32)"
+      "list-sort (List Datum)" "list-sort-by (List T) (Fn (T) T)"
+      "map-put (Map T) String U" "map-get-or (Map T) Symbol T"
+      "csv-each String (Fn (Json) Bool)" "json-array-each String (Fn (Json) U32)"
+      "from-tagged (Pair Bool (Pair T U32))" "from-checked (Pair U32 U32) String"
+      "date-add-days Date U32" "write-file String Bytes" "json-get String String")
+    (ok (unit)) (lambda ((prior (Result Unit)) (source String)) (Result Unit)
+      (begin (let-ok ok-before prior) (check source "StaticError")))))
+
+(def test-local-static-host-and-library-types () () (Result Unit)
+  (begin
+    (let-ok a (check "from-checked (Pair Bool T) String" "(Result T)"))
+    (let-ok b (check "from-tagged (Pair Bool (Pair T String))" "(Result T)"))
+    (let-ok c (check "result-ok T" "(Result T)"))
+    (let-ok d (check "json-as-object Json" "(Pair Bool (Map Json))"))
+    (let-ok e (check "bytes-slice Bytes I64 I64" "(Pair Bool (Pair Bytes String))"))
+    (let-ok f (check "date-add-days Date I64" "(Pair Bool Date)"))
+    (let-ok g (check "try-run-process-with String (List String) String (Map String) U32"
+      "(Pair Bool (Pair (Pair U32 (Pair String String)) String))"))
+    (let-ok h (check "http-decode-fields (Pair Bool (Pair (Pair U32 (Pair String String)) String))"
+      "(Pair Bool (Pair (Pair U32 (Pair Json String)) String))"))
+    (let-ok i (check "csv-each String (Fn ((List String)) Bool)" "Unit"))
+    (let-ok j (check "try-json-array-each String (Fn (Json) Unit)" "(Pair Bool (Pair Unit String))"))
+    (let-ok k (check "try-read-stdin-bytes U32" "(Pair Bool (Pair Bytes String))"))
+    (check "try-write-file String String" "(Pair Bool (Pair Unit String))")))
+
+(def test-local-inspection-and-host-effects () () (Result Unit)
+  (begin
+    (let-ok reads (expect (op-inspects "list-fold" 0) "list-fold must inspect the list"))
+    (let-ok consumes (expect (if (op-inspects "list-fold" 1) #f #t) "list-fold must own its accumulator"))
+    (let-ok key (expect (op-inspects "map-get-or" 1) "map keys are inspected"))
+    (let-ok fallback (expect (if (op-inspects "map-get-or" 2) #f #t) "defaults are consumed"))
+    (let-ok bytes (expect (if (op-inspects "bytes-concat" 0) #f (op-inspects "bytes-concat" 1))
+      "bytes-concat consumes the left argument and inspects the right"))
+    (let-ok host (expect (if (op-host "try-run-process") (op-host "try-csv-each") #f) "missing host effect"))
+    (let-ok script (expect (if (op-host "json-parse") #f (op-inspects "json-parse" 0)) "script classification"))
+    (let-ok unknown (expect (if (op-inspects "custom" 1) #f #t) "unknown operation treated as primitive"))
+    (let nested (op-arity "try-try-print"))
+    (expect (if (field nested 0) #f #t) "accepted nested host prefix")))
+
+(def test-local-numbers-and-escapes () () (Result Unit)
+  (begin
+    (let-ok max (expect (string-equal (atom (literal-type "4294967295")) "U32") "largest word"))
+    (let-ok min (expect (string-equal (atom (literal-type "-9223372036854775808i64")) "I64") "signed minimum"))
+    (let-ok sign (expect (string-equal (atom (literal-type "+1")) "I64") "explicit sign"))
+    (let-ok finite (expect (string-equal (atom (literal-type "-1e+2f64")) "F64") "finite exponent"))
+    (let-ok reject (list-fold (list String "4294967296" "9223372036854775808i64" "1e999" "NaNf64" "tage")
+      (ok (unit)) (lambda ((prior (Result Unit)) (token String)) (Result Unit)
+        (begin
+          (let-ok previous prior)
+          (expect (string-equal (json-kind (literal-type (string-concat token ""))) "null") token)))))
+    (let-ok decoded (literal-string "\"a\\t\\n\\r\\\\\\\"\\u{0}\\u{bf}\\u{96ea}\\u{1f601}\""))
+    (let-ok correct (expect (string-equal decoded "a\t\n\r\\\"\u{0}¿雪😁") "bad escape decoding"))
+    (match-result (literal-string "\"\\u{d800}\"")
+      (ok _ (err Unit "accepted an unpaired surrogate"))
+      (err _ (ok (unit))))))
+
+(def site-error () ((source String) (types String) (offset U32) (message String)) (Result Unit)
+  (begin
+    (let-ok parsed (core-read-spans source))
+    (let-ok expected (core-read types))
+    (let row (items (list-get-or (field parsed 0) 0 (json-null))))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (let result (check-op op (tail (json-array row)) expected (list-get-or (field parsed 1) 0 (json-null))))
+    (let issue (copy-map (field result 1)))
+    (let-ok pos (expect (string-equal (json-stringify (map-get-or issue "offset" (json-null))) (format-u32 offset))
+      (json-stringify (json-object issue))))
+    (expect (string-equal (atom (map-get-or issue "message" (json-null))) message)
+      (json-stringify (json-object issue)))))
+
+(def test-local-operation-error-sites () () (Result Unit)
+  (begin
+    ;; Host arguments are checked at their individual sites, while
+    ;; script operations diagnose a mismatched tuple at the enclosing call.
+    (let-ok first (site-error "  (try-write-file 0 1)" "U32 U32" 18 "expected String, got U32"))
+    (let-ok second (site-error "(write-file \"name\" x)" "String (Result (List T))" 19
+      "expected String, got Outcome(List(Var(\"T\")))"))
+    (let-ok tuple (site-error "    (json-get x y)" "(Map Json) U32" 4
+      "invalid operand types for json-get: [Map(Json), U32]"))
+    (let-ok arity (site-error " (try-read-file)" "" 1 "wrong host primitive arity"))
+    (site-error " (from-tagged x)" "(Pair Bool U32)" 14 "expected a tagged (Pair Bool (Pair T String))")))

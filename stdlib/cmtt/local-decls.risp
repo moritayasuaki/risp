@@ -1,0 +1,191 @@
+;; Signatures, operations and projection-only views. Check every declaration
+;; before resolving any body so recursive calls use the written interface.
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items tail copy-map)
+(import "locations.risp" child)
+(import "diagnostics.risp" first-error front)
+(import "local-ops.risp" literal-type)
+(import "local-types.risp" binder array-type bad invalid equal-type arg text size is either
+  check-type locals bound-env parameters make-pair)
+(export signature-issue valid-datum)
+
+(def valid-datum () ((node Json)) Bool
+  (if (string-equal (json-kind node) "array")
+    (list-fold (items node) #t (lambda ((prior Bool) (entry Json)) Bool
+      (if prior (valid-datum entry) #f)))
+    (begin
+      (let name (atom node))
+      (if (lex-identifier (string-concat name "")) #t
+        (either (atom (literal-type name)) "Bool" "U32")))))
+
+(def concrete () ((node Json)) Json
+  (if (string-equal (json-kind node) "string") (literal-type (atom node))
+    (begin
+      (let r (items node))
+      (let n (list-len r))
+      (if (if (is (list-get-or r 0 (json-null)) "unit") (lex-equal n 1) #f) (json-string "Unit")
+      (if (if (is (list-get-or r 0 (json-null)) "symbol")
+          (if (lex-equal n 2) (lex-identifier (atom (list-get-or r 1 (json-null)))) #f) #f)
+        (json-string "Symbol")
+      (if (if (is (list-get-or r 0 (json-null)) "quote")
+          (if (lex-equal n 2) (valid-datum (list-get-or r 1 (json-null))) #f) #f)
+        (json-string "Datum")
+      (if (if (is (list-get-or r 0 (json-null)) "pair") (lex-equal n 3) #f)
+        (begin
+          (let a (concrete (list-get-or r 1 (json-null))))
+          (let b (concrete (list-get-or r 2 (json-null))))
+          (if (string-equal (json-kind a) "null") (json-null)
+            (if (string-equal (json-kind b) "null") (json-null) (make-pair a b))))
+        (json-null))))))))
+
+(def view-tail () ((body Json) (site Json) (root-name String) (frame (Map Bool)) (from Json) (to Json)) Json
+  (begin
+    (let r (items body))
+    (let loc (items site))
+    (let op (atom (list-get-or r 0 (json-null))))
+    (if (if (either (string-concat op "") "let" "let-mut") (size (json-array r) 5) #f)
+      (begin
+        (let k (concrete (list-get-or r 3 (json-null))))
+        (let why (if (string-equal (json-kind k) "null") (front "expected view constant" (child (json-array loc) 3))
+          (equal-type k (list-get-or r 2 (json-null)) (child (json-array loc) 3))))
+        (let name (atom (list-get-or r 1 (json-null))))
+        (let issue (invalid (binder (string-concat name "")) "invalid view binder" (child (json-array loc) 1)))
+        (let locals (map-put frame name #t))
+        (first-error (first-error issue (check-type (map-empty Json) (list-get-or r 2 (json-null))
+              (child (json-array loc) 2) #f))
+          (first-error why (view-tail (list-get-or r 4 (json-null)) (child (json-array loc) 4) root-name
+              locals from to))))
+    (if (if (string-equal op "project") (i64-ge (u32-to-i64 (list-len r)) +2) #f)
+      (begin
+        (let-mut target from)
+        (let key (atom (list-get-or r 1 (json-null))))
+        (let-mut issue (if (map-has frame key)
+          (bad "view returns an address into its own frame" (json-array loc))
+          (invalid (string-equal key root-name) "unknown view root" (child (json-array loc) 1))))
+        (let-mut i 2)
+        (for-each index (tail (json-array (tail (json-array r))))
+          (begin
+            (let pair-ty (items target))
+            (let key (atom index))
+            (let at (child (json-array loc) i))
+            (let part (if (either (string-concat key "") "0" "1")
+              (if (is (list-get-or pair-ty 0 (json-null)) "Pair") (json-null)
+                (bad "field projects a non-pair type" at))
+              (front "expected field index 0 or 1" at)))
+            (assign-root issue (first-error issue part))
+            (assign-root target (if (string-equal key "0") (list-get-or pair-ty 1 (json-null))
+                (list-get-or pair-ty 2 (json-null))))
+            (assign-root i (add i 1))
+            (unit)))
+        (first-error issue (equal-type target to (json-array loc))))
+      (front "malformed view body" (json-array loc))))))
+
+(def view-issue () ((r (List Json)) (loc (List Json))) Json
+  (begin
+    (let p (items (arg (list-get-or r 3 (json-null)) 0)))
+    (let input (items (list-get-or p 1 (json-null))))
+    (let out (items (list-get-or r 4 (json-null))))
+    (let life (text (list-get-or r 2 (json-null)) 0))
+    (let ref-mode (atom (list-get-or input 0 (json-null))))
+    (let valid (if (size (list-get-or r 2 (json-null)) 1) (if (binder (string-concat life ""))
+      (if (size (list-get-or r 3 (json-null)) 1)
+        (if (size (json-array p) 2) (if (binder (atom (list-get-or p 0 (json-null))))
+      (if (size (json-array input) 3)
+        (if (size (json-array out) 3) (if (either (string-concat ref-mode "") "ref" "ref-mut")
+      (if (is (list-get-or out 0 (json-null)) ref-mode)
+        (if (is (list-get-or input 1 (json-null)) (string-concat life ""))
+          (is (list-get-or out 1 (json-null)) life) #f) #f)
+      #f) #f) #f) #f) #f) #f) #f) #f))
+    (if valid
+      (first-error (check-type (map-empty Json) (list-get-or input 2 (json-null))
+          (child (child (child (child (json-array loc) 3) 0) 1) 2) #f)
+        (first-error (check-type (map-empty Json) (list-get-or out 2 (json-null))
+            (child (child (json-array loc) 4) 2) #f)
+          (view-tail (list-get-or r 5 (json-null)) (child (json-array loc) 5)
+            (atom (list-get-or p 0 (json-null))) (map-empty Bool)
+            (list-get-or input 2 (json-null)) (list-get-or out 2 (json-null)))))
+      (front "malformed view reference type" (json-array loc)))))
+
+;; A CPS function type is legal on its own but cannot be hidden inside
+;; an operation payload, even below another type constructor.
+(def contains-cont () ((k Json)) Bool
+  (if (string-equal (json-kind k) "array")
+    (list-fold (items k) #f (lambda ((seen Bool) (v Json)) Bool
+      (if seen #t (contains-cont v))))
+    (is k "Cont")))
+
+(def operation-type () ((k Json) (site Json)) Json
+  (begin
+    (let loc (items site))
+    (let ty (list Json k))
+    (let issue (check-type (map-empty Json) (list-get-or ty 0 (json-null)) (json-array loc) #f))
+    (if (contains-cont (list-get-or ty 0 (json-null)))
+      (first-error issue (bad "operation payloads and answers cannot contain a continuation" (json-array loc)))
+      issue)))
+
+(def effects-issue () ((r (List Json)) (loc (List Json))) Json
+  (begin
+    (let-mut seen (map-empty Bool))
+    (let-mut issue (if (size (json-array r) 2) (front "an effect needs at least one operation"
+          (json-array loc)) (json-null)))
+    (let-mut i 2)
+    (for-each op (tail (json-array (tail (json-array r))))
+      (begin
+        (let row (items op))
+        (let name (atom (list-get-or row 0 (json-null))))
+        (let site (items (child (json-array loc) i)))
+        (let valid (if (size (json-array row) 3) (if (array-type (list-get-or row 1 (json-null)))
+              (lex-identifier (string-concat name "")) #f) #f))
+        (let here (if (map-has seen name) (front "duplicate operation in effect" (child (json-array site) 0))
+          (invalid valid "expected (operation (Input ...) Output)" (json-array site))))
+        (assign-root issue (first-error issue here))
+        (let-mut j 0)
+        (for-each k (items (list-get-or row 1 (json-null)))
+          (begin
+            (assign-root issue (first-error issue
+              (operation-type k (child (child (json-array site) 1) j))))
+            (assign-root j (add j 1))
+            (unit)))
+        (assign-root issue (first-error issue (operation-type (list-get-or row 2 (json-null))
+              (child (json-array site) 2))))
+        (assign-root seen (map-put seen name #t))
+        (assign-root i (add i 1))
+        (unit)))
+    issue))
+
+(def signature-issue () ((tree Json) (span Json)) Json
+  (begin
+    (let r (items tree))
+    (let loc (items span))
+    (if (binder (atom (list-get-or r 1 (json-null))))
+    (if (is (list-get-or r 0 (json-null)) "effect") (effects-issue r loc)
+    (if (size (json-array r) 6)
+      (if (is (list-get-or r 0 (json-null)) "view") (view-issue r loc)
+      (if (is (list-get-or r 0 (json-null)) "def")
+        (begin
+          (let-mut issue (invalid (array-type (list-get-or r 2 (json-null)))
+              "expected type parameter list" (child (json-array loc) 2)))
+          (let-mut seen (map-empty Bool))
+          (let-mut i 0)
+          (for-each bound (items (list-get-or r 2 (json-null)))
+            (begin
+              (let row (items bound))
+              (let key (atom (list-get-or row 0 (json-null))))
+              (let valid (if (binder (string-concat key ""))
+                (if (size (json-array row) 1) #t
+                  (if (size (json-array row) 2) (is (list-get-or row 1 (json-null)) "Copy") #f)) #f))
+              (let site (child (child (json-array loc) 2) i))
+              (let here (if (map-has seen key) (front "duplicate type parameter" site)
+                (invalid valid "malformed type parameter" site)))
+              (assign-root issue (first-error issue here))
+              (assign-root seen (map-put seen key #t))
+              (assign-root i (add i 1))
+              (unit)))
+          (let env (bound-env (map-empty Json) (list-get-or r 2 (json-null))))
+          (let ps (parameters (copy-map (json-object env)) (list-get-or r 3 (json-null))
+              (list-get-or r 4 (json-null)) (child (json-array loc) 3) #t))
+          (first-error issue (first-error ps (check-type env (list-get-or r 4 (json-null))
+                (child (json-array loc) 4) #f))))
+        (front "expected ordinary def, view or effect" (json-array loc))))
+      (front "malformed declaration" (json-array loc))))
+    (front "expected nonreserved binding name" (child (json-array loc) 1)))))

@@ -1,30 +1,15 @@
 ;; Restricted LF. Check declarations in order, storing only checked normal
 ;; forms. Keys for families, constants and lexical binders are disjoint.
-(import "../../bootstrap/reader.risp" lex-identifier lex-equal lex-sub)
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
 (import "syntax.risp" items atom head tail copy-map same-node)
 (import "locations.risp" child)
 (import "diagnostics.risp" problem during start-of number index-of)
 (import "local-lf-normal.risp" lf-fault lf-require lf-tick lf-value lf-open lf-weaken lf-apply)
 (import "local-word.risp" word-type)
+(import "local-word-induction.risp" induction-op induction-type)
+(import "local-lf-write.risp" write-literal write-type)
+(import "local-lf-resolve.risp" builtin binding resolve-lf)
 (export local-lf)
-
-(def builtin () ((name String)) Bool
-  (string-contains (string-join (list String
-    " Word WordFn Returns WordAffine WordBase WordStep WordEquivalent WordGroup WordGroupBase WordGroupStep"
-    "FileWriter WritesText WriterFactory LogsThenWritesCaptured WriteTarget WriteExpr WritesFile ") " ")
-    (string-join (list String " " name " ") "")))
-
-(def binding () ((name String) (site U32)) (Result Unit)
-  (begin
-    (let-ok valid (lf-require (lex-identifier (string-concat name "")) "FrontError"
-      "expected an LF identifier" site))
-    (let reserved (if (builtin (string-concat name "")) #t
-      (string-contains (string-join (list String
-        " lf family rule theorem type Pi lam app the core by-run by-affine word-induction"
-        "by-word-base by-word-step word-group mutual-induction by-mutual-base by-mutual-step"
-        "file-writer by-write-file writer-factory by-writer-factory"
-        "write-target by-write ") " ") (string-join (list String " " name " ") ""))))
-    (lf-require (if reserved #f #t) "FrontError" "reserved LF binder name" site)))
 
 (def pi () ((domain Json) (body Json)) Json
   (json-array (list Json (json-string "Pi") domain body)))
@@ -35,7 +20,13 @@
 
 (def initial () ((defs (List Json)) (public (List Json))) (Map Json)
   (begin
-    (let visible (map-put (map-put (map-empty Json) "defs" (json-array defs)) "public" (json-array public)))
+    (let table (list-fold (items (json-array defs)) (map-empty Json)
+      (lambda ((prior (Map Json)) (decl Json)) (Map Json)
+        (begin
+          (let row (items decl))
+          (map-put prior (atom (list-get-or row 1 (json-null))) (json-array row))))))
+    (let program (map-put (map-empty Json) "module" (json-object table)))
+    (let visible (map-put (map-put program "defs" (json-array defs)) "public" (json-array public)))
     (let-mut env (map-put visible "level" (number 0)))
     (for-each name (list String "Word" "WordFn" "WordGroup" "FileWriter" "WriterFactory" "WriteTarget" "WriteExpr")
       (begin (assign-root env (map-put env (string-concat "kind:" name) (json-string "type"))) (unit)))
@@ -135,6 +126,25 @@
           "FrontError" "empty family application" site))
         (family env left depth op (tail (json-array xs)) (json-array loc)))))))
 
+(def mismatch () ((actual Json) (expected Json)) String
+  (begin
+    (let xs (items actual))
+    (let family (head (json-array xs)))
+    (if (if (string-equal family "WritesFile") (string-equal (head expected) "WritesFile") #f)
+      "LF type mismatch: the proved writer, destination or contents differ from the contract"
+    (if (string-equal family "WordAffine")
+      (begin
+        (let f (items (list-get-or xs 1 (json-null))))
+        (let a (atom (list-get-or xs 2 (json-null))))
+        (let b (atom (list-get-or xs 3 (json-null))))
+        (let u (parse-u32 (string-concat a "")))
+        (let v (parse-u32 (string-concat b "")))
+        (if (if (string-equal (head (json-array f)) "core") (if (field u 0) (field v 0) #f) #f)
+          (string-join (list String "LF type mismatch: proof establishes (WordAffine (core "
+            (atom (list-get-or f 1 (json-null))) ") " a " " b ")") "")
+          "LF type mismatch"))
+      "LF type mismatch"))))
+
 (def term () ((env (Map Json)) (fuel U32) (depth U32) (expr Json) (span Json) (expected Json))
     (Result (Pair U32 Json))
   (begin
@@ -157,8 +167,12 @@
         (lf-value (field body 0) (json-array (list Json (json-string "lam") (field body 1))) site))
       (begin
         (let-ok found (infer env left (add depth 1) (list-get-or t 0 (json-null)) (json-array loc)))
-        (let-ok equal (lf-require (same-node (field (field found 1) 1) expected)
-          "StaticError" "LF type mismatch" site))
+        (let actual (list Json (field (field found 1) 1)))
+        (let want (list Json expected))
+        (let-ok equal (if (same-node (list-get-or actual 0 (json-null)) (list-get-or want 0 (json-null)))
+          (ok (unit))
+          (err Unit (lf-fault "StaticError" (mismatch (list-get-or actual 0 (json-null))
+            (list-get-or want 0 (json-null))) site))))
         (lf-value (field found 0) (field (field found 1) 0) site)))))
 
 (def reference () ((env (Map Json)) (fuel U32) (depth U32) (name String) (site U32))
@@ -202,6 +216,40 @@
         (ok (pair fuel (pair value (field result 0)))))
       (err (Pair U32 (Pair Json Json)) (json-stringify issue)))))
 
+(def reflected () ((env (Map Json)) (fuel U32) (depth U32) (xs (List Json)) (loc (List Json)))
+    (Result (Pair U32 (Pair Json Json)))
+  (begin
+    (let op (head (json-array xs)))
+    (if (string-equal op "str")
+      (begin
+        (let-ok value (write-literal (atom (list-get-or xs 1 (json-null))) (start-of (child (json-array loc) 1))))
+        (ok (pair fuel (pair value (json-string "WriteExpr")))))
+    (if (string-equal op "arg")
+      (begin
+        (let-ok n (term env fuel (add depth 1) (list-get-or xs 1 (json-null))
+          (child (json-array loc) 1) (json-string "Word")))
+        (let value (json-array (list Json (json-string "arg") (field n 1))))
+        (ok (pair (field n 0) (pair value (json-string "WriteExpr")))))
+    (if (string-equal op "cat")
+      (begin
+        (let-ok a (term (copy-map (json-object env)) fuel (add depth 1) (list-get-or xs 1 (json-null))
+          (child (json-array loc) 1) (json-string "WriteExpr")))
+        (let-ok b (term env (field a 0) (add depth 1) (list-get-or xs 2 (json-null))
+          (child (json-array loc) 2) (json-string "WriteExpr")))
+        (let value (json-array (list Json (json-string "cat") (field a 1) (field b 1))))
+        (ok (pair (field b 0) (pair value (json-string "WriteExpr")))))
+    (if (induction-op (string-concat op ""))
+      (begin
+        (let-ok ty (induction-type env fuel (add depth 1) (items (json-array xs)) loc))
+        (ok (pair (field ty 0) (pair (json-array xs) (field ty 1)))))
+    (if (string-contains " file-writer by-write-file writer-factory by-writer-factory write-target by-write "
+          (string-join (list String " " op " ") ""))
+      (begin
+        (let-ok ty (write-type (copy-map (map-get-or env "module" (json-null)))
+          (items (map-get-or env "public" (json-null))) (items (json-array xs)) (json-array loc)))
+        (ok (pair fuel (pair (json-array xs) ty))))
+      (evidence env fuel xs (json-array loc)))))))))
+
 (def infer () ((env (Map Json)) (fuel U32) (depth U32) (expr Json) (span Json))
     (Result (Pair U32 (Pair Json Json)))
   (begin
@@ -240,7 +288,7 @@
             (ok (pair (field applied 0) (pair (field applied 1) (field cod 1)))))
         (if (string-equal op "lam")
           (err (Pair U32 (Pair Json Json)) (lf-fault "StaticError" "lambda needs an expected Pi type" site))
-          (evidence env left xs (json-array loc)))))))))
+          (reflected env left depth xs loc))))))))
 
 (def allowed-rule () ((ty Json)) Bool
   (if (string-equal (json-kind ty) "string")
@@ -304,7 +352,9 @@
 ;; definition. Never execute guest code, look up a file or launch a tool.
 (def local-lf () ((defs (List Json)) (public (List Json)) (blocks (List Json)) (spans (List Json))) Json
   (begin
-    (let-mut state (ok (pair 1000000 (initial defs public))))
+    (let-mut state (match-result (resolve-lf (items (json-array defs)) (items (json-array blocks)) (items (json-array spans)))
+      (ok _ (ok (pair 1000000 (initial defs public))))
+      (err why (err (Pair U32 (Map Json)) why))))
     (let-mut i 0)
     (for-each tree blocks
       (begin

@@ -65,3 +65,105 @@
     ;; the separate restricted work budget.
     (verdict "(def f () ((x U32)) U32 (if (is-zero x) 0 (add (f (add x 4294967295)) (f (add x 4294967295)))))"
       "(by-run f 10 64)" "Limit")))
+
+(def test-word-replay-values () () (Result Unit)
+  (begin
+    (let-ok pair-field (boundary
+      "(def f () ((x U32)) U32 (begin (let p (pair (pair x 42) x)) (field (field p 0) 1)))" "5" "6"))
+    (let-ok direct (boundary
+      "(def id ((A)) ((a A)) A a) (def f () ((x U32)) U32 ((inst id U32) 42))" "2" "3"))
+    (let-ok saved (boundary
+      "(def id ((A)) ((a A)) A a) (def f () ((x U32)) U32 (invoke (fn-val id U32) 42))" "2" "3"))
+    (let-ok computed (boundary (string-concat
+      "(def inc () ((n U32)) U32 (add 1 n)) "
+      "(def f () ((x U32)) U32 (begin (let g (fn-val inc)) (invoke g x)))") "4" "5"))
+    (let-ok mutate (boundary
+      "(def f () ((x U32)) U32 (begin (let-mut a x) (assign-root a (add a 1)) a))" "4" "5"))
+    (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let s (string-concat \"x\" (format-u32 x))) "
+      "(if (string-equal s \"x41\") 42 0)))") "5" "6")))
+
+(def test-word-replay-closures () () (Result Unit)
+  (begin
+    (let-ok saved (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let plus (lambda ((n U32)) U32 (add n x))) "
+      "(let x 100) (invoke plus 1)))") "4" "5"))
+    (let-ok empty (boundary
+      "(def f () ((x U32)) U32 (begin (let k (lambda () U32 42)) (invoke k)))" "3" "4"))
+    (let-ok fold (boundary
+      "(def f () ((x U32)) U32 (list-fold (list U32 0 1) x (lambda ((a U32) (b U32)) U32 (add a b))))"
+      "3" "4"))
+    (let-ok hidden (verdict (string-concat
+      "(def f () ((x U32)) U32 (begin (let k (lambda () U32 (begin (eprint \"hidden\") 42))) "
+      "(invoke k)))") "(by-run f 41 30)" "StaticError"))
+    (boundary "(def f () ((x U32)) U32 (if (i64-lt (u32-to-i64 x) +42) 42 0))" "4" "5")))
+
+(def test-word-replay-patterns () () (Result Unit)
+  (begin
+    (let-ok number (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-datum (u32->datum x) (nil 0) (bool (b) 0) "
+      "(num (n) (add n 1)) (sym (s) 0) (cons (a b) 0)))") "3" "4"))
+    (let-ok quoted-list (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-datum (quote (a 42)) (nil 0) (bool (b) 0) "
+      "(num (n) 0) (sym (s) 0) (cons (a b) 42)))") "2" "3"))
+    (let-ok success (boundary
+      "(def f () ((x U32)) U32 (match-result (ok x) (ok y (add y 1)) (err msg 0)))" "3" "4"))
+    (boundary
+      "(def f () ((x U32)) U32 (match-result (err U32 \"bad\") (ok y y) (err msg 42)))" "3" "4")))
+
+(def test-word-replay-loops () () (Result Unit)
+  (begin
+    (let-ok sum (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let-mut total x) (for-each y (list U32 0 1) "
+      "(begin (assign-root total (add total y)) (unit))) total))") "7" "8"))
+    (let-ok index (boundary "(def f () ((x U32)) U32 (list-get-or (list U32 42 44) 0 x))" "3" "4"))
+    (let-ok conversion (boundary "(def f () ((x U32)) U32 (begin (let p (parse-u32 \"42\")) (field p 1)))" "4" "5"))
+    (boundary "(def f () ((x U32)) U32 (add x (list-len (list U32 7))))" "4" "5")))
+
+(def test-word-result-propagation () () (Result Unit)
+  (begin
+    (let-ok check1 (boundary "(def f () ((x U32)) U32 (match-result (result-ok x) (ok y (add y 1)) (err msg 0)))" "3" "4"))
+    (let-ok check2 (boundary "(def f () ((x U32)) U32 (match-result (result-err U32 \"bad\") (ok y y) (err msg 42)))" "3" "4"))
+    (let-ok check3 (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-result (begin (let-ok n (ok x)) (ok "
+      "(add n 1))) (ok y y) (err msg 0)))") "5" "6"))
+    (let-ok check4 (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-result (begin (let-ok n (err U32 \"no\")) "
+      "(let idle (f x)) (ok n)) (ok y y) (err msg 42)))") "5" "6"))
+    (let-ok check5 (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-result (from-checked (parse-u32 \"42\") "
+      "\"oops\") (ok y y) (err msg 0)))") "4" "5"))
+    (let-ok check6 (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-result (from-tagged (pair #t (pair "
+      "42 \"oops\"))) (ok y y) (err msg 0)))") "5" "6"))
+    (boundary "(def f () ((x U32)) U32 (match-result (pair #t (pair 42 \"oops\")) (ok y y) (err msg 0)))" "5" "6")))
+
+(def test-word-result-shadowing () () (Result Unit)
+  (begin
+    (let-ok check8 (boundary (string-concat
+      "(def ok () ((x U32)) (Result U32) (result-err U32 \"no\")) (def f () "
+      "((x U32)) U32 (match-result (ok x) (ok y y) (err msg 42)))") "4" "5"))
+    (boundary "(def err () ((x U32)) U32 (add x 1)) (def f () ((x U32)) U32 (err x))" "3" "4")))
+
+(def test-word-replay-references () () (Result Unit)
+  (begin
+    (let-ok check10 (boundary "(def f () ((x U32)) U32 (begin (borrow r shared x) (add (load r) 1)))" "3" "4"))
+    (let-ok check11 (boundary "(def f () ((mut x U32)) U32 (begin (borrow r unique x) (write-ref r 42) x))" "3" "4"))
+    (let-ok check12 (boundary "(def g () ((shared x U32)) U32 (load x)) (def f () ((x U32)) U32 (add (g (share x)) 1))" "3" "4"))
+    (boundary "(def f () ((x U32)) U32 (begin (let-mut p (pair x 1)) (replace-place (field p 0) 42) (field p 0)))" "4" "5")))
+
+(def test-word-views-and-borrowed-data () () (Result Unit)
+  (begin
+    (let-ok check14 (boundary (string-concat
+      "(view fst (a) ((r (ref a (Pair U32 U32)))) (ref a U32) (project r "
+      "0)) (def f () ((x U32)) U32 (begin (let p (pair 42 x)) (borrow a (via fst) p) (load a)))") "4" "5"))
+    (let-ok check15 (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let-mut p x) (borrow a unique p) (write-ref "
+      "a (add (load a) 1)) p))") "4" "5"))
+    (let-ok check16 (boundary "(def f () ((x U32)) U32 (begin (let-mut p x) (borrow a shared p) (touch a) (add p 1)))" "3" "4"))
+    (let-ok check17 (boundary (string-concat
+      "(def f () ((x U32)) U32 (match-result (begin (let-ok n (pair #t (pair "
+      "42 \"oops\"))) (ok n)) (ok y y) (err msg 0)))") "7" "8"))
+    (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let d (u32->datum x)) (borrow r shared "
+      "d) (match-ref r (nil 0) (bool (b) 0) (num (n) (add n 1)) (sym (s) 0) (cons (a b) 0))))") "4" "5")))

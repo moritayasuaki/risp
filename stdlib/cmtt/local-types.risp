@@ -1,0 +1,204 @@
+;; Ordinary types remain syntax trees. Globals and generic bounds use
+;; disjoint keys so that a local variable can shadow a function name.
+(import "../../bootstrap/reader.risp" lex-equal lex-identifier)
+(import "syntax.risp" atom items head copy-map)
+(import "locations.risp" child)
+(import "diagnostics.risp" first-error front problem start-of)
+(import "local-ops.risp" op-arity type-label)
+(export binder missing array-type bad invalid equal-type arg text size is either
+  prefix subpath note remember compare-type check-type copy-type substitute
+  mode formal-type formal-name locals bound-env parameters
+  fn-type make-pair unary-type result-item lookup role owner-type bind)
+
+(def missing () ((x Json)) Bool (string-equal (json-kind x) "null"))
+(def array-type () ((x Json)) Bool (string-equal (json-kind x) "array"))
+(def arg () ((x Json) (i U32)) Json (list-get-or (items x) i (json-null)))
+(def text () ((x Json) (i U32)) String (atom (arg x i)))
+(def size () ((x Json) (i U32)) Bool (lex-equal (list-len (items x)) i))
+(def is () ((x Json) (name String)) Bool (string-equal (atom x) name))
+(def either () ((x String) (a String) (b String)) Bool
+  (if (string-equal x a) #t (string-equal x b)))
+(def prefix () ((a String) (b String)) String (string-concat a b))
+(def subpath () ((path String) (i U32)) String
+  (string-join (list String path (format-u32 i)) "."))
+(def bad () ((message String) (site Json)) Json
+  (problem "StaticError" message (start-of site)))
+(def invalid () ((valid Bool) (why String) (where Json)) Json
+  (if valid (json-null) (front why where)))
+
+;; Record type facts by tree path. Synthetic nodes may all have the same
+;; byte span. Front errors take precedence over pending static failures.
+(def note () ((state (Map Json)) (issue Json)) (Map Json)
+  (if (string-equal (json-kind issue) "null") state
+    (begin
+      (let first (first-error (map-get-or state "!" (json-null)) issue))
+      (map-put state "!" first))))
+
+(def remember () ((state (Map Json)) (path String) (ty Json)) (Map Json)
+  (map-put state path ty))
+
+(def equal-type () ((a Json) (b Json) (site Json)) Json
+  (if (if (string-equal (json-kind a) "null") #t (if (string-equal (json-kind b) "null") #t
+        (string-equal (json-stringify a) (json-stringify b)))) (json-null)
+    (bad (string-join (list String "expected " (type-label b) ", got " (type-label a)) "") site)))
+
+(def compare-type () ((state (Map Json)) (a Json) (b Json) (site Json)) (Map Json)
+  (note state (equal-type a b site)))
+
+(def in-set () ((name String) (words String)) Bool
+  (string-contains words (string-join (list String " " name " ") "")))
+
+(def binder () ((name String)) Bool
+  (if (lex-identifier (string-concat name ""))
+    (if (in-set (string-concat name "") (string-join (list String
+      " Unit Bool U32 I64 F64 Date Symbol Bytes Json String Datum List Map for-each Result"
+      "result-ok result-err match-result let-ok from-checked from-tagged Pair Fn Cont cont resume"
+      "handle perform Copy def view ref ref-mut mut shared unique via project field share reborrow"
+      "unit symbol quote pair cons bool->datum symbol->datum u32->datum add is-zero symbol-equal"
+      "if begin inst fn-val invoke lambda load match-datum match-ref nil bool num sym let let-mut"
+      "borrow assign-root replace-place write-ref touch drop list map-empty ") " ")) #f
+      (if (either (string-concat name "") "ok" "err") #t
+        (begin (let builtin (op-arity name)) (if (field builtin 0) #f #t))))
+    #f))
+
+(def unary-type () ((tag String) (k Json)) Json
+  (json-array (list Json (json-string tag) k)))
+(def make-pair () ((a Json) (b Json)) Json
+  (json-array (list Json (json-string "Pair") a b)))
+(def fn-type () ((inputs (List Json)) (output Json)) Json
+  (json-array (list Json (json-string "Fn") (json-array inputs) output)))
+
+(def result-item () ((ty Json)) Json
+  (begin
+    (let r (items ty))
+    (let inner (items (list-get-or r 2 (json-null))))
+    (if (is (list-get-or r 0 (json-null)) "Result") (list-get-or r 1 (json-null))
+    (if (if (is (list-get-or r 0 (json-null)) "Pair") (if (is (list-get-or r 1 (json-null)) "Bool")
+      (if (is (list-get-or inner 0 (json-null)) "Pair") (is (list-get-or inner 2 (json-null)) "String") #f) #f) #f)
+      (list-get-or inner 1 (json-null)) (json-null)))))
+
+(def check-type () ((env (Map Json)) (ty Json) (span Json) (formal Bool)) Json
+  (begin
+    (let loc (items span))
+    (if (string-equal (json-kind ty) "array")
+      (begin
+        (let r (items ty))
+        (let op (atom (list-get-or r 0 (json-null))))
+        (let n (list-len r))
+        (if (if (lex-equal n 2) (in-set (string-concat op "") " List Map Result ") #f)
+          (check-type env (list-get-or r 1 (json-null)) (child (json-array loc) 1) #f)
+        (if (if (lex-equal n 3) (either (string-concat op "") "Pair" "Cont") #f)
+          (if (if formal #f (string-equal op "Cont"))
+            (bad "Cont belongs only on the final immutable parameter of a CPS function" (json-array loc))
+            (first-error (check-type (copy-map (json-object env)) (list-get-or r 1 (json-null))
+                (child (json-array loc) 1) #f)
+              (check-type env (list-get-or r 2 (json-null)) (child (json-array loc) 2) #f)))
+        (if (if (lex-equal n 3) (if (string-equal op "Fn") (array-type (list-get-or r 1 (json-null))) #f) #f)
+          (begin
+            (let args (items (list-get-or r 1 (json-null))))
+            (let-mut problem (check-type (copy-map (json-object env)) (list-get-or r 2 (json-null))
+                (child (json-array loc) 2) #f))
+            (let-mut i 0)
+            (for-each x (items (json-array args))
+              (begin
+                (let site (child (child (json-array loc) 1) i))
+                (let final (lex-equal (add i 1) (list-len args)))
+                (let clone (items x))
+                (let checked (check-type (copy-map (json-object env)) (list-get-or args i (json-null))
+                    (child (child (json-array loc) 1) i) final))
+                (assign-root problem (first-error problem checked))
+                (drop (if (string-equal (head (json-array clone)) "Cont")
+                  (begin (assign-root problem
+                      (first-error problem (equal-type (list-get-or clone 2 (json-null))
+                          (list-get-or r 2 (json-null)) site))) (unit))
+                  (unit)))
+                (assign-root i (add i 1))
+                (unit)))
+            problem)
+          (front "malformed data type" (json-array loc))))))
+      (begin
+        (let name (atom ty))
+        (invalid (if (in-set (string-concat name "") " Unit Bool U32 Symbol Datum I64 F64 Date Bytes Json String ") #t
+          (map-has env (prefix "t:" name))) "unknown data type" (json-array loc))))))
+
+(def copy-type () ((env (Map Json)) (ty Json)) Bool
+  (if (string-equal (json-kind ty) "array")
+    (begin
+      (let r (items ty))
+      (if (is (list-get-or r 0 (json-null)) "Pair")
+        (if (copy-type (copy-map (json-object env)) (list-get-or r 1 (json-null)))
+          (copy-type env (list-get-or r 2 (json-null))) #f)
+        (is (list-get-or r 0 (json-null)) "Fn")))
+    (begin
+      (let name (atom ty))
+      (if (in-set (string-concat name "") " Unit Bool U32 Symbol I64 F64 Date ") #t
+        (is (map-get-or env (prefix "t:" name) (json-null)) "Copy")))))
+
+(def substitute () ((bindings (Map Json)) (ty Json)) Json
+  (if (string-equal (json-kind ty) "array")
+    (json-array (list-map (items ty) (lambda ((t Json)) Json (substitute (copy-map (json-object bindings)) t))))
+    (begin (let k (atom ty)) (map-get-or bindings (string-concat k "") (json-string k)))))
+
+(def mode () ((param Json)) String
+  (begin
+    (let r (items param))
+    (if (lex-equal (list-len r) 3) (atom (list-get-or r 0 (json-null))) "owned")))
+(def formal-type () ((param Json)) Json
+  (begin (let r (items param)) (if (lex-equal (list-len r) 3) (list-get-or r 2 (json-null))
+      (list-get-or r 1 (json-null)))))
+(def formal-name () ((param Json)) String
+  (begin (let r (items param))
+    (atom (if (lex-equal (list-len r) 3) (list-get-or r 1 (json-null)) (list-get-or r 0 (json-null))))))
+(def bind () ((env (Map Json)) (name String) (kind String) (ty Json)) (Map Json)
+  (map-put env name (unary-type kind ty)))
+(def lookup () ((env (Map Json)) (key String)) Json (map-get-or env key (json-null)))
+(def role () ((env (Map Json)) (name String)) String (head (lookup env name)))
+(def owner-type () ((env (Map Json)) (name String)) Json (arg (lookup env name) 1))
+
+(def locals () ((env (Map Json)) (params Json)) (Map Json)
+  (list-fold (items params) env (lambda ((out (Map Json)) (p Json)) (Map Json)
+    (begin (let r (items p)) (bind out (formal-name (json-array r)) (mode (json-array r))
+        (formal-type (json-array r)))))))
+
+(def bound-env () ((env (Map Json)) (bounds Json)) (Map Json)
+  (list-fold (items bounds) env (lambda ((out (Map Json)) (p Json)) (Map Json)
+    (begin
+      (let row (items p))
+      (map-put out (prefix "t:" (atom (list-get-or row 0 (json-null)))) (list-get-or row 1 (json-null)))))))
+
+(def parameters () ((env (Map Json)) (params Json) (result Json) (span Json) (shared-ok Bool)) Json
+  (begin
+    (let loc (items span))
+    (let-mut problem (invalid (string-equal (json-kind params) "array") "expected parameters" (json-array loc)))
+    (let ps (items params))
+    (let answer (list Json result))
+    (let-mut seen (map-empty Bool))
+    (let-mut i 0)
+    (for-each p (items (json-array ps))
+      (begin
+        (let site (items (child (json-array loc) i)))
+        (let r (items p))
+        (let name (formal-name (json-array r)))
+        (let k (items (formal-type (json-array r))))
+        (let m (mode (json-array r)))
+        (let small (lex-equal (list-len r) 2))
+        (let valid (if small #t (if (lex-equal (list-len r) 3)
+          (if (string-equal m "mut") #t (if shared-ok (string-equal m "shared") #f)) #f)))
+        (let issue (if valid
+          (if (binder (string-concat name ""))
+            (if (map-has seen name) (front "duplicate formal" (json-array site))
+              (check-type (copy-map (json-object env)) (formal-type (json-array r))
+                (child (json-array site) (if small 1 2)) #t))
+            (front "expected nonreserved binding name" (child (json-array site) (if small 0 1))))
+          (front "malformed formal" (json-array site))))
+        (assign-root problem (first-error problem issue))
+        (drop (if (string-equal (head (json-array k)) "Cont")
+          (begin
+            (let why (if (if small (lex-equal (add i 1) (list-len ps)) #f)
+              (equal-type (list-get-or k 2 (json-null)) (list-get-or answer 0 (json-null)) (json-array loc))
+              (bad "a continuation must be the final immutable owned parameter" (json-array loc))))
+            (assign-root problem (first-error problem why)) (unit)) (unit)))
+        (assign-root seen (map-put seen name #t))
+        (assign-root i (add i 1))
+        (unit)))
+    problem))

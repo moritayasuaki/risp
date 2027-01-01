@@ -1,0 +1,155 @@
+;; Definite initialization and backward loan liveness on inert events.
+;; The state holds possibly moved places on the forward pass and live
+;; loan identities on the backward pass. Both join by union. A root is
+;; named !<binder path>/ followed by zero or more binary field indices.
+(import "../../bootstrap/reader.risp" lex-sub lex-equal)
+(import "syntax.risp" atom items copy-map)
+(import "diagnostics.risp" index-of problem)
+(export validate-flow)
+
+(def unique-loan () ((row (List Json))) Bool
+  (begin (let b (json-as-bool (list-get-or row 4 (json-null)))) (field b 1)))
+
+(def overlaps () ((x String) (y String)) Bool
+  ;; '!' occurs only at the beginning and '/' separates the entire
+  ;; binder identity from the projection, so this is a prefix test.
+  (if (string-contains x y) #t (string-contains y x)))
+
+(def combine () ((a (Map Json)) (b (Map Json))) (Map Json)
+  (begin
+    (let-mut out a)
+    (for-each key (map-keys b)
+      (begin
+        (assign-root out (map-put out (string-concat key "") (map-get-or b key (json-null))))
+        (unit)))
+    out))
+
+(def initialize () ((state (Map Json)) (tag String) (row (List Json))) (Pair (Map Json) Json)
+  (begin
+    (let addr (atom (list-get-or row 2 (json-null))))
+    (if (if (string-equal tag "bind") #t (string-equal tag "assign"))
+      (begin
+        ;; An assignment restores the entire mutable root, even if
+        ;; different branches moved different subtrees.
+        (let-mut out (map-empty Json))
+        (for-each key (map-keys state)
+          (if (string-contains key addr) (unit)
+            (begin (assign-root out (map-put out key (json-bool #t))) (unit))))
+        (pair out (json-null)))
+      (if (if (string-equal tag "use") #t (if (string-equal tag "write") #t (string-equal tag "pin")))
+        (pair state (json-null))
+        (begin
+          (let query (string-concat addr ""))
+          (let conflict (list-fold (map-keys state) #f
+            (lambda ((found Bool) (key String)) Bool
+              (if found #t (overlaps (string-concat query "") key)))))
+          (let next (if (string-equal tag "move") (map-put state addr (json-bool #t)) state))
+          (let pos (index-of (list-get-or row 1 (json-null))))
+          (pair next (if conflict (problem "StaticError" "access to a possibly moved place" pos) (json-null))))))))
+
+(def live () ((state (Map Json)) (tag String) (row (List Json))) (Pair (Map Json) Json)
+  (begin
+    (let guard (atom (list-get-or row 3 (json-null))))
+    (if (string-equal tag "bind") (pair state (json-null))
+    (if (string-equal tag "pin") (pair (map-put state guard (json-array row)) (json-null))
+      (begin
+        (let addr (atom (list-get-or row 2 (json-null))))
+        (let issued (string-equal tag "issue"))
+        (let use (if (string-equal tag "use") #t (string-equal tag "write")))
+        (let exclusive (if issued (unique-loan (items (json-array row)))
+          (if (string-equal tag "read") #f (if (string-equal tag "use") #f #t))))
+        (let-mut out (map-empty Json))
+        (let-mut conflict #f)
+        (for-each key (map-keys state)
+          (if (string-equal key guard) (unit)
+            (begin
+              (let loan (items (map-get-or state key (json-null))))
+              (let other (atom (list-get-or loan 2 (json-null))))
+              (let exclusive-other (unique-loan (items (json-array loan))))
+              (drop (if (if exclusive #t exclusive-other)
+                (begin
+                  (assign-root conflict (if conflict #t (overlaps (string-concat addr "") other)))
+                  (unit)) (unit)))
+              (assign-root out (map-put out key (json-array loan)))
+              (unit))))
+        ;; Use authorizes just its own loan. Issuance ends backward
+        ;; liveness for its identity but still competes with other loans.
+        (let next (if use (map-put out guard (json-array row)) out))
+        (let pos (index-of (list-get-or row 1 (json-null))))
+        (pair next (if conflict (problem "StaticError" "access conflicts with live loan" pos) (json-null))))))))
+
+(def arms () ((state (Map Json)) (parts (List Json)) (forward Bool) (checked Bool))
+    (Pair (Map Json) Json)
+  (begin
+    (let-mut joined (if checked (copy-map (json-object state)) (map-empty Json)))
+    (let-mut path (copy-map (json-object state)))
+    (let-mut issue (json-null))
+    (let-mut i 0)
+    (let n (list-len parts))
+    (for-each ignored (items (json-array parts))
+      (begin
+        (drop (if (string-equal (json-kind issue) "null")
+          (begin
+            (let k (if forward i (lex-sub n (add i 1))))
+            (let entry (if checked path (copy-map (json-object state))))
+            (let after (scan entry (items (list-get-or parts k (json-null))) forward))
+            (assign-root issue (field after 1))
+            (assign-root path (field after 0))
+            ;; A let-ok continuation can be skipped on failure. Forward
+            ;; collect every possible exit. Backward include the failure
+            ;; continuation at each boundary between success segments.
+            (if (if checked (if forward #f #t) #f)
+              (begin (assign-root path (combine path (copy-map (json-object state)))) (unit))
+              (begin (assign-root joined (combine joined (copy-map (json-object path)))) (unit))))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (pair (if (if checked (if forward #f #t) #f) path joined) issue)))
+
+(def invariant () ((state (Map Json)) (body (List Json)) (forward Bool)) (Pair (Map Json) Json)
+  (begin
+    (let before (map-len state))
+    (let after (scan (copy-map (json-object state)) (items (json-array body)) forward))
+    (let joined (combine state (field after 0)))
+    ;; There are finitely many places or guards and each iteration
+    ;; retains the previous set. The exit can also follow zero iterations.
+    (if (if (lex-equal before (map-len joined)) #f (string-equal (json-kind (field after 1)) "null"))
+      (invariant joined body forward)
+      (pair joined (field after 1)))))
+
+(def step () ((state (Map Json)) (row (List Json)) (forward Bool)) (Pair (Map Json) Json)
+  (begin
+    (let tag (atom (list-get-or row 0 (json-null))))
+    (let body (list-get-or row 1 (json-null)))
+    (if (string-equal tag "error") (pair state body)
+    (if (string-equal tag "loop") (invariant state (items body) forward)
+    (if (string-equal tag "fork") (arms state (items body) forward #f)
+    (if (string-equal tag "checked") (arms state (items body) forward #t)
+    (if forward (initialize state tag row) (live state tag row))))))))
+
+(def scan () ((state (Map Json)) (nodes (List Json)) (forward Bool)) (Pair (Map Json) Json)
+  (begin
+    (let-mut current state)
+    (let-mut issue (json-null))
+    (let-mut i 0)
+    (let n (list-len nodes))
+    (for-each ignored (items (json-array nodes))
+      (begin
+        (drop (if (string-equal (json-kind issue) "null")
+          (begin
+            (let k (if forward i (lex-sub n (add i 1))))
+            (let result (step current (items (list-get-or nodes k (json-null))) forward))
+            (assign-root current (field result 0))
+            (assign-root issue (field result 1))
+            (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (pair current issue)))
+
+(def validate-flow () ((nodes (List Json))) Json
+  (begin
+    (let forward (scan (map-empty Json) (items (json-array nodes)) #t))
+    (let issue (field forward 1))
+    (if (string-equal (json-kind issue) "null")
+      (begin (let backward (scan (map-empty Json) nodes #f)) (field backward 1))
+      issue)))

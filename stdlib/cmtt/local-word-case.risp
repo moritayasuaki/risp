@@ -1,0 +1,170 @@
+;; Symbolic interpretation for guarded induction on the first U32 input.
+;; A linear row records four argument coefficients, a coefficient for a
+;; unary self call at x-1 and the constant. Addition wraps at 2^32.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" items atom head tail same-node copy-map)
+(import "diagnostics.risp" number index-of)
+(import "local-lf-normal.risp" lf-fault lf-require lf-tick lf-value)
+(import "local-word-core.risp" word-arity param-name)
+(export reflect-function)
+
+(def lin () ((input U32) (value U32)) Json
+  (begin
+    (let coeff (list-map (list U32 0 1 2 3 4) (lambda ((i U32)) Json
+      (number (if (lex-equal input i) 1 0)))))
+    (json-array (list-push coeff (number value)))))
+
+(def constant () ((n U32)) Json (lin 5 n))
+
+(def linear () ((fields (List Json))) Bool (lex-equal (list-len fields) 6))
+
+(def coeff () ((fields (List Json)) (i U32)) U32
+  (index-of (list-get-or fields i (json-null))))
+
+(def sum () ((a Json) (b Json)) Json
+  (begin
+    (let x (items a))
+    (let y (items b))
+    (if (if (linear (items (json-array x))) (linear (items (json-array y))) #f)
+      (json-array (list-map (list U32 0 1 2 3 4 5) (lambda ((i U32)) Json
+        (number (add (coeff (items (json-array x)) i) (coeff (items (json-array y)) i))))))
+    (if (same-node (json-array x) (constant 0)) (json-array y)
+    (if (same-node (json-array y) (constant 0)) (json-array x)
+      (json-array (list Json (json-string "sum") (json-array x) (json-array y))))))))
+
+(def backward () ((delta U32)) U32 (add 1 (lex-sub 4294967295 delta)))
+
+(def location () ((env (Map Json))) U32 (index-of (map-get-or env "site" (json-null))))
+
+;; Lower bounds apply only to the first input. Each extra guard at the
+;; current bound increases it by one in the nonzero branch.
+(def choose () ((env (Map Json)) (fuel U32) (d U32) (lower U32) (test Json) (yes Json) (no Json))
+    (Result (Pair U32 Json))
+  (begin
+    (let xs (items test))
+    (let delta (coeff (items (json-array xs)) 5))
+    (let k (backward delta))
+    (let known (same-node (json-array xs) (constant delta)))
+    (let counter (same-node (json-array xs) (lin 0 delta)))
+    (let skip (if counter (i64-lt (u32-to-i64 k) (u32-to-i64 lower)) #f))
+    ;; A Boolean represented as 1 or 0 can be tested a second time.
+    (let nested (string-equal (head (json-array xs)) "if-zero"))
+    (let positive (if nested (if (same-node (list-get-or xs 2 (json-null)) (constant 0))
+      (same-node (list-get-or xs 3 (json-null)) (constant 1)) #f) #f))
+    (let negative (if nested (if (same-node (list-get-or xs 2 (json-null)) (constant 1))
+      (same-node (list-get-or xs 3 (json-null)) (constant 0)) #f) #f))
+    (if positive (choose env fuel d lower (list-get-or xs 1 (json-null)) yes no)
+    (if negative (choose env fuel d lower (list-get-or xs 1 (json-null)) no yes)
+    (if known (reflect env fuel d lower (if (is-zero delta) yes no))
+    (if skip (reflect env fuel d lower no)
+      (begin
+        (let site (location (copy-map (json-object env))))
+        (let next (if (if counter (lex-equal k lower) #f)
+          (if (lex-equal k 4294967295) k (add k 1)) lower))
+        (let-ok left (reflect (copy-map (json-object env)) fuel d lower yes))
+        (let-ok right (reflect env (field left 0) d next no))
+        (let a (list Json (field left 1)))
+        (let b (list Json (field right 1)))
+        (let value (if (same-node (json-array a) (json-array b)) (list-get-or a 0 (json-null))
+          (json-array (list Json (json-string "if-zero") (json-array xs)
+            (list-get-or a 0 (json-null)) (list-get-or b 0 (json-null))))))
+        (lf-value (field right 0) value site))))))))
+
+(def zero-test () ((env (Map Json)) (fuel U32) (d U32) (lower U32) (cond Json)) (Result (Pair U32 Json))
+  (begin
+    (let at (location (copy-map (json-object env))))
+    (let-ok left (lf-tick fuel d at))
+    (let token (json-as-string cond))
+    (let xs (items cond))
+    (if (string-equal (field token 1) "#t") (ok (pair left (constant 0)))
+    (if (string-equal (field token 1) "#f") (ok (pair left (constant 1)))
+    (if (string-equal (head (json-array xs)) "is-zero")
+      (reflect env left (add d 1) lower (list-get-or xs 1 (json-null)))
+      (err (Pair U32 Json) (lf-fault "StaticError" "expected a word zero test" at)))))))
+
+(def args-of () ((env (Map Json)) (fuel U32) (d U32) (lower U32) (args (List Json)))
+    (Result (Pair U32 (List Json)))
+  (list-fold args (ok (pair fuel (list Json)))
+    (lambda ((before (Result (Pair U32 (List Json)))) (arg Json)) (Result (Pair U32 (List Json)))
+      (begin
+        (let-ok state before)
+        (let-ok value (reflect (copy-map (json-object env)) (field state 0) d lower arg))
+        (ok (pair (field value 0) (list-push (field state 1) (field value 1))))))))
+
+(def call-word () ((env (Map Json)) (fuel U32) (d U32) (lower U32) (name String) (args (List Json)))
+    (Result (Pair U32 Json))
+  (begin
+    (let at (location (copy-map (json-object env))))
+    (let members (copy-map (map-get-or env "members" (json-null))))
+    (let member (map-has members name))
+    (let recursive (if member #t (string-equal name (atom (map-get-or env "name" (json-null))))))
+    (let table (copy-map (map-get-or env "module" (json-null))))
+    (let-ok allowed (lf-require (if recursive #t (if (map-has env "helper") #f (map-has table name)))
+      "StaticError" "unsupported expression or call in word induction" at))
+    (let-ok valid (if recursive (ok 0)
+      (word-arity table (items (map-get-or env "public" (json-null))) (string-concat name "") at)))
+    (let-ok values (args-of (copy-map (json-object env)) fuel d lower args))
+    (let row (field values 1))
+    (if recursive
+      (begin
+        (let first (items (list-get-or row 0 (json-null))))
+        (let delta (coeff (items (json-array first)) 5))
+        (let k (backward delta))
+        (let smaller (if (same-node (json-array first) (lin 0 delta))
+          (if (is-zero k) #f (i64-le (u32-to-i64 k) (u32-to-i64 lower))) #f))
+        (let-ok guard (lf-require smaller "StaticError"
+          "word induction requires a guarded recursive call on a smaller input" at))
+        (let unary (if member #f (if (lex-equal k 1) (lex-equal (list-len row) 1) #f)))
+        (let target (map-get-or members name (json-null)))
+        (let value (if unary (lin 4 0)
+          (json-array (list Json (json-string "earlier") target (json-array row)))))
+        (lf-value (field values 0) value at))
+      (begin
+        ;; A helper may recurse on itself but cannot cross back into callers.
+        (let helper (map-put (map-put env "members" (json-null)) "helper" (json-null)))
+        (let-ok base (reflect-function (copy-map (json-object helper)) (field values 0) d
+          (string-concat name "") #f))
+        (let-ok step (reflect-function helper (field base 0) d name #t))
+        (let value (json-array (list Json (json-string "apply") (field base 1) (field step 1) (json-array row))))
+        (lf-value (field step 0) value at)))))
+
+(def reflect () ((env (Map Json)) (fuel U32) (depth U32) (lower U32) (expr Json)) (Result (Pair U32 Json))
+  (begin
+    (let site (location (copy-map (json-object env))))
+    (let-ok left (lf-tick fuel depth site))
+    (let d (add depth 1))
+    (let leaf (json-as-string expr))
+    (let xs (items expr))
+    (let op (head (json-array xs)))
+    (if (field leaf 0)
+      (begin
+        (let name (field leaf 1))
+        (let n (parse-u32 (string-concat name "")))
+        (let params (copy-map (map-get-or env "params" (json-null))))
+        (if (field n 0) (ok (pair left (constant (field n 1))))
+        (if (map-has params name) (ok (pair left (map-get-or params name (json-null))))
+          (err (Pair U32 Json) (lf-fault "StaticError" "unsupported word" site)))))
+    (if (string-equal op "add")
+      (begin
+        (let-ok a (reflect (copy-map (json-object env)) left d lower (list-get-or xs 1 (json-null))))
+        (let-ok b (reflect env (field a 0) d lower (list-get-or xs 2 (json-null))))
+        (lf-value (field b 0) (sum (field a 1) (field b 1)) site))
+    (if (string-equal op "if")
+      (begin
+        (let-ok t (zero-test (copy-map (json-object env)) left d lower (list-get-or xs 1 (json-null))))
+        (choose env (field t 0) d lower (field t 1) (list-get-or xs 2 (json-null)) (list-get-or xs 3 (json-null))))
+      (call-word env left d lower op (tail (json-array xs))))))))
+
+(def reflect-function () ((env (Map Json)) (fuel U32) (depth U32) (name String) (step Bool))
+    (Result (Pair U32 Json))
+  (begin
+    (let table (copy-map (map-get-or env "module" (json-null))))
+    (let decl (items (map-get-or table name (json-null))))
+    (let params (list-fold (items (list-get-or decl 3 (json-null))) (map-empty Json)
+      (lambda ((scope (Map Json)) (param Json)) (Map Json)
+        (begin
+          (let i (map-len scope))
+          (let value (if (if step #f (is-zero i)) (constant 0) (lin i 0)))
+          (map-put scope (param-name param) value)))))
+    (let case (map-put (map-put env "name" (json-string name)) "params" (json-object params)))
+    (reflect case fuel depth (if step 1 0) (list-get-or decl 5 (json-null)))))

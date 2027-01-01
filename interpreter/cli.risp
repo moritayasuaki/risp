@@ -1,10 +1,11 @@
 ;; Source front end for an existing interpreter. Only the explicit
 ;; execution commands may run user code. Editor review is local by default.
 (import "../bootstrap/reader.risp" lex-equal)
-(import "../stdlib/cmtt/syntax.risp" render copy-map)
+(import "../stdlib/cmtt/syntax.risp" render copy-map items)
 (import "../stdlib/cmtt/diagnostics.risp" number issue-text)
 (import "../compiler/compile.risp" (main as compile-main))
-(import "../stdlib/cmtt/source.risp" load-source named-report prepare-input analyze-input)
+(import "../stdlib/cmtt/restricted.risp" analyze-restricted)
+(import "../stdlib/cmtt/source.risp" load-source named-report prepare-input analyze-input has-import)
 (import "../stdlib/cmtt/link.risp" raw-forms render-forms)
 (import "commands.risp" runtime-command execute residual session metadata)
 (import "editor/review.risp" editor-review editor-present)
@@ -23,8 +24,8 @@
     "  run|trace|effects|emit|emit-script FILE [ARGS...]"
     "  metadata|flow-graphs|certificate|control-certificate FILE"
     "  prove [--json] FILE CONTRACT"
-    "  restricted FILE [GRANTS...] -- [ARGS...] (closed subset only)"
-    "Use - for stdin. --in-process selects the closed subset for review commands.") "\n"))
+    "  restricted FILE [GRANTS...] -- [ARGS...] (embedded imports only)"
+    "Use - for stdin. --in-process selects the restricted checker for review commands.") "\n"))
 
 (def skip () ((args (List String)) (count U32)) (List String)
   (begin
@@ -61,7 +62,9 @@
       (begin
         (let-ok text (residual file source (json-object data)))
         (if (string-equal op "raw")
-          (begin (let-ok forms (raw-forms text)) (display (render-forms forms)))
+          (if (if (map-has data "checker") (has-import (items (map-get-or data "forms" (json-null)))) #f)
+            (err U32 "raw output needs linked definitions; use residual to retain embedded imports")
+            (begin (let-ok forms (raw-forms text)) (display (render-forms forms))))
         (if (string-equal op "residual") (display text)
           (begin
             (let ready (map-put (map-put (map-empty Json) "status" (json-string "Ready")) "public" names))
@@ -86,7 +89,7 @@
         (err U32 (issue-text (json-object result)))))))
 
 (def review-command () ((op String)) Bool
-  (list-fold (list String "check" "prepare" "describe" "origins" "residual" "stages" "editor")
+  (list-fold (list String "analyze" "check" "prepare" "describe" "origins" "residual" "stages" "editor")
     #f (lambda ((found Bool) (name String)) Bool (if found #t (string-equal op name)))))
 
 (def prepare () ((op String) (file String) (args (List String)) (json Bool)
@@ -99,7 +102,7 @@
       (if (string-equal op "metadata") (metadata file source)
       (if (string-equal op "analyze")
         (begin
-          (let-ok names (analyze-input file source))
+          (let-ok names (if local (analyze-restricted source) (analyze-input file source)))
           (display (string-concat "Analyzed " (render (json-array names)))))
         (begin
           (let restricted (if (string-equal op "restricted") #t local))
@@ -171,8 +174,8 @@
     (if (string-equal op "compile") (compile (skip args 1) limit)
       (begin
         (let known (if (review-command (string-concat op "")) #t
-          (if (string-equal op "analyze") #t (if (string-equal op "metadata") #t
-          (if (string-equal op "repl") #t (runtime-command (string-concat op "")))))))
+          (if (string-equal op "metadata") #t
+          (if (string-equal op "repl") #t (runtime-command (string-concat op ""))))))
         (let raw (if (string-equal op "residual") (string-equal (list-get-or args 1 "") "--raw") #f))
         (let linked (if (string-equal op "editor") (string-equal (list-get-or args 1 "") "--linked") #f))
         (let-ok budget (from-checked (parse-u32 (if (string-equal limit "") "1000000" limit)) "invalid budget"))
