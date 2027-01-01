@@ -1,358 +1,91 @@
-;; A closed, first-order fragment of ordinary Risp. No execution, imports
-;; or fallback. A successful signature pass makes mutual calls possible.
-(import "../../bootstrap/reader.risp" lex-equal lex-sub lex-identifier)
-(import "syntax.risp" atom items head tail copy-map)
+;; Whole-module checking, in the same order as the kernel. Discover the
+;; complete signature environment first, then check every function body
+;; and its flow graph. Never import implementation code from the subject.
+(import "syntax.risp" atom items tail copy-map)
 (import "locations.risp" child)
-(import "diagnostics.risp" first-error front problem start-of)
+(import "diagnostics.risp" first-error front)
+(import "local-types.risp" binder is invalid locals bound-env equal-type)
+(import "local-scope.risp" collect-scope)
+(import "local-imports.risp" standard-scope)
+(import "local-decls.risp" signature-issue)
+(import "local-control.risp" require-tail)
+(import "local-expr.risp" infer)
+(import "local-flow.risp" check-flow)
 (export local-core)
 
-;; Keep in sync with kernel/src/check.rs reserved(), script::arity and
-;; HostEffect::from_name. Primitive names cannot be rebound even when
-;; this fragment has no rule for calling the primitive.
-(def binder () ((name String)) Bool
-  (if (lex-identifier (string-concat name ""))
-    (begin
-      (let key (string-join (list String " " name " ") ""))
-      (let reserved (string-join (list String
-        " Unit Bool U32 I64 F64 Date Symbol Bytes Json String Datum List Map for-each Result"
-        "result-ok result-err match-result let-ok from-checked from-tagged Pair Fn Cont cont resume"
-        "handle perform Copy def view ref ref-mut mut shared unique via project field share reborrow"
-        "unit symbol quote pair cons bool->datum symbol->datum u32->datum add is-zero symbol-equal"
-        "if begin inst fn-val invoke lambda load match-datum match-ref nil bool num sym let let-mut"
-        "borrow assign-root replace-place write-ref touch drop"
-        "list map-empty list-len list-push list-get-or list-filter list-map list-fold list-sort list-sort-by"
-        "map-len map-keys map-has map-put map-get-or path-join path-name path-parent"
-        "string-trim string-tail string-equal string-contains string-concat string-split string-join"
-        "format-u32 parse-u32 format-i64 parse-i64 i64-neg i64-add i64-sub i64-mul i64-div i64-rem"
-        "i64-checked-add i64-checked-sub i64-checked-mul i64-equal i64-lt i64-le i64-gt i64-ge"
-        "format-f64 parse-f64 f64-neg f64-add f64-sub f64-mul f64-div f64-is-finite f64-is-nan"
-        "f64-equal f64-lt f64-le f64-gt f64-ge i64-to-f64 f64-to-i64 i64-to-u32 u32-to-i64"
-        "date-add-days date-day date-days-between date-equal date-format date-ge date-gt date-le"
-        "date-lt date-month date-parse date-weekday date-year"
-        "json-get json-kind json-null json-number json-object json-parse json-string json-stringify"
-        "json-array json-bool json-as-array json-as-bool json-as-number json-as-object json-as-string"
-        "csv-parse csv-stringify bytes-at bytes-concat bytes-from-hex bytes-from-list bytes-from-utf8"
-        "bytes-len bytes-slice bytes-to-hex bytes-to-list bytes-to-utf8"
-        "regex-test regex-find regex-find-all regex-replace regex-split"
-        "http-body http-headers http-status http-curl-args http-decode-fields http-decode-response"
-        "sqlite-decode-response sqlite-driver-args ") " "))
-      (let host (string-join (list String
-        " print eprint read-line next-line read-file write-file signal-pending list-dir env-get"
-        "run-process http-transport sqlite-transport copy-file rename-path remove-file make-dir"
-        "remove-dir glob read-file-bytes write-file-bytes read-stdin-bytes write-stdout-bytes"
-        "write-stderr-bytes run-pipeline pipeline-bytes file-info unix-time sleep-ms append-file"
-        "temp-file run-process-with path-within replace-copy csv-each json-array-each ndjson-each ") " "))
-      (if (string-contains reserved key) #f
-        (if (string-contains host key) #f
-          (begin
-            (let parts (string-split key " try-"))
-            (if (string-equal (list-get-or parts 0 "") "")
-              (if (string-contains host (string-concat " " (list-get-or parts 1 ""))) #f #t) #t)))))
-    #f))
-
-(def scalar () ((name String)) Bool
-  (if (string-equal name "U32") #t (if (string-equal name "Bool") #t
-    (if (string-equal name "Unit") #t (if (string-equal name "Symbol") #t (string-equal name "Datum"))))))
-
-(def word () ((name String)) Bool
+(def check-body () ((globals (Map Json)) (defs (Map Json)) (row (List Json)) (loc (List Json))) Json
   (begin
-    (let parsed (parse-u32 (string-concat name "")))
-    (if (string-contains name "+") #f (field parsed 0))))
-
-(def datum () ((term Json)) Bool
-  (if (string-equal (json-kind term) "array")
-    (list-fold (items term) #t (lambda ((valid Bool) (part Json)) Bool (if valid (datum part) #f)))
-    (begin
-      (let name (atom term))
-      (if (string-equal name "#t") #t (if (string-equal name "#f") #t
-        (if (word (string-concat name "")) #t (lex-identifier name)))))))
-
-(def at () ((row (List Json)) (i U32)) String
-  (atom (list-get-or row i (json-null))))
-
-(def unsupported () ((what String) (span Json)) Json
-  (front (string-concat "unsupported in restricted ordinary code: " what) span))
-
-(def mismatch () ((wanted String) (actual String) (span Json)) Json
-  (if (if (string-equal wanted "") #t (string-equal wanted actual)) (json-null)
-    (problem "StaticError" (string-join (list String "expected " wanted ", got " actual) "") (start-of span))))
-
-;; Datum is the sole non-Copy type here. Retain the first two uses on
-;; a path, so rejection can blame the second move. Loops, mutations and
-;; borrows are outside this fragment. The arms of if are exclusive.
-(def combine () ((before (List Json)) (after (List Json))) (List Json)
-  (list-fold after before (lambda ((seen (List Json)) (site Json)) (List Json)
-    (if (lex-equal (list-len seen) 2) seen (list-push seen site)))))
-
-;; A shadowing let initializer still sees the outer binding. A nested
-;; block cannot extend the surrounding scope.
-(def block-uses () ((name String) (xs (List Json)) (first U32) (loc (List Json))) (List Json)
-  (begin
-    (let last (list-len xs))
-    (let-mut i 0)
-    (let-mut seen (list Json))
-    (let-mut visible #t)
-    (for-each part xs
+    (let scope (locals (bound-env globals (list-get-or row 2 (json-null))) (list-get-or row 3 (json-null))))
+    (let typed (infer scope (list-get-or row 5 (json-null)) (child (json-array loc) 5) "5" (map-empty Json)))
+    (let facts (field typed 1))
+    (let issue (map-get-or facts "!" (json-null)))
+    (let result (equal-type (field typed 0) (list-get-or row 4 (json-null)) (child (json-array loc) 5)))
+    (let types (first-error issue result))
+    (if (string-equal (json-kind types) "null")
       (begin
-        (drop (if (if visible (i64-ge (u32-to-i64 i) (u32-to-i64 first)) #f)
+        (let control (require-tail (list-get-or row 3 (json-null)) (list-get-or row 5 (json-null))
+            (child (json-array loc) 5)))
+        (if (string-equal (json-kind control) "null") (check-flow (json-array row) (json-array loc) facts
+            defs) control))
+      types)))
+
+(def local-core () ((forms (List Json)) (sites (List Json))) Json
+  (begin
+    (let deps (standard-scope (items (json-array forms)) (items (json-array sites))))
+    (let-mut defs (field deps 0))
+    (let-mut issue (field deps 1))
+    (let-mut declared (map-empty Bool))
+    (let-mut exports (map-empty Json))
+    (let-mut i 0)
+    (for-each form (items (json-array forms))
+      (begin
+        (let row (items form))
+        (let loc (items (list-get-or sites i (json-null))))
+        (drop (if (is (list-get-or row 0 (json-null)) "export")
           (begin
-            (let site (child (json-array loc) i))
-            (let next (if (lex-equal (add i 1) last)
-              (uses (string-concat name "") part site)
+            (let-mut j 1)
+            (for-each entry (tail (json-array row))
               (begin
-                (let stmt (items part))
-                (let n (list-len stmt))
-                (let j (if (is-zero n) 0 (lex-sub n 1)))
-                (let init (list-get-or stmt j (json-null)))
-                (let binding (string-equal (atom (list-get-or stmt 0 (json-null))) "let"))
-                (assign-root visible (if binding (if (string-equal (at stmt 1) name) #f #t) #t))
-                (uses (string-concat name "") init (child site j)))))
-            (assign-root seen (combine seen next))
+                (let name (atom entry))
+                (let here (if (map-has exports name) (front "duplicate export" (child (json-array loc) j))
+                  (invalid (binder (string-concat name "")) "expected nonreserved binding name"
+                    (child (json-array loc) j))))
+                (assign-root issue (first-error issue here))
+                (assign-root exports (map-put exports name (child (json-array loc) j)))
+                (assign-root j (add j 1))
+                (unit)))
             (unit))
-          (unit)))
+        (if (is (list-get-or row 0 (json-null)) "import") (unit)
+          (begin
+            (let key (atom (list-get-or row 1 (json-null))))
+            (let why (if (map-has defs key)
+              (front (if (map-has declared key) "duplicate global" "ambiguous import") (json-array loc))
+              (signature-issue (json-array row) (json-array loc))))
+            (assign-root issue (first-error issue why))
+            (assign-root declared (map-put declared (string-concat key "") #t))
+            (assign-root defs (map-put defs key (json-array row)))
+            (unit)))))
         (assign-root i (add i 1))
         (unit)))
-    seen))
-
-(def uses () ((name String) (expr Json) (span Json)) (List Json)
-  (if (string-equal (json-kind expr) "string")
-    (if (string-equal (atom expr) name) (list Json span) (list Json))
-    (begin
-      (let row (items expr))
-      (let loc (items span))
-      (let op (atom (list-get-or row 0 (json-null))))
-      (if (if (string-equal op "quote") #t (string-equal op "symbol")) (list Json)
-      (if (string-equal op "begin") (block-uses name row 1 loc)
-      (if (string-equal op "if")
+    (for-each key (map-keys exports)
+      (if (map-has declared key) (unit)
         (begin
-          (let a (uses (string-concat name "") (list-get-or row 2 (json-null)) (child (json-array loc) 2)))
-          (let b (uses (string-concat name "") (list-get-or row 3 (json-null)) (child (json-array loc) 3)))
-          (let test (uses name (list-get-or row 1 (json-null)) (child (json-array loc) 1)))
-          ;; Visit the left arm first if it already demonstrates a move.
-          (let prefer-left (if (i64-ge (u32-to-i64 (add (list-len test) (list-len a))) +2) #t
-            (i64-ge (u32-to-i64 (list-len a)) (u32-to-i64 (list-len b)))))
-          (combine test (if prefer-left a b)))
-        (begin
-          (let-mut seen (list Json))
-          (let-mut i 1)
-          (for-each arg (tail (json-array row))
-            (begin
-              (let next (uses (string-concat name "") arg (child (json-array loc) i)))
-              (assign-root seen (combine seen next))
-              (assign-root i (add i 1))
-              (unit)))
-          seen)))))))
-
-(def ownership () ((seen (List Json))) Json
-  (if (lex-equal (list-len seen) 2)
-    (problem "StaticError" "access to a possibly moved place" (start-of (list-get-or seen 1 (json-null))))
-    (json-null)))
-
-;; A call signature is [result, input ...]. The @ prefix distinguishes
-;; direct calls from local bindings even if the same name is in scope.
-(def primitive () ((op String)) (List Json)
-  (if (string-equal op "unit") (list Json (json-string "Unit"))
-  (if (string-equal op "is-zero") (list Json (json-string "Bool") (json-string "U32"))
-  (if (string-equal op "add") (list Json (json-string "U32") (json-string "U32") (json-string "U32"))
-  (if (string-equal op "symbol-equal") (list Json (json-string "Bool") (json-string "Symbol") (json-string "Symbol"))
-  (if (string-equal op "cons") (list Json (json-string "Datum") (json-string "Datum") (json-string "Datum"))
-  (if (string-equal op "u32->datum") (list Json (json-string "Datum") (json-string "U32"))
-  (if (string-equal op "symbol->datum") (list Json (json-string "Datum") (json-string "Symbol"))
-  (if (string-equal op "bool->datum") (list Json (json-string "Datum") (json-string "Bool"))
-    (list Json))))))))))
-
-(def call () ((env (Map Json)) (op String) (args (List Json)) (loc (List Json))) (Pair String Json)
-  (begin
-    (let key (string-concat "@" (string-concat op "")))
-    (let direct (map-has env key))
-    (let sig (if direct (items (map-get-or env key (json-null))) (primitive (string-concat op ""))))
-    (let n (list-len sig))
-    (if (is-zero n)
-      (pair "" (if (binder (string-concat op ""))
-        (front (string-concat "unknown function " op) (child (json-array loc) 0))
-        (unsupported (string-concat "operation " op) (json-array loc))))
+          (assign-root issue (first-error issue (front "undefined export" (map-get-or exports key (json-null)))))
+          (unit))))
+    (drop (if (string-equal (json-kind issue) "null")
       (begin
-        (let-mut issue (if (lex-equal n (add 1 (list-len args))) (json-null)
-          (if direct (problem "StaticError" "wrong call arity" (start-of (child (json-array loc) 0)))
-            (front "malformed primitive" (json-array loc)))))
-        (let-mut i 1)
-        (for-each arg args
-          (begin
-            (let found (infer (copy-map (json-object env)) arg (child (json-array loc) i)
-              (atom (list-get-or sig i (json-null)))))
-            (assign-root issue (first-error issue (field found 1)))
-            (assign-root i (add i 1))
-            (unit)))
-        (pair (at sig 0) issue)))))
-
-(def branch () ((env (Map Json)) (row (List Json)) (loc (List Json))) (Pair String Json)
-  (if (lex-equal (list-len row) 4)
-    (begin
-      (let test (infer (copy-map (json-object env)) (list-get-or row 1 (json-null)) (child (json-array loc) 1) "Bool"))
-      (let yes (infer (copy-map (json-object env)) (list-get-or row 2 (json-null)) (child (json-array loc) 2) ""))
-      (let no (infer env (list-get-or row 3 (json-null)) (child (json-array loc) 3) ""))
-      (let issue (first-error (field test 1) (first-error (field yes 1) (field no 1))))
-      (let same (mismatch (string-concat (field yes 0) "") (field no 0) (json-array loc)))
-      (pair (field yes 0) (first-error issue same)))
-    (pair "" (front "expected test and two branches" (json-array loc)))))
-
-(def block () ((env (Map Json)) (row (List Json)) (loc (List Json))) (Pair String Json)
-  (if (lex-equal (list-len row) 1) (pair "" (front "empty begin" (json-array loc)))
-    (begin
-      (let last (lex-sub (list-len row) 1))
-      (let-mut scope env)
-      (let-mut ownership-error (json-null))
-      (let-mut i 1)
-      (let-mut issue (json-null))
-      (for-each part (tail (json-array row))
-        (begin
-          (drop (if (lex-equal i last) (unit)
-            (begin
-              (let site (items (child (json-array loc) i)))
-              (let stmt (items part))
-              (let n (list-len stmt))
-              (let op (atom (list-get-or stmt 0 (json-null))))
-              (let binding (string-equal op "let"))
-              (let valid (if binding (if (lex-equal n 3) #t (lex-equal n 4))
-                (if (string-equal op "drop") (lex-equal n 2) #f)))
-              (if valid
-                (begin
-                  (let name (atom (list-get-or stmt 1 (json-null))))
-                  (let ty (if (lex-equal n 4) (atom (list-get-or stmt 2 (json-null))) ""))
-                  (let syntax (if (if binding (binder (string-concat name "")) #t)
-                    (if (if (lex-equal n 4) (scalar (string-concat ty "")) #t) (json-null)
-                      (unsupported "let annotation" (child (json-array site) 2)))
-                    (front "expected nonreserved binding name" (child (json-array site) 1))))
-                  (let j (lex-sub n 1))
-                  (let init (infer (copy-map (json-object scope)) (list-get-or stmt j (json-null))
-                    (child (json-array site) j) ty))
-                  (assign-root issue (first-error issue (first-error syntax (field init 1))))
-                  (if binding
-                    (begin
-                      (let moved (if (string-equal (field init 0) "Datum")
-                        (ownership (block-uses (string-concat name "") (items (json-array row)) (add i 1)
-                          (items (json-array loc)))) (json-null)))
-                      (assign-root ownership-error (first-error ownership-error moved))
-                      (assign-root scope (map-put scope name (json-string (field init 0))))
-                      (unit))
-                    (unit)))
-                (begin
-                  (assign-root issue (first-error issue (unsupported "statement" (json-array site))))
-                  (unit))))))
-          (assign-root i (add i 1))
-          (unit)))
-      (let result (infer scope (list-get-or row last (json-null)) (child (json-array loc) last) ""))
-      (pair (field result 0) (first-error (first-error issue (field result 1)) ownership-error)))))
-
-(def expression () ((env (Map Json)) (term Json) (loc (List Json))) (Pair String Json)
-  (if (string-equal (json-kind term) "string")
-    (begin
-      (let name (atom term))
-      (if (if (string-equal name "#t") #t (string-equal name "#f")) (pair "Bool" (json-null))
-      (if (word (string-concat name "")) (pair "U32" (json-null))
-      (if (if (lex-identifier (string-concat name "")) (map-has env name) #f)
-        (pair (atom (map-get-or env name (json-null))) (json-null))
-        (pair "" (front (string-concat "unknown owner " name) (json-array loc)))))))
-    (begin
-      (let row (items term))
-      (let op (atom (list-get-or row 0 (json-null))))
-      (if (string-equal op "begin") (block env row loc)
-      (if (string-equal op "if") (branch env row loc)
-      (if (string-equal op "quote")
-        (pair "Datum" (if (if (lex-equal (list-len row) 2) (datum (list-get-or row 1 (json-null))) #f)
-          (json-null) (front "invalid Datum quotation" (json-array loc))))
-      (if (string-equal op "symbol")
-        (pair "Symbol" (if (if (lex-equal (list-len row) 2) (lex-identifier (at row 1)) #f)
-          (json-null) (front "expected literal symbol" (json-array loc))))
-        (call env op (tail (json-array row)) loc))))))))
-
-(def infer () ((scope (Map Json)) (term Json) (span Json) (wanted String)) (Pair String Json)
-  (begin
-    (let loc (items span))
-    (let result (expression scope term (items (json-array loc))))
-    (let types (mismatch wanted (string-concat (field result 0) "") (json-array loc)))
-    (pair (field result 0) (first-error (field result 1) types))))
-
-(def signature () ((xs (List Json)) (loc (List Json))) (Pair Json Json)
-  (begin
-    (let form (if (lex-equal (list-len xs) 6) (string-equal (atom (list-get-or xs 0 (json-null))) "def") #f))
-    (let gs (json-as-array (list-get-or xs 2 (json-null))))
-    (let mono (if (field gs 0) (is-zero (list-len (field gs 1))) #f))
-    (let params (json-as-array (list-get-or xs 3 (json-null))))
-    (let name (atom (list-get-or xs 1 (json-null))))
-    (let result (list-get-or xs 4 (json-null)))
-    (if (if form (if mono (field params 0) #f) #f)
-      (begin
-        (let-mut sig (list Json result))
-        (let-mut seen (map-empty Bool))
-        (let-mut issue (if (binder name)
-          (if (scalar (atom (list-get-or xs 4 (json-null)))) (json-null)
-            (unsupported "result type" (child (json-array loc) 4)))
-          (front "expected nonreserved binding name" (child (json-array loc) 1))))
-        (let sites (items (child (json-array loc) 3)))
-        (for-each param (field params 1)
-          (begin
-            (let fields (items param))
-            (let id (atom (list-get-or fields 0 (json-null))))
-            (let pos (items (child (json-array sites) (lex-sub (list-len sig) 1))))
-            (let err (if (lex-equal (list-len fields) 2)
-              (if (binder (string-concat id ""))
-                (if (map-has seen id)
-                  (front "duplicate formal" (json-array pos))
-                  (if (scalar (atom (list-get-or fields 1 (json-null)))) (json-null)
-                    (unsupported "parameter type" (child (json-array pos) 1))))
-                (front "expected nonreserved binding name" (child (json-array pos) 0)))
-              (unsupported "expected an immutable owned parameter" (json-array pos))))
-            (assign-root issue (first-error issue err))
-            (assign-root seen (map-put seen id #t))
-            (assign-root sig (list-push sig (list-get-or fields 1 (json-null))))
-            (unit)))
-        (pair (json-array sig) issue))
-      (pair (json-null) (unsupported "expected a monomorphic def" (json-array loc))))))
-
-(def body () ((globals (Map Json)) (xs (List Json)) (loc (List Json))) Json
-  (begin
-    (let-mut scope globals)
-    (let-mut issue (json-null))
-    (for-each param (items (list-get-or xs 3 (json-null)))
-      (begin
-        (let fields (items param))
-        (let name (atom (list-get-or fields 0 (json-null))))
-        (let ty (atom (list-get-or fields 1 (json-null))))
-        (let moved (if (string-equal ty "Datum")
-          (ownership (uses (string-concat name "") (list-get-or xs 5 (json-null)) (child (json-array loc) 5)))
-          (json-null)))
-        (assign-root issue (first-error issue moved))
-        (assign-root scope (map-put scope name (json-string ty)))
-        (unit)))
-    (let result (infer scope (list-get-or xs 5 (json-null)) (child (json-array loc) 5)
-      (atom (list-get-or xs 4 (json-null)))))
-    (first-error (field result 1) issue)))
-
-(def local-core () ((defs (List Json)) (spans (List Json))) Json
-  (begin
-    (let-mut globals (map-empty Json))
-    (let-mut issue (json-null))
-    (let-mut i 0)
-    (for-each decl (items (json-array defs))
-      (begin
-        (let site (list-get-or spans i (json-null)))
-        (let xs (items decl))
-        (let key (string-concat "@" (atom (list-get-or xs 1 (json-null)))))
-        (let checked (signature xs (items (list-get-or spans i (json-null)))))
-        (let error (if (map-has globals key) (front "duplicate global" site) (field checked 1)))
-        (assign-root issue (first-error issue error))
-        (assign-root globals (map-put globals key (field checked 0)))
-        (assign-root i (add i 1))
-        (unit)))
-    (if (string-equal (json-kind issue) "null")
-      (begin
+        (let globals (collect-scope (copy-map (json-object defs))))
         (assign-root i 0)
-        (for-each decl defs
+        (for-each form forms
           (begin
-            (let next (body (copy-map (json-object globals)) (items decl) (items (list-get-or spans i (json-null)))))
-            (assign-root issue (first-error issue next))
+            (let row (items form))
+            (drop (if (is (list-get-or row 0 (json-null)) "def")
+              (begin
+                (let body (check-body (copy-map (json-object globals)) (copy-map (json-object defs)) row
+                    (items (list-get-or sites i (json-null)))))
+                (assign-root issue (first-error issue body))
+                (unit)) (unit)))
             (assign-root i (add i 1))
             (unit)))
-        issue)
-      issue)))
+        (unit)) (unit)))
+    issue))

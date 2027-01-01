@@ -57,17 +57,22 @@
       "(def f () ((d Datum)) Datum (begin (drop d) (let d d) d))"
       "(def f () ((d Datum)) Datum (if (begin (drop d) #t) d (quote ())))"))))
 
-(def test-fail-closed () () (Result Unit)
-  (cases "FrontError" (list String
-    "(def try-run-process () () U32 0)"
-    "(def f () ((json-number U32)) U32 json-number)"
-    "(def f () () U32 (begin (let try-csv-each 42) 0))"
-    "(def f () () Unit (if #t (unit) (print 0)))"
-    "(def f () () U32 +1)"
+(def test-reserved-and-ill-typed () () (Result Unit)
+  (begin
+    (let-ok names (cases "FrontError" (list String
+      "(def try-run-process () () U32 0)"
+      "(def f () ((json-number U32)) U32 json-number)"
+      "(def f () () U32 (begin (let try-csv-each 42) 0))"
+      "(view x () () U32 0)")))
+    (cases "StaticError" (list String
+      "(def f () () Unit (if #t (unit) (print 0)))"
+      "(def f () () U32 +1)"))))
+
+(def test-generic-and-mutable () () (Result Unit)
+  (cases "ok" (list String
     "(def f ((A)) ((x A)) A x)"
     "(def f () ((mut x U32)) U32 x)"
     "(def f () () U32 (begin (let-mut x 1) x))"
-    "(view x () () U32 0)"
     "(def f () () String \"x\")")))
 
 (def test-earliest-move-location () () (Result Unit)

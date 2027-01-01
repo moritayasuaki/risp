@@ -94,7 +94,7 @@
     (let-ok invalid (reject (string-concat (envelope)
       "(lf (theorem wrong (Returns (core inc) 41 41) (by-run inc 41 4)))") "check" 100 "StaticError" "proof"))
     (let-ok import (reject "(import \"hidden.risp\" f)" "modules" 100 "FrontError" "check"))
-    (let-ok host (reject "(def x () () Unit (print 42))" "check" 100 "FrontError" "check"))
+    (let-ok host (reject "(def x () () Unit (print 42))" "check" 100 "StaticError" "check"))
     (let-ok cursor (reject (draft) "definition" 100 "InterfaceError" "editor"))
     (reject (draft) "run" 100 "InterfaceError" "editor")))
 

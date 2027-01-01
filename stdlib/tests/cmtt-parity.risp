@@ -1,0 +1,74 @@
+;; Host-side differential tests. Only this harness starts the existing
+;; binary. The checker under test takes the source string alone.
+(import "../cmtt.risp" cmtt-check-restricted)
+(import "../cmtt/binary.risp" risp-path)
+(import "../cmtt/syntax.risp" copy-map same-node)
+(import "std/test" expect)
+
+(def agreement () ((source String)) (Result Unit)
+  (begin
+    (let argv (list String (risp-path) "check" "--json" "-"))
+    (let-ok child (try-pipeline-bytes (list (List String) argv) (bytes-from-utf8 (string-concat source ""))))
+    (let-ok text (bytes-to-utf8 (field child 1)))
+    (let-ok verdict (json-parse text))
+    (let native (copy-map verdict))
+    (let local (copy-map (cmtt-check-restricted (string-concat source ""))))
+    (let detail (string-join (list String source (json-stringify (json-object native))
+      (json-stringify (json-object local))) "\n"))
+    (let matches (list-fold (list String "ok" "class" "offset") #t
+      (lambda ((same Bool) (key String)) Bool
+        (if same
+          (same-node (map-get-or native (string-concat key "") (json-null))
+            (map-get-or local key (json-null))) #f))))
+    (expect matches detail)))
+
+(def compare-all () ((cases (List String))) (Result Unit)
+  (list-fold cases (ok (unit)) (lambda ((prior (Result Unit)) (source String)) (Result Unit)
+    (begin (let-ok valid prior) (agreement source)))))
+
+(def test-types-and-moves () () (Result Unit)
+  (compare-all (list String
+    "(def id ((A Copy)) ((x A)) A x) (def f () () String ((inst id String) \"oops\"))"
+    "(def id ((A Copy)) ((x A)) A x) (def f () () U32 ((inst id U32) 42))"
+    "(def id ((A Copy)) ((x A)) A x) (def f () () U32 (invoke (fn-val id U32) 42))"
+    "(def f () ((d Datum)) Datum (match-datum d (nil (quote ())) (bool (b) (bool->datum b)) (num (n) (u32->datum n)) (sym (s) (symbol->datum s)) (cons (a b) (cons a b))))"
+    "(def f () ((y (Result String))) (Result String) (begin (let-ok x y) (ok x)))"
+    "(def f () ((y (Result String))) String (begin (let-ok x y) x))"
+    "(def f () ((y (Result String))) U32 (match-result y (ok x 1) (err e 2)))"
+    "(def f () ((x U32)) U32 (invoke (lambda ((y U32)) U32 (add x y)) 21))"
+    "(def f () ((x U32)) U32 (invoke (lambda ((y U32)) U32 (add x y)) #t))"
+    "(def f () ((d Datum)) Datum (cons d d))"
+    "(def f () ((mut d U32)) U32 (begin (borrow x shared d) (assign-root d 3) (load x)))")))
+
+(def test-host-and-imports () () (Result Unit)
+  (compare-all (list String
+    "(def f () () Unit (print \"safe\"))"
+    "(def f () () Unit (print 42))"
+    "(def f () () (Result String) (try-read-file \"secret.txt\"))"
+    "(import \"std/test\" expect) (def f () () (Result Unit) (expect #t \"ok\"))"
+    "(import \"std/core\" (singleton-symbol as make)) (def f () () Datum (make (symbol hey)))"
+    "(import \"std/core\" (singleton-symbol as make)) (def f () () Datum (make #f))"
+    "(import \"std/core\") (def f () () Datum (singleton-symbol (symbol hey)))")))
+
+(def test-handlers-and-calls () () (Result Unit)
+  (compare-all (list String
+    "(def f ((A)) ((x A)) A x) (def test () () U32 (f 0))"
+    "(def f () () U32 1) (def test () () U32 ((inst f U32)))"
+    "(def f () () U32 (missing 1))"
+    "(def f () () U32 (resume x 1))"
+    "(def f () ((x U32)) U32 (resume x 1))"
+    "(def f () () U32 (resume 1 1))"
+    "(def f () ((g (Fn ((Cont U32 U32)) U32))) U32 (invoke g missing))"
+    "(effect E (op ((Fn ((Cont U32 U32)) U32)) U32))"
+    "(effect E (op () (Cont U32 U32)))"
+    "(effect E (op () (Fn ((Cont U32 U32)) U32)))"
+    "(def relay () ((k (Cont U32 U32))) U32 (resume k 1)) (effect E (op () U32)) (def f () () Bool (handle (is-zero (perform E.op)) (E.op (k) (relay k))))"
+    "(def relay () ((k (Cont U32 Bool))) Bool (resume k 1)) (effect E (op () U32)) (def f () () Bool (handle (is-zero (perform E.op)) (E.op (k) (relay k))))"
+    "(def f () ((shared x U32)) U32 0) (def run () ((a U32) (shared r U32)) U32 (f missing))")))
+
+(def test-view-roots () () (Result Unit)
+  (compare-all (list String
+    "(view v (a) ((r (ref a U32))) (ref a U32) (project x))"
+    "(view v (a) ((r (ref a U32))) (ref a U32) (let x U32 0 (project x)))"
+    "(view v (a) ((r (ref a U32))) (ref a U32) (let r U32 0 (project r)))"
+    "(view v (a) ((r (ref a U32))) (ref a U32) (project r))")))

@@ -1,0 +1,130 @@
+;; Independently test the reflection boundary on well-typed definitions.
+;; This file also runs with no grants under the restricted host.
+(import "../cmtt/local-lf.risp" local-lf)
+(import "../cmtt/reader.risp" core-read core-read-spans)
+(import "../cmtt/syntax.risp" atom items copy-map)
+(import "std/test" expect)
+(export main test-proof-preflight test-word-eligibility test-guarded-induction test-mutual-induction
+  test-file-writer test-indexed-writers)
+
+(def verify () ((module String) (proof String) (message String)) (Result Unit)
+  (begin
+    (let-ok defs (core-read module))
+    (let names (list-map (items (json-array defs)) (lambda ((row Json)) Json
+      (list-get-or (items row) 1 (json-null)))))
+    (let-ok parsed (core-read-spans proof))
+    (let issue (local-lf defs names (field parsed 0) (field parsed 1)))
+    (if (string-equal message "")
+      (expect (string-equal (json-kind issue) "null") (json-stringify issue))
+      (begin
+        (let info (copy-map issue))
+        (expect (string-contains (atom (map-get-or info "message" (json-null))) (string-concat message ""))
+          (string-join (list String "expected" message "got" (json-stringify (json-object info))) " "))))))
+
+(def test-proof-preflight () () (Result Unit)
+  (begin
+    (let-ok later (verify "" "(lf (theorem a Word (lam x x))) (lf (theorem b Word missing))" "unresolved LF term"))
+    (let-ok body (verify "" "(lf (theorem a Word (lam x missing)))" "unresolved LF term"))
+    (let-ok arity (verify "" "(lf (theorem bad WriteExpr (str x)))" "malformed LF term"))
+    (let-ok dependent (verify "" (string-concat
+      "(lf (family Seen (Pi (x WriteExpr) type)) (rule seen (Pi (n Word) (Seen (cat (str \"x\") (arg n))))) "
+      "(theorem t (Seen (cat (str \"x\") (arg 3))) (app seen 03)))") ""))
+    (verify "" "(lf (rule lie (Pi (w WriteTarget) (WritesFile w (arg 0) (arg 1)))))" "user family")))
+
+(def test-word-eligibility () () (Result Unit)
+  (begin
+    (let-ok mutable (verify "(def f () ((mut x U32)) U32 (add x 1))"
+      "(lf (theorem a (WordAffine (core f) 1 1) (by-affine f)))" ""))
+    (let-ok indirect (verify (string-concat
+      "(def f () ((x U32)) U32 (if #t x (g x))) "
+      "(def g () ((x U32)) U32 (begin (eprint \"hidden\") x))")
+      "(lf (theorem a WordFn (core f)))" "free of host effects"))
+    (let-ok multi (verify "(def f () ((x U32) (y U32)) U32 x)"
+      "(lf (theorem a (Returns (core f) 0 0) (by-run f 0 2)))" "unary"))
+    (verify "(def f () ((shared x U32)) U32 0)" "(lf (theorem a WordFn (core f)))" "owned U32")))
+
+(def claim () () String
+  "(lf (theorem same (WordEquivalent (core f) (core g)) (app (app (word-induction f g) (by-word-base f g)) (by-word-step f g))))")
+
+(def fib () ((update String)) String
+  (string-join (list String
+    "(def f () ((n U32) (a U32) (b U32)) U32 (if (is-zero n) a (f (add n 4294967295) b (add a b))))"
+    "(def g () ((x U32) (y U32) (z U32)) U32 (if (is-zero x) y (g (add 4294967295 x)" update ")))") " "))
+
+(def test-guarded-induction () () (Result Unit)
+  (begin
+    (let-ok good (verify (fib "z (add z y)") (claim) ""))
+    (let-ok state (verify (fib "z (add z z)") (claim) "WordStep mismatch"))
+    (let-ok unguarded (verify (fib "z (g x y z)") (claim) "smaller input"))
+    (let-ok base (verify "(def f () ((x U32)) U32 (f x)) (def g () ((y U32)) U32 (g y))"
+      (claim) "smaller input"))
+    (let-ok skip (verify (string-concat "(def f () ((x U32)) U32 (if (is-zero x) 0 (f (add x 4294967294)))) "
+      "(def g () ((x U32)) U32 (if (is-zero x) 0 (g (add x 4294967294))))") (claim) "smaller input"))
+    (let-ok helper (verify (string-concat
+      "(def down () ((x U32)) U32 (if (is-zero x) 0 (down (add x 4294967295)))) "
+      "(def f () ((x U32)) U32 (down x)) (def g () ((y U32)) U32 (down (add 0 y)))") (claim) ""))
+    (verify "(def f () ((x U32)) U32 x) (def g () ((y U32)) U32 y)"
+      "(lf (theorem fake (WordStep (core f) (core g)) (by-word-step g f)))" "LF type mismatch")))
+
+(def parity () ((last String)) String
+  (string-join (list String
+    "(def even () ((x U32)) U32 (if (is-zero x) 1 (odd (add x 4294967295))))"
+    "(def odd () ((x U32)) U32 (if (is-zero x) 0 (even (add x 4294967295))))"
+    "(def e () ((n U32)) U32 (if (is-zero n) 1 (o (add 4294967295 n))))"
+    "(def o () ((n U32)) U32" last ")") " "))
+
+(def parity-proof () () String
+  (string-join (list String
+    "(lf (theorem eq (WordEquivalent (core even) (core e))"
+    "(app (app (mutual-induction (even e) (odd o)) (by-mutual-base (even e) (odd o)))"
+    "(by-mutual-step (even e) (odd o)))))") " "))
+
+(def test-mutual-induction () () (Result Unit)
+  (begin
+    (let valid "(if (is-zero n) 0 (e (add 4294967295 n)))")
+    (let-ok good (verify (parity (string-concat valid "")) (parity-proof) ""))
+    (let-ok sibling (verify (parity "(if (is-zero n) 1 (e (add 4294967295 n)))")
+      (parity-proof) "WordGroupBase mismatch for odd and o"))
+    (let-ok target (verify (parity "(if (is-zero n) 0 (o (add 4294967295 n)))")
+      (parity-proof) "WordGroupStep mismatch for odd and o"))
+    (let-ok duplicate (verify (parity (string-concat valid ""))
+      "(lf (theorem bad WordGroup (word-group (even e) (odd e))))" "duplicate member"))
+    (verify (parity valid)
+      "(lf (theorem bad (WordGroupStep (word-group (even e) (odd o))) (by-mutual-step (odd o) (even e))))"
+      "LF type mismatch")))
+
+(def test-file-writer () () (Result Unit)
+  (begin
+    (let law "(lf (theorem saved (WritesText (file-writer save)) (by-write-file save)))")
+    (let-ok good (verify "(def save () ((p String) (s String)) Unit (write-file p s))" (string-concat law "") ""))
+    (let-ok swapped (verify "(def save () ((p String) (s String)) Unit (write-file s p))" law "in that order"))
+    (let ctor "(def writer () ((p String)) (Fn (String) Unit) (begin (eprint \"opening\") (lambda ((s String)) Unit ")
+    (let proof "(lf (theorem law (LogsThenWritesCaptured (writer-factory writer)) (by-writer-factory writer)))")
+    (let-ok same (verify (string-concat (string-concat ctor "") "(write-file p s))))") (string-concat proof "") ""))
+    (verify (string-concat ctor "(write-file s p))))") proof "capture the factory path")))
+
+(def test-indexed-writers () () (Result Unit)
+  (begin
+    (let proof (string-concat
+      "(lf (theorem saved (WritesFile (write-target log) (cat (arg 0) (str \".txt\")) (cat (arg 1) (str \"!\"))) "
+      "(by-write log)))"))
+    (let body (string-concat "(begin (let out String (string-concat path \".txt\")) "
+      "(let msg (string-concat msg \"\\u{21}\")) (write-file out msg))"))
+    (let-ok good (verify (string-join (list String "(def log () ((path String) (msg String)) Unit"
+      (string-concat body "") ")") " ") (string-concat proof "") ""))
+    (let-ok callback (verify (string-join (list String
+      "(def log () ((path String)) (Fn (String) Unit) (lambda ((msg String)) Unit" body "))") " ")
+      (string-concat proof "") ""))
+    (let-ok forged (verify "(def log () ((path String) (msg String)) Unit (write-file msg path))"
+      (string-concat proof "") "LF type mismatch"))
+    (verify "(def log () ((path String) (msg String)) Unit (begin (eprint \"extra\") (write-file path msg)))"
+      proof "immutable String lets")))
+
+(def main () () (Result Unit)
+  (begin
+    (let-ok syntax (test-proof-preflight))
+    (let-ok purity (test-word-eligibility))
+    (let-ok single (test-guarded-induction))
+    (let-ok group (test-mutual-induction))
+    (let-ok file (test-file-writer))
+    (test-indexed-writers)))

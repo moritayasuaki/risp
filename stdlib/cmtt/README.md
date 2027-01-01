@@ -50,7 +50,7 @@ The example returns `(word 42)` after replaying the inline proof. Use `-` as the
 
 The [input adapter](source.risp) preserves byte positions across shebangs and CRLF. Named ordinary imports use the native linker at the file's original location. Standard input resolves imports from the working directory. The compiler accepts runtime imports alongside a staged or contextual envelope. The [draft editor](../../draft/README.md) uses the CLI for static analysis, preparation and checking candidate completions.
 
-By default editor review uses the [restricted checker](#restricted-in-process-checking) on a complete, closed buffer. It never runs expressions or retries with host access. The same checker is available via `--in-process` for `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The script still reads its input and writes its response. `restricted FILE --` requires this closed subset before invoking the native restricted runtime. Grants cannot expand the checker's language.
+Editor review uses the [restricted checker](#restricted-in-process-checking) by default. It accepts a buffer with embedded standard imports. It never invokes the user's entry point or retries with host access. Use `--in-process` for the same checks in `analyze`, `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The CLI still reads the requested input and writes its response. The `restricted FILE --` command checks the program in process before passing the residual to the native restricted runtime. Grants control runtime access only.
 
 ### Runtime imports
 
@@ -108,7 +108,8 @@ An executable built before this change still contains its previous evaluator. To
 | `contextual-bounded tree ticks` | Checked ordinary source with a shared evaluation budget |
 | `contextual-residual tree` | The phased result with 1,000,000 ticks |
 | `contextual-direct tree` | Direct function calls for compact boxes, phased evaluation for explicit phases |
-| `cmtt-check-restricted source` | In-process JSON verdict for closed ordinary code and inline LF, with staging disabled |
+| `cmtt-analyze-restricted source` | Check ordinary code and written templates, returning public names as `(Result (List Json))`. Skip generation and LF replay. |
+| `cmtt-check-restricted source` | In-process JSON verdict for ordinary code and inline LF, with staging disabled |
 | `cmtt-prepare-restricted source` | In-process `(Result Json)` for a whole program, including CMTT staging |
 | `cmtt-prepare-restricted-report source ticks` | In-process preparation with a build budget and structured diagnostics |
 | `cmtt-verify-lf-restricted blocks` | In-process `(Result Unit)` for a list of structured LF blocks without executable definitions |
@@ -125,19 +126,23 @@ The [phase API](phases.risp) provides `inspect-phase`, `inspect-through`, `inspe
 
 ## Restricted in-process checking
 
-The four restricted entry points use a [checker implemented in Risp](restricted.risp). Each has an empty host-effect row. They use no child processes, environment variables, filesystem access or native checker calls. The caller supplies all input. The regular `cmtt-prepare` entry points retain the full native checker.
+The five restricted entry points use a [checker implemented in Risp](restricted.risp). Each has an empty host-effect row. They use no child processes, environment variables, filesystem access or native checker calls. The caller supplies all input. The regular `cmtt-prepare` entry points retain the full native checker.
 
 Use `cmtt-check-restricted` to validate ordinary definitions and LF without running a generator. Use `cmtt-prepare-restricted` to handle `staged` or `contextual` envelopes too. The same in-process checker validates every written template before evaluation and the reachable definitions and wrappers after linking. Proofs may name public functions only. Replay follows internal calls in the checked residual. The report and any returned image carry `"checker":"risp-restricted"` to distinguish their trust boundary. An error never triggers a retry through the native checker.
 
-| Area | Accepted fragment |
+| Check | Coverage |
 |---|---|
-| [Ordinary code](local-core.risp) | Monomorphic first-order `def`, immutable owned parameters, forward and recursive calls, `if`, `begin`, `let` and `drop`. The types are `Unit`, `Bool`, `U32`, `Symbol` and `Datum`. Operations include `add`, `is-zero`, `symbol-equal`, literals, quotation, `cons` and the three Datum conversions. Ownership checking tracks moves in both branches and respects shadowing. |
-| [LF](local-lf.risp) | Ordered `family`, `rule` and `theorem` declarations, dependent `Pi`, `lam`, `app`, `the`, and [capture-avoiding normalization](local-lf-normal.risp). Rules may conclude only in user families. Inline rules are assumptions. |
-| [Word evidence](local-word.risp) | `core`, `by-run` with the written derivation height, and `by-affine` over literals, the parameter and `add` modulo 2^32. Reflected functions have a public, owned `U32` to `U32` signature. |
+| [Declarations](local-decls.risp) and [expressions](local-expr.risp) | Recursive functions, generics and `Copy` bounds, mutable and shared arguments, projection views, closures, effect operations, handlers and continuations. Includes Datum and Result matching, `let-ok`, loops, pairs, collections and [primitive signatures](local-ops.risp). Checking a host call only examines its arguments and types. |
+| [Ownership](local-flow.risp) and [control flow](local-control.risp) | Field moves, reinitialization, branch joins, loops, loan liveness, callback captures and continuation transfer. |
+| [LF](local-lf.risp) | [Name resolution](local-lf-resolve.risp), ordered families, rules and theorems, dependent functions and [capture-avoiding normalization](local-lf-normal.risp). A rule may conclude only in a user family and remains an assumption. |
+| [Word evidence](local-word.risp) | `core` for public monomorphic functions with one to four owned word arguments and a word result, unary `by-run` and `by-affine`, and [guarded single and mutual induction](local-word-induction.risp). |
+| [File evidence](local-lf-write.risp) | Writer functions and factories, indexed paths and text. Proofs inspect the checked syntax. They never read or write the referenced files. |
 
-The checker rejects imports, effects, mutable or borrowed parameters, higher-order code, Datum pattern matching, file contracts and induction evidence. Explicit local exports are allowed on ordinary files without LF. For structured LF clients, pass a `(List Json)` of complete `(lf ...)` trees to `cmtt-verify-lf-restricted`. This path validates tokens directly and has no executable environment.
+[Embedded interfaces](local-imports.risp) supply the exports of `std/cli`, `std/core`, `std/csv`, `std/date`, `std/http`, `std/json`, `std/os`, `std/sqlite` and `std/test`. Whole-module imports, selected names and aliases are available to ordinary bodies and written templates. File and package imports require the file-aware checker. In-process residuals retain standard imports. Raw kernel output requires a module without imports. As in the regular linker, a source with `import` or `export` cannot also include inline LF. For proof-only input, pass a `(List Json)` of complete `(lf ...)` trees to `cmtt-verify-lf-restricted`. This checks the tokens directly without executable bindings.
 
-Preparation uses the same [build limits](#safety-and-limits) as the other CMTT APIs. Restricted LF checking and conversion share 1,000,000 visits with a depth limit of 256 and a 16,384-byte limit on individual encoded normal forms. Each word replay or affine check allows 10,000 visits and 256 levels. Exhausting a local safeguard gives `Limit` in the proof phase, even for some proofs the native checker accepts. Exceeding a written `by-run` height gives `StaticError`.
+**Limits of comparison.** The [differential tests](../tests/cmtt-parity.risp) compare acceptance, diagnostic class and byte offset against the selected Risp binary. Wording and the first diagnostic in a program with several errors can differ. In-process `by-run` replays a bounded set of pure operations. It handles direct and higher-order calls, closures, pattern matching, Result propagation, loans, views, pair updates and loops. It can reject native proofs involving unsupported primitives, handler execution, nested mutation or shadowing during an update. The host-effect check follows referenced functions conservatively, including untaken branches.
+
+Preparation uses the same [build limits](#safety-and-limits) as the other CMTT APIs. Restricted LF checking and conversion share 1,000,000 visits with a depth limit of 256 and a 16,384-byte limit on individual encoded normal forms. Word replay and affine checks allow 10,000 visits and 256 levels per proof. Replay also bounds aggregate values at 16,384 bytes. Exceeding a written `by-run` height gives `StaticError`. Exhausting a local safeguard gives `Limit` in the proof phase, including for some proofs the native checker accepts.
 
 ### Run without grants
 

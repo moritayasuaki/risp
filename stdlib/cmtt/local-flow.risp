@@ -1,0 +1,417 @@
+;; Lower already typed definitions to ownership events. Every binder has
+;; a unique syntax path. Sharing a source span (including generated code)
+;; cannot accidentally equate two owners or two loan identities.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom head items copy-map join-args tail)
+(import "locations.risp" child)
+(import "diagnostics.risp" front problem start-of number index-of)
+(import "local-types.risp" subpath copy-type formal-type formal-name mode bound-env either)
+(import "local-ops.risp" op-inspects)
+(import "local-flow-analysis.risp" validate-flow)
+(export check-flow)
+
+(def root-id () ((path String)) String (string-join (list String "!" path "/") ""))
+(def loan-id () ((path String)) String (string-join (list String "@" path "/") ""))
+
+(def node () ((tag String) (payload Json)) Json
+  (json-array (list Json (json-string tag) payload)))
+
+(def entry () ((role String) (ty Json) (address String) (guard String) (exclusive Bool)) Json
+  (json-array (list Json (json-string role) ty (json-string address) (json-string guard) (json-bool exclusive))))
+
+(def slot () ((addr String) (ty Json) (role String)) Json
+  (entry role ty addr "" #f))
+
+(def event () ((action String) (span Json) (desc Json)) Json
+  (begin
+    (let row (items desc))
+    (json-array (list Json (json-string action) (number (start-of span))
+      (list-get-or row 2 (json-null)) (list-get-or row 3 (json-null)) (list-get-or row 4 (json-null))))))
+
+(def fact () ((facts Json) (path String)) Json
+  (begin (let table (copy-map facts)) (map-get-or table path (json-null))))
+
+;; Raw bindings carry the type for Copy and the address for conflict tests.
+;; Borrowing a view covers the whole input, regardless of its projection.
+(def place () ((env (Map Json)) (tree Json)) Json
+  (if (string-equal (json-kind tree) "array")
+    (begin
+      (let row (items tree))
+      (let base (items (place env (list-get-or row 1 (json-null)))))
+      (let k (items (list-get-or base 1 (json-null))))
+      (let bit (atom (list-get-or row 2 (json-null))))
+      (let ty (list-get-or k (if (string-equal bit "0") 1 2) (json-null)))
+      (slot (string-concat (atom (list-get-or base 2 (json-null))) bit) ty
+        (atom (list-get-or base 0 (json-null)))))
+    (map-get-or env (atom tree) (json-null))))
+
+(def read-owner () ((env (Map Json)) (span Json) (desc Json) (inspect Bool)) (List Json)
+  (if (string-equal (json-kind desc) "null") (list Json)
+    (begin
+      (let row (items desc))
+      (let ty (list-get-or row 1 (json-null)))
+      (let access (if inspect "read" (if (copy-type env ty) "read" "move")))
+      (list Json (event access span (json-array row))))))
+
+(def handle-use () ((env (Map Json)) (span Json) (name Json) (kind String)) Json
+  (event kind span (map-get-or env (atom name) (json-null))))
+
+(def params () ((env (Map Json)) (declarations Json) (path String) (clause Bool)) (Map Json)
+  (begin
+    (let-mut scope env)
+    (let-mut i 0)
+    (for-each param (items declarations)
+      (begin
+        (let id (subpath (string-concat path "") i))
+        (let row (if clause (list Json (json-string (atom param))) (items param)))
+        (let name (if clause (atom (list-get-or row 0 (json-null))) (formal-name (json-array row))))
+        (let kind (if clause "owned" (mode (json-array row))))
+        (let ty (if clause (fact (map-get-or scope "~" (json-null)) (string-concat id ""))
+          (formal-type (json-array row))))
+        (let addr (root-id (string-concat id "")))
+        (let info (if (string-equal kind "shared")
+          (entry "handle" ty addr (loan-id id) #f) (slot addr ty kind)))
+        (assign-root scope (map-put scope name info))
+        (assign-root i (add i 1))
+        (unit)))
+    scope))
+
+(def ground () ((env (Map Json)) (ty Json)) Bool
+  (if (string-equal (json-kind ty) "array")
+    (list-fold (items ty) #t (lambda ((ok-so-far Bool) (part Json)) Bool
+      (if ok-so-far (ground (copy-map (json-object env)) part) #f)))
+    (if (map-has env (string-concat "t:" (atom ty))) #f #t)))
+
+(def first-use () ((events (List Json)) (id String)) Json
+  (begin
+    (let-mut found (json-null))
+    (for-each term events
+      (if (string-equal (json-kind found) "null")
+        (begin
+          (let row (items term))
+          (let op (atom (list-get-or row 0 (json-null))))
+          (let pos (list-get-or row 1 (json-null)))
+          (if (either (string-concat op "") "fork" "checked")
+            (for-each arm (items pos)
+              (if (string-equal (json-kind found) "null")
+                (begin (assign-root found (first-use (items arm) (string-concat id ""))) (unit)) (unit)))
+          (if (string-equal op "loop")
+            (begin (assign-root found (first-use (items pos) (string-concat id ""))) (unit))
+            (if (if (string-contains (atom (list-get-or row 2 (json-null))) id) #t
+                  (string-equal (atom (list-get-or row 3 (json-null))) id))
+              (begin (assign-root found pos) (unit)) (unit)))))
+        (unit)))
+    found))
+
+;; Nested functions get an independent graph and a fresh initialization
+;; state. The act of constructing a closure reads or moves each captured
+;; root once in the outer graph, even if only a field was mentioned.
+(def capture () ((env (Map Json)) (nested (List Json)) (loc (List Json)) (answer Bool)) (List Json)
+  (begin
+    (let-mut saved (list Json))
+    (for-each name (map-keys env)
+      (begin
+        (let binding (items (map-get-or env name (json-null))))
+        (let role (atom (list-get-or binding 0 (json-null))))
+        (let id (atom (list-get-or binding (if (string-equal role "handle") 3 2) (json-null))))
+        (let at (if (string-equal id "") (json-null) (first-use (items (json-array nested)) id)))
+        (if (string-equal (json-kind at) "null") (unit)
+          (begin
+            (let k (list-get-or binding 1 (json-null)))
+            (let control (string-equal (head (list-get-or binding 1 (json-null))) "Cont"))
+            (let valid (if (string-equal role "owned") (ground (copy-map (json-object env)) k) #f))
+            (let accesses
+              (if control (list Json (node "error" (problem "StaticError" "a closure cannot capture a continuation"
+                (start-of (json-array loc)))))
+              (if valid (read-owner (copy-map (json-object env)) (json-array loc) (json-array binding) #f)
+                (list Json (node "error"
+                  (if answer
+                    (problem "FrontError" "unresolved or wrong binding sort in handler answer" (index-of at))
+                    (front "closures capture only immutable, owned bindings of ground type" (json-array loc))))))))
+            (assign-root saved (join-args saved accesses))
+            (unit)))))
+    (let issue (validate-flow nested))
+    (if (string-equal (json-kind issue) "null") saved (list-push saved (node "error" issue)))))
+
+;; Non-tail resumption lowers to an answer closure over the remaining
+;; strict context. Earlier operands and the transferred argument belong
+;; to the clause. Later operands, statements and branches belong to the
+;; closure. Keep lexical IDs and source positions intact across the split.
+(def split-answers () ((events (List Json))) (List Json)
+  (begin
+    (let-mut before (list Json))
+    (let-mut after (list Json))
+    (let-mut split (list Json))
+    (for-each term events
+      (begin
+        (let row (items term))
+        (let op (atom (list-get-or row 0 (json-null))))
+        (if (string-equal op "transfer")
+          (if (is-zero (list-len split)) (begin (assign-root split row) (unit)) (unit))
+          (begin
+            (let value (if (string-equal op "fork")
+              (node "fork" (json-array (list-map (items (list-get-or row 1 (json-null)))
+                (lambda ((arm Json)) Json (json-array (split-answers (items arm)))))))
+              (json-array row)))
+            (if (is-zero (list-len split))
+              (begin (assign-root before (list-push before value)) (unit))
+              (begin (assign-root after (list-push after value)) (unit)))))))
+    (if (is-zero (list-len after)) before
+      (join-args before (capture (copy-map (list-get-or split 2 (json-null))) after
+        (items (list-get-or split 1 (json-null))) #t)))))
+
+(def closure () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String) (clause Bool)) (List Json)
+  (begin
+    (let body-index (if clause 2 3))
+    (let scope (params (copy-map (json-object env)) (list-get-or row 1 (json-null))
+      (subpath (string-concat path "") 1) clause))
+    (let local (map-put (map-put scope "#clause" (json-bool clause)) "#boundary" (json-null)))
+    (let nested (walk local (list-get-or row body-index (json-null))
+      (child (json-array loc) body-index) (subpath path body-index) #f))
+    (capture env (if clause (split-answers nested) nested) loc #f)))
+
+(def for-loop () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String)) (List Json)
+  (begin
+    (let seq (walk (copy-map (json-object env)) (list-get-or row 2 (json-null))
+      (child (json-array loc) 2) (subpath (string-concat path "") 2) #f))
+    (let id (subpath (string-concat path "") 1))
+    (let ty (fact (map-get-or env "~" (json-null)) (string-concat id "")))
+    (let binding (items (slot (root-id id) ty "owned")))
+    (let body-env (map-put env (atom (list-get-or row 1 (json-null))) (json-array binding)))
+    (let bind-event (event "bind" (child (json-array loc) 1) (json-array binding)))
+    (let body (walk body-env (list-get-or row 3 (json-null)) (child (json-array loc) 3) (subpath path 3) #f))
+    (list-push seq (node "loop" (json-array (join-args (list Json bind-event) body))))))
+
+(def alternative () ((env (Map Json)) (arm (List Json)) (loc (List Json)) (path String)
+    (outcome Bool) (guard Json)) (List Json)
+  (begin
+    (let tag (atom (list-get-or arm 0 (json-null))))
+    (let names (list-get-or arm 1 (json-null)))
+    (let binders (if outcome (list Json names) (if (string-equal tag "nil") (list Json) (items names))))
+    (let loan (items guard))
+    (let borrowed (if (string-equal tag "cons") (if (is-zero (list-len loan)) #f #t) #f))
+    (let-mut scope env)
+    (let-mut events (list Json))
+    (let-mut i 0)
+    (for-each name binders
+      (begin
+        (let id (subpath (string-concat path "") 1))
+        (let key (if outcome id (subpath id i)))
+        (let ty (if outcome (fact (map-get-or scope "~" (json-null)) (string-concat key ""))
+          (json-string (if (string-equal tag "bool") "Bool" (if (string-equal tag "num") "U32"
+            (if (string-equal tag "sym") "Symbol" "Datum"))))))
+        (let desc (if borrowed (json-array loan) (slot (root-id key) ty "owned")))
+        (let info (items desc))
+        (drop (if borrowed (unit)
+          (begin (assign-root events (list-push events (event "bind" (json-array loc) (json-array info)))) (unit))))
+        (assign-root scope (map-put scope (atom name) (json-array info)))
+        (assign-root i (add i 1))
+        (unit)))
+    (let k (if (string-equal tag "nil") 1 2))
+    (join-args events (walk scope (list-get-or arm k (json-null)) (child (json-array loc) k) (subpath path k) #f))))
+
+;; The outermost strict form supplies the generated answer closure's site.
+(def strict-context () ((env (Map Json)) (site Json)) (Map Json)
+  (begin
+    (let clause (json-as-bool (map-get-or env "#clause" (json-null))))
+    (let unset (string-equal (json-kind (map-get-or env "#boundary" (json-null))) "null"))
+    (if (if (field clause 1) unset #f) (map-put env "#boundary" site) env)))
+
+(def branch () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String) (op String)) (List Json)
+  (begin
+    (let borrowed (string-equal op "match-ref"))
+    (let test (list-get-or row 1 (json-null)))
+    (let guard (if borrowed (items (map-get-or env (atom (list-get-or row 1 (json-null))) (json-null))) (list Json)))
+    (let events (if borrowed (list Json (event "use" (child (json-array loc) 1) (json-array guard)))
+      (walk (strict-context (copy-map (json-object env)) (json-array loc)) test (child (json-array loc) 1) (subpath (string-concat path "") 1) #f)))
+    (let-mut forks (list Json))
+    (let-mut i 2)
+    (for-each part (tail (json-array (tail (json-array row))))
+      (begin
+        (let site (child (json-array loc) i))
+        (let key (subpath (string-concat path "") i))
+        (let scope (copy-map (json-object env)))
+        (let arm (if (string-equal op "if") (walk scope part site key #f)
+          (alternative scope (items part) (items site) key (string-equal op "match-result") (json-array guard))))
+        (assign-root forks (list-push forks (json-array arm)))
+        (assign-root i (add i 1))
+        (unit)))
+    (list-push events (node "fork" (json-array forks)))))
+
+;; Capture a checked local binding's type. When a module is generated
+;; the path still denotes a unique node, even with no location metadata.
+(def local-binding () ((env (Map Json)) (id String) (mutable Bool)) Json
+  (begin
+    (let ty (fact (map-get-or env "~" (json-null)) (string-concat id "")))
+    (slot (root-id id) ty (if mutable "mut" "owned"))))
+
+(def borrow-info () ((env (Map Json)) (row (List Json)) (id String)) Json
+  (begin
+    (let mode-row (list-get-or row 2 (json-null)))
+    (let direct (atom (list-get-or row 2 (json-null))))
+    (let lens (atom (list-get-or (items mode-row) 1 (json-null))))
+    (let exclusive (if (string-equal direct "unique") #t
+      (string-equal (atom (map-get-or env (string-concat "v:" lens) (json-null))) "ref-mut")))
+    (let binding (items (place env (list-get-or row 3 (json-null)))))
+    (entry "handle" (json-null) (atom (list-get-or binding 2 (json-null))) (loan-id id) exclusive)))
+
+(def block () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String)) (List Json)
+  (begin
+    (let-mut scope env)
+    (let-mut pieces (list Json))
+    (let-mut events (list Json))
+    (let-mut i 1)
+    (for-each term (tail (json-array row))
+      (begin
+        (let key (subpath (string-concat path "") i))
+        (let span (items (child (json-array loc) i)))
+        (let op (if (lex-equal (add i 1) (list-len row)) "" (head (list-get-or row i (json-null)))))
+        (drop (if (if (string-equal op "let-ok") #t (either (string-concat op "") "let" "let-mut"))
+          (begin
+            (let stmt (items term))
+            (let last (lex-sub (list-len stmt) 1))
+            (let init (walk (strict-context (copy-map (json-object scope)) (json-array span)) (list-get-or stmt last (json-null))
+              (child (json-array span) last) (subpath (string-concat key "") last) #f))
+            (assign-root events (join-args events init))
+            (drop (if (string-equal op "let-ok")
+              (begin
+                (assign-root pieces (list-push pieces (json-array events)))
+                (assign-root events (list Json))
+                (unit)) (unit)))
+            (let id (subpath key 1))
+            (let info (items (local-binding (copy-map (json-object scope)) id (string-equal op "let-mut"))))
+            (assign-root events (list-push events (event "bind" (json-array span) (json-array info))))
+            (assign-root scope (map-put scope (atom (list-get-or stmt 1 (json-null))) (json-array info)))
+            (unit))
+        (if (string-equal op "borrow")
+          (begin
+            (let stmt (items term))
+            (let desc (items (borrow-info (copy-map (json-object scope)) (items (json-array stmt)) (subpath key 1))))
+            (assign-root events (list-push events (event "issue" (json-array span) (json-array desc))))
+            (assign-root scope (map-put scope (atom (list-get-or stmt 1 (json-null))) (json-array desc)))
+            (unit))
+        (if (if (string-equal op "write-ref") #t (either (string-concat op "") "assign-root" "replace-place"))
+          (begin
+            (let stmt (items term))
+            (let rhs (walk (strict-context (copy-map (json-object scope)) (json-array span)) (list-get-or stmt 2 (json-null))
+              (child (json-array span) 2) (subpath key 2) #f))
+            (assign-root events (join-args events rhs))
+            (let action (if (string-equal op "write-ref") "write"
+              (if (string-equal op "assign-root") "assign" "replace")))
+            (let info (place (copy-map (json-object scope)) (list-get-or stmt 1 (json-null))))
+            (assign-root events (list-push events (event action (json-array span) info)))
+            (unit))
+          (begin
+            (let more (walk (copy-map (json-object scope)) term (json-array span) key #f))
+            (assign-root events (join-args events more))
+            (unit))))))
+        (assign-root i (add i 1))
+        (unit)))
+    (if (is-zero (list-len pieces)) events
+      (begin
+        (let before (items (list-get-or pieces 0 (json-null))))
+        (let segments (list-push (tail (json-array pieces)) (json-array events)))
+        (list-push before (node "checked" (json-array segments)))))))
+
+;; A temporary shared actual must remain live through the last
+;; argument. Pin each loan at dispatch after the expression operands.
+(def operands () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String) (op String))
+    (List Json)
+  (begin
+    (let typed (if (either (string-concat op "") "perform" "list") #t
+      (if (string-equal op "result-err") #t
+        (if (string-equal op "err") (if (map-has env ":err") #f #t) #f))))
+    (let-mut events (list Json))
+    (let-mut pins (list Json))
+    (let-mut i 1)
+    (for-each term (tail (json-array row))
+      (begin
+        (drop (if (if typed (lex-equal i 1) #f) (unit)
+          (begin
+            (let key (subpath (string-concat path "") i))
+            (let locs (items (child (json-array loc) i)))
+            (let marker (head (list-get-or row i (json-null))))
+            (let sharing (string-equal marker "share"))
+            (if (if sharing #t (string-equal marker "reborrow"))
+              (begin
+                (let slot (list-get-or (items term) 1 (json-null)))
+                (let info (items (if sharing
+                  (begin
+                    (let base (items (place (copy-map (json-object env)) slot)))
+                    (entry "handle" (json-null) (atom (list-get-or base 2 (json-null))) (loan-id key) #f))
+                  (map-get-or env (atom slot) (json-null)))))
+                (assign-root events (list-push events
+                  (event (if sharing "issue" "use") (json-array locs) (json-array info))))
+                (assign-root pins (list-push pins (event "pin" (json-array locs) (json-array info))))
+                (unit))
+              (begin
+                (let inspected (op-inspects (string-concat op "") (lex-sub i 1)))
+                (let more (walk (strict-context (copy-map (json-object env)) (json-array loc))
+                  term (json-array locs) key inspected))
+                (assign-root events (join-args events more))
+                (unit))))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let args (join-args events pins))
+    (let handler (json-as-bool (map-get-or env "#clause" (json-null))))
+    (if (if (field handler 1) (string-equal op "resume") #f)
+      (begin
+        (let marked (strict-context env (json-array loc)))
+        (list-push args (json-array (list Json (json-string "transfer")
+          (map-get-or marked "#boundary" (json-null)) (json-object marked)))))
+      args)))
+
+(def handled () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String)) (List Json)
+  (begin
+    (let-mut captures (list Json))
+    (let-mut i 2)
+    (for-each term (tail (json-array (tail (json-array row))))
+      (begin
+        (let saved (closure (copy-map (json-object env)) (items term) (items (child (json-array loc) i))
+          (subpath (string-concat path "") i) #t))
+        (assign-root captures (join-args captures saved))
+        (assign-root i (add i 1))
+        (unit)))
+    (join-args captures (walk env (list-get-or row 1 (json-null)) (child (json-array loc) 1)
+      (subpath path 1) #f))))
+
+(def walk () ((env (Map Json)) (tree Json) (span Json) (path String) (inspect Bool)) (List Json)
+  (begin
+    (let boxed (list Json tree))
+    (let op (head (list-get-or boxed 0 (json-null))))
+    (let term (list-get-or boxed 0 (json-null)))
+    (if (if (string-equal (json-kind term) "string") #t (string-equal op "field"))
+      (read-owner (copy-map (json-object env)) span (place env term) inspect)
+      (begin
+        (let row (items term))
+        (let loc (items span))
+        (if (if (either (string-concat op "") "quote" "symbol") #t (either (string-concat op "") "fn-val" "map-empty"))
+          (list Json)
+        (if (string-equal op "begin") (block env row loc path)
+        (if (string-equal op "for-each") (for-loop env row loc path)
+        (if (either (string-concat op "") "lambda" "cont") (closure env row loc path #f)
+        (if (string-equal op "handle") (handled env row loc path)
+        (if (if (either (string-concat op "") "if" "match-result") #t (either (string-concat op "") "match-ref" "match-datum"))
+          (branch env row loc path op)
+        (if (either (string-concat op "") "load" "touch")
+          (list Json (handle-use env (if (string-equal op "load") (child (json-array loc) 1) (json-array loc))
+            (list-get-or row 1 (json-null)) "use"))
+          (operands env row loc path op))))))))))))
+
+(def check-flow () ((decl Json) (site Json) (types (Map Json)) (defs (Map Json))) Json
+  (begin
+    (let row (items decl))
+    (let-mut env (bound-env (map-empty Json) (list-get-or row 2 (json-null))))
+    (assign-root env (map-put env "~" (json-object types)))
+    (for-each key (map-keys defs)
+      (begin
+        (let defn (items (map-get-or defs key (json-null))))
+        (drop (if (string-equal (atom (list-get-or defn 0 (json-null))) "view")
+          (begin
+            (assign-root env (map-put env (string-concat "v:" (string-concat key ""))
+              (json-string (head (list-get-or defn 4 (json-null))))))
+            (unit)) (unit)))
+        (if (string-equal key "err")
+          (begin (assign-root env (map-put env ":err" (json-bool #t))) (unit)) (unit))))
+    (let scope (params env (list-get-or row 3 (json-null)) "3" #f))
+    (validate-flow (walk scope (list-get-or row 5 (json-null)) (child site 5) "5" #f))))

@@ -2,6 +2,7 @@
 ;; ordinary declarations reach the host linker, including in a phase view.
 (import "binary.risp" risp-path risp-output)
 (import "reader.risp" core-read)
+(import "local-ops.risp" literal-string)
 (import "syntax.risp" atom head items tail render join-args copy-map)
 (import "phase-core.risp" host-forms)
 (import "diagnostics.risp" front problem)
@@ -14,8 +15,7 @@
 ;; relative filesystem imports. std/ and pkg/ belong to the host loader.
 (def import-path () ((file String) (raw Json)) (Result String)
   (begin
-    (let-ok value (json-parse (atom raw)))
-    (let-ok path (from-checked (json-as-string value) "expected quoted import path"))
+    (let-ok path (literal-string (atom raw)))
     (let prefix (list-get-or (string-split (string-concat path "") "/") 0 ""))
     (let local (if (string-equal file "-") #f
       (if (string-equal prefix "") #f

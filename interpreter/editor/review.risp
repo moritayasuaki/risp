@@ -1,4 +1,4 @@
-;; Review an unsaved, closed buffer. The caller owns the snapshot, path
+;; Review an unsaved buffer with embedded standard imports. The caller owns the snapshot, path
 ;; label and delivery of the result. Neither inspection nor navigation
 ;; executes the user's definitions or asks the host to open a file.
 (import "../../stdlib/cmtt.risp" cmtt-prepare-restricted-report)

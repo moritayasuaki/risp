@@ -1,0 +1,262 @@
+;; Ordinary primitive signatures for the in-process checker. Host operations
+;; appear only as names and types. No operand or host operation is executed.
+(import "../../bootstrap/reader.risp" lex-equal lex-between lex-text lex-append-hex lex-hex-digit)
+(import "reader.risp" core-valid-token)
+(import "syntax.risp" atom items tail same-node)
+(import "locations.risp" child)
+(import "diagnostics.risp" front problem start-of)
+(import "std/test" expect)
+(import "local-ops-signatures.risp" fixed-signature host-signature checked-op record-op type-one checked tagged)
+(export literal-string literal-type type-label op-arity op-inspects op-host check-op)
+
+;; Decode escapes only after the core scanner has validated a single
+;; string token, including Unicode scalar bounds and unescaped controls.
+(def utf-byte () ((prefix U32) (scalar U32) (divisor I64)) U32
+  (begin
+    (let quotient (i64-div (u32-to-i64 scalar) divisor))
+    (let low (i64-rem (field quotient 1) +64))
+    (let byte (i64-to-u32 (field low 1)))
+    (add prefix (field byte 1))))
+
+(def append-scalar () ((out (List U32)) (value U32)) (List U32)
+  (if (lex-between value 0 127) (list-push out value)
+    (begin
+      (let prefix (if (lex-between value 0 2047) (list-push out (utf-byte 192 value +64))
+        (begin
+          (let start (if (lex-between value 0 65535) (list-push out (utf-byte 224 value +4096))
+            (list-push (list-push out (utf-byte 240 value +262144)) (utf-byte 128 value +4096))))
+          (list-push start (utf-byte 128 value +64)))))
+      (list-push prefix (utf-byte 128 value +1)))))
+
+(def literal-string () ((token String)) (Result String)
+  (begin
+    (let-ok valid (expect (if (string-contains token "\"") (core-valid-token (string-concat token "")) #f)
+      "expected quoted string literal"))
+    (let-mut out (list U32))
+    (let-mut mode "raw")
+    (let-mut value 0)
+    (for-each b (bytes-to-list (bytes-from-utf8 token))
+      (begin
+        (drop (if (string-equal mode "raw")
+          (if (lex-equal b 92) (begin (assign-root mode "escape") (unit))
+            (if (lex-equal b 34) (unit) (begin (assign-root out (list-push out b)) (unit))))
+          (if (string-equal mode "escape")
+            (if (lex-equal b 117)
+              (begin (assign-root value 0) (assign-root mode "scalar") (unit))
+              (begin
+                (let ch (if (lex-equal b 110) 10 (if (lex-equal b 114) 13 (if (lex-equal b 116) 9 b))))
+                (assign-root out (list-push out ch))
+                (assign-root mode "raw") (unit)))
+            (if (lex-equal b 125)
+              (begin (assign-root out (append-scalar out value)) (assign-root mode "raw") (unit))
+              (if (lex-equal b 123) (unit)
+                (begin (assign-root value (lex-append-hex value (lex-hex-digit b))) (unit)))))))
+        (unit)))
+    (ok (lex-text out))))
+
+(def numeric-part () ((token String) (suffix String)) String
+  (begin
+    (let pieces (string-split token suffix))
+    (if (lex-equal (list-len pieces) 2)
+      (if (string-equal (list-get-or pieces 1 "") "") (list-get-or pieces 0 "") "") "")))
+
+(def literal-type () ((token String)) Json
+  (if (string-contains token "\"")
+    (if (core-valid-token token) (json-string "String") (json-null))
+  (if (if (string-equal token "#t") #t (string-equal token "#f")) (json-string "Bool")
+    (begin
+      (let bits (string-contains token "i64"))
+      (let sign (if (string-contains token "-") #t (string-contains token "+")))
+      (let signed (parse-i64 (if bits (numeric-part (string-concat token "") "i64")
+        (if sign (string-concat token "") ""))))
+      (let whole (parse-u32 (string-concat token "")))
+      (if (field signed 0) (json-string "I64")
+      (if (field whole 0) (json-string "U32")
+        (begin
+          (let explicit (string-contains token "f64"))
+          (let decimal (if (string-contains token ".") #t
+            (if (string-contains token "e") #t (string-contains token "E"))))
+          (let number (parse-f64 (if explicit (numeric-part token "f64") (if decimal token ""))))
+          (if (if (field number 0) (f64-is-finite (field number 1)) #f)
+            (json-string "F64") (json-null)))))))))
+
+;; The first operand or a callback determines the missing type arguments.
+;; An impossible constraint leaves a null *expected* type, which cannot
+;; match a checked operand. No guest token is a unification variable.
+(def nth-type () ((xs (List Json)) (i U32)) Json
+  (list-get-or xs i (json-null)))
+
+(def callback () ((parameters (List Json)) (result Json)) Json
+  (json-array (list Json (json-string "Fn") (json-array parameters) result)))
+
+(def orderable () ((ty Json)) Json
+  (begin
+    (let key (string-join (list String " " (atom ty) " ") ""))
+    (if (string-contains " Bool U32 I64 F64 String Symbol Date " key)
+      (json-string (string-trim key)) (json-null))))
+
+(def list-types () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let item (items (list-get-or types 0 (json-null))))
+    (let seq (type-one "List" (list-get-or item 1 (json-null))))
+    (let elem (list-get-or item 1 (json-null)))
+    (let other (list-get-or types 1 (json-null)))
+    (let out (nth-type (items (list-get-or types 1 (json-null))) 2))
+    (if (string-equal op "list-len") (list Json (json-string "U32") seq)
+    (if (string-equal op "list-push") (list Json (list-get-or types 0 (json-null)) seq elem)
+    (if (string-equal op "list-get-or")
+      (list Json elem seq (json-string "U32") (list-get-or item 1 (json-null)))
+    (if (string-equal op "list-map")
+      (list Json (type-one "List" (nth-type (items other) 2)) seq (callback (list Json elem) out))
+    (if (string-equal op "list-filter")
+      (list Json (list-get-or types 0 (json-null)) seq (callback (list Json elem) (json-string "Bool")))
+    (if (string-equal op "list-fold")
+      (list Json (list-get-or types 1 (json-null)) seq (list-get-or types 1 (json-null))
+        (callback (list Json other elem) (list-get-or types 1 (json-null))))
+    (if (string-equal op "list-sort")
+      (list Json seq (type-one "List" (orderable elem)))
+    (if (string-equal op "list-sort-by")
+      (list Json (list-get-or types 0 (json-null)) seq (callback (list Json elem) (orderable out)))
+      (list Json)))))))))))
+
+(def map-types () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let item (items (list-get-or types 0 (json-null))))
+    (let table (type-one "Map" (list-get-or item 1 (json-null))))
+    (let key (json-string "String"))
+    (let elem (list-get-or item 1 (json-null)))
+    (if (string-equal op "map-len") (list Json (json-string "U32") table)
+    (if (string-equal op "map-keys") (list Json (type-one "List" key) table)
+    (if (string-equal op "map-has") (list Json (json-string "Bool") table key)
+    (if (string-equal op "map-get-or") (list Json elem table key (list-get-or item 1 (json-null)))
+    (if (string-equal op "map-put") (list Json (list-get-or types 0 (json-null)) table key elem)
+      (list Json))))))))
+
+(def record-types () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let row (if (string-contains op "csv")
+      (type-one "List" (json-string "String")) (json-string "Json")))
+    (let result (if (checked-op op) (tagged (json-string "Unit")) (json-string "Unit")))
+    (let ret (atom (nth-type (items (list-get-or types 1 (json-null))) 2)))
+    (let choice (if (string-equal ret "Unit") "Unit" "Bool"))
+    (list Json result (json-string "String") (callback (list Json row) (json-string choice)))))
+
+(def result-types () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let source (list-get-or types 0 (json-null)))
+    (let payload (items (list-get-or types 0 (json-null))))
+    (if (if (string-equal op "ok") #t (string-equal op "result-ok"))
+      (list Json (type-one "Result" source) (list-get-or types 0 (json-null)))
+    (if (string-equal op "from-checked")
+      (list Json (type-one "Result" (list-get-or payload 2 (json-null)))
+        (checked (list-get-or payload 2 (json-null))) (json-string "String"))
+    (if (string-equal op "from-tagged")
+      (begin
+        (let inner (items (list-get-or payload 2 (json-null))))
+        (list Json (type-one "Result" (list-get-or inner 1 (json-null)))
+          (tagged (list-get-or inner 1 (json-null)))))
+      (list Json))))))
+
+(def script-types () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let category (list-get-or (string-split (string-concat op "") "-") 0 ""))
+    (if (string-equal category "list") (list-types op types)
+    (if (string-equal category "map") (map-types op types)
+    (if (record-op (string-concat op "")) (record-types op types)
+      (fixed-signature op))))))
+
+(def signature () ((op String) (types (List Json))) (List Json)
+  (begin
+    (let result (result-types (string-concat op "") (items (json-array types))))
+    (if (is-zero (list-len result))
+      (begin
+        (let script (script-types (string-concat op "") types))
+        (if (is-zero (list-len script)) (host-signature op) script))
+      result)))
+
+(def op-host () ((op String)) Bool
+  (if (record-op (string-concat op "")) #t
+    (if (is-zero (list-len (host-signature op))) #f #t)))
+
+(def op-arity () ((op String)) (Pair Bool U32)
+  (begin
+    (let sig (signature op (list Json)))
+    (if (is-zero (list-len sig)) (pair #f 0)
+      (pair #t (list-len (tail (json-array sig)))))))
+
+;; kernel/src/script.rs inspects only bare places, including projections.
+;; An expression occupying such an operand is still checked normally.
+(def op-inspects () ((op String) (i U32)) Bool
+  (if (if (string-equal op "map-put") #t (string-equal op "list-push")) #f
+  (if (string-equal op "bytes-concat") (if (is-zero i) #f #t)
+  (if (if (string-equal op "map-get-or") #t (string-equal op "list-get-or")) (lex-between i 0 1)
+  (if (string-equal op "list-fold") (if (lex-equal i 1) #f #t)
+    (if (is-zero (list-len (script-types op (list Json)))) #f #t))))))
+
+;; Format type diagnostics as in kernel/src/check.rs. The user-facing
+;; Result constructor corresponds to Outcome in the kernel's type tree.
+(def type-label () ((ty Json)) String
+  (if (string-equal (json-kind ty) "array")
+    (begin
+      (let row (items ty))
+      (let tag (atom (list-get-or row 0 (json-null))))
+      (if (string-equal tag "Fn")
+        (begin
+          (let params (items (list-get-or row 1 (json-null))))
+          (let inputs (string-join (list-map params (fn-val type-label)) ", "))
+          (let output (type-label (list-get-or row 2 (json-null))))
+          (string-join (list String "Fn([" inputs "], " output ")") ""))
+        (begin
+          (let name (if (string-equal tag "Result") "Outcome" tag))
+          (let fields (list-map (tail (json-array row)) (fn-val type-label)))
+          (string-join (list String name "(" (string-join fields ", ") ")") ""))))
+    (begin
+      (let name (atom ty))
+      (let key (string-join (list String " " (string-concat name "") " ") ""))
+      (if (string-contains " Unit U32 Bool Symbol I64 F64 String Date Json Bytes Datum " key)
+        name (string-join (list String "Var(" (json-stringify (json-string name)) ")") "")))))
+
+(def mismatch () ((op String) (types (List Json)) (expected (List Json)) (span Json)) Json
+  (begin
+    (let loc (items span))
+    (let-mut index 0)
+    (let-mut matched #t)
+    (for-each wanted (items (json-array expected))
+      (if matched
+        (if (same-node wanted (list-get-or types index (json-null)))
+          (begin (assign-root index (add index 1)) (unit))
+          (begin (assign-root matched #f) (unit))) (unit)))
+    (let precise (if (string-equal op "from-checked") #t (if (string-equal op "from-tagged") #t
+      (if (is-zero (list-len (host-signature (string-concat op "")))) #f #t))))
+    (let site (if precise (child (json-array loc) (add 1 index)) (json-array loc)))
+    (let checked-pair (if (is-zero index)
+      (if (string-equal op "from-checked") #t (string-equal op "from-tagged")) #f))
+    (let message (if checked-pair
+      (if (if (string-equal op "from-tagged")
+          (same-node (list-get-or types 0 (json-null))
+            (checked (nth-type (items (list-get-or types 0 (json-null))) 2))) #f)
+        "expected a tagged (Pair Bool (Pair T String))"
+        "expected a checked (Pair Bool T)")
+      (if precise
+        (string-join (list String "expected " (type-label (list-get-or expected index (json-null)))
+          ", got " (type-label (list-get-or types index (json-null)))) "")
+        (string-join (list String "invalid operand types for " op ": ["
+          (string-join (list-map types (fn-val type-label)) ", ") "]") ""))))
+    (problem "StaticError" message (start-of site))))
+
+(def check-op () ((op String) (args (List Json)) (types (List Json)) (span Json)) (Pair Json Json)
+  (begin
+    (let sig (signature (string-concat op "") (items (json-array types))))
+    (let expected (tail (json-array sig)))
+    (let arity (list-len expected))
+    (if (is-zero (list-len sig)) (pair (json-null) (json-null))
+      (if (if (lex-equal arity (list-len args)) (lex-equal arity (list-len types)) #f)
+        (if (same-node (json-array types) (json-array expected))
+          (pair (list-get-or sig 0 (json-null)) (json-null))
+          (pair (json-null) (mismatch op types expected span)))
+        (if (string-equal op "ok")
+          (pair (json-null) (front "unknown function ok" (child span 0)))
+          (begin
+            (let why (if (is-zero (list-len (host-signature op))) "malformed core expression"
+              "wrong host primitive arity"))
+            (pair (json-null) (front why span))))))))
