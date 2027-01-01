@@ -83,7 +83,7 @@ fn check_effects(document: &Path, snapshot: String) -> Result<(String, String)> 
         let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
         let mut check = || -> Result<()> {
             let (expr, binding) = form_parts(&t, &source)?;
-            let (probe, entry, ty) = session.probe(expr, &source, Some(document))?;
+            let (probe, entry, ty) = session.probe(expr, &source, document)?;
             let spelling = host::encode_type(&ty);
             validate_binding(&ty, &binding)?;
             // The initial probe drops its operand. Check an expression that
@@ -92,7 +92,7 @@ fn check_effects(document: &Path, snapshot: String) -> Result<(String, String)> 
             let depth = ty.callback_depth();
             let probe = if depth > 0 {
                 let wrapped = session.wrap(&entry, &spelling, &source[expr.start..expr.end]);
-                session.access.prepare(None, wrapped)?
+                session.prepare(wrapped)?
             } else {
                 probe
             };
@@ -151,7 +151,7 @@ pub fn inspect_editor(
                 .unwrap_or("No staged envelope in this draft.\n")
                 .to_owned();
             report.push_str("\nResidual definitions\n\n");
-            let text = ready.residual();
+            let text = ready.portable_residual();
             let mut end = (256 * 1024usize)
                 .saturating_sub(report.len() + 100)
                 .min(text.len());

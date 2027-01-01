@@ -6,7 +6,7 @@
 (import "../../stdlib/cmtt/syntax.risp" items head atom render copy-map)
 (import "../../stdlib/cmtt/diagnostics.risp" front problem number index-of)
 (import "../../stdlib/cmtt/executable.risp" normalize)
-(import "../../stdlib/cmtt/annotate.risp" check-sites)
+(import "../../stdlib/cmtt/annotate.risp" check-sites elaboration-error)
 (import "../../stdlib/cmtt/phases.risp" plan-templates stage-public finish-stage build-error)
 (import "trace.risp" stage-report)
 (export cmtt-plan cmtt-build cmtt-plan-source)
@@ -44,7 +44,7 @@
                     (json-object (map-put info "plan" (json-object plan))))
                   (json-object data))))
             (err why (front why (json-array loc))))))
-      (err why (front why (json-array loc))))))
+      (err why (elaboration-error why (json-array src) (json-array loc))))))
 
 ;; The same entry is testable from a source checkout on older binaries.
 (def cmtt-plan-source () ((source String)) Json

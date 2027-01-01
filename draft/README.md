@@ -4,6 +4,8 @@ This experimental editor format saves the source tree of an unfinished program, 
 
 The Python editor checks type equations and resolves bindings across ordinary functions, views, written templates and LF declarations. Inspection visits every written branch. For closed trees the editor sends expanded UTF-8 source over standard input to the [Risp CLI](../interpreter/cli.risp). [CMTT](../stdlib/cmtt/README.md) prepares staged programs and uses the existing interpreter to check ordinary code and replay LF proofs.
 
+Closed contextual drafts and staged drafts with imports use the Risp analyzer for static inspection. Open phased drafts accept `box` with explicit phase counts from 1 to 128. Imported signatures and compact contextual forms require a closed draft. Draft imports are resolved from the repository root because the editor sends source over stdin.
+
 ## Snapshot format
 
 Each UTF-8 snapshot has exactly the following five fields. Objects at any depth have distinct keys.

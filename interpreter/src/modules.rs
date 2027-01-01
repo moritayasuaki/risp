@@ -1,6 +1,6 @@
-//! File-relative imports for the ordinary language. Link before checking so
-//! type, ownership, effect and execution paths all see the same declarations.
-use crate::{analyze, prepare, Error, Kind, Ready, Result};
+//! File-relative imports for ordinary and contextual modules. Resolve runtime
+//! names in written templates and residual definitions with the same linker.
+use crate::{analyze, prepare, stage, tree, Error, Kind, Ready, Result};
 use risp_kernel::{binding_name, read, Node, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -205,6 +205,8 @@ struct Module {
     imports: Vec<Import>,
     names: BTreeSet<String>,
     exports: BTreeSet<String>,
+    declared: Option<BTreeMap<String, usize>>,
+    stage: Option<stage::Plan>,
 }
 
 impl Module {
@@ -223,6 +225,8 @@ impl Module {
             imports: Vec::new(),
             names: BTreeSet::new(),
             exports: BTreeSet::new(),
+            declared: None,
+            stage: None,
         };
         module
             .read_declarations(base, packages, imports)
@@ -245,6 +249,7 @@ impl Module {
                         return Err(front(t.start, format!("duplicate definition {name}")));
                     }
                 }
+                ("staged" | "contextual" | "lf", _) => {}
                 ("import", [path, rest @ ..]) => {
                     let Node::String(path) = &path.node else {
                         return Err(front(t.start, "expected quoted import path"));
@@ -286,38 +291,85 @@ impl Module {
                 _ => {
                     return Err(front(
                         t.start,
-                        "a linked module contains def, view, effect, import and export forms",
+                        "expected an ordinary declaration, import, export or staged envelope",
                     ))
                 }
             }
         }
-        self.exports = match exports {
-            Some(names) => {
-                for (name, &offset) in &names {
-                    if !self.names.contains(name) {
-                        return Err(front(offset, format!("undefined export {name}")));
+        self.declared = exports;
+        Ok(())
+    }
+
+    // Only a plan is made during loading. In particular, importing a
+    // contextual library must not cause "analyze" to run its generator.
+    fn plan(&mut self, reserved: &[String], interaction: Option<&BTreeSet<String>>) -> Result<()> {
+        let mut envelopes = self.forms.iter().filter(|t| crate::envelope(t));
+        if interaction.is_none() {
+            if let Some(lf) = self
+                .forms
+                .iter()
+                .find(|t| matches!(t.form(), Ok(("lf", _))))
+            {
+                return Err(front(
+                    lf.start,
+                    "inline LF cannot accompany import or export",
+                ));
+            }
+        }
+        if let Some(stage) = envelopes.next() {
+            if envelopes.next().is_some()
+                || self.declared.is_some()
+                || (interaction.is_none() && !self.names.is_empty())
+            {
+                return Err(front(stage.start, "staged envelope mixed with other items"));
+            }
+            let plan = stage::plan_linked(&self.text, stage, reserved)?;
+            if let Some(private) = interaction {
+                for decl in &plan.templates {
+                    if let ("def" | "view", [_, _, _, _, body]) = decl.form()? {
+                        check_interaction(body, private)?;
                     }
                 }
-                names.into_keys().collect()
             }
-            None => self.names.clone(),
-        };
+            self.exports = plan.public.iter().cloned().collect();
+            self.names.extend(self.exports.iter().cloned());
+            // Views and effects in the base are local names, not public
+            // entry points. Generated stubs will be bound by identity later.
+            for decl in &plan.templates {
+                if let ("view" | "effect", [name, ..]) = decl.form()? {
+                    self.names.insert(binding_name(name)?);
+                }
+            }
+            self.stage = Some(plan);
+        } else {
+            self.exports = self.names.clone();
+        }
+        if let Some(declared) = self.declared.take() {
+            for (name, &offset) in &declared {
+                if !self.exports.contains(name) {
+                    return Err(front(offset, format!("undefined export {name}")));
+                }
+            }
+            self.exports = declared.into_keys().collect();
+        }
         Ok(())
     }
 }
 
 type Scope = BTreeMap<String, String>;
-type Edits = Vec<(usize, usize, String)>;
+// Retain the token itself. Distinct generated references can have
+// identical byte ranges when the reader projects a synthetic call.
+type Edits<'a> = Vec<(&'a Tree, String)>;
 
-fn reference(
-    t: &Tree,
+fn reference<'a>(
+    t: &'a Tree,
     scope: Option<&Scope>,
     root_names: &BTreeSet<String>,
-    edits: &mut Edits,
+    edits: &mut Edits<'a>,
 ) -> Result<()> {
     let key = t.atom()?;
     match scope.and_then(|names| names.get(key)) {
-        Some(mapped) if mapped != key => edits.push((t.start, t.end, mapped.clone())),
+        Some(mapped) if mapped != key => edits.push((t, mapped.clone())),
         None if root_names.contains(key) => {
             let message = if scope.is_some() {
                 format!("{key} is outside this module's imports")
@@ -333,18 +385,30 @@ fn reference(
 
 // Effect families participate in ordinary imports and aliases. Only the
 // prefix is a module name. The operation and clause binders stay local.
-fn operation_reference(t: &Tree, scope: Option<&Scope>, edits: &mut Edits) -> Result<()> {
-    // The kernel resolves operation names in unlinked interaction probes.
-    let Some(scope) = scope else { return Ok(()) };
-    let (family, _) = t
+fn operation_reference<'a>(
+    t: &'a Tree,
+    scope: Option<&Scope>,
+    root: &BTreeSet<String>,
+    edits: &mut Edits<'a>,
+) -> Result<()> {
+    let (family, operation) = t
         .atom()?
         .split_once('.')
         .ok_or_else(|| front(t.start, "expected Effect.operation"))?;
+    let Some(scope) = scope else {
+        if root.contains(family) {
+            return Err(front(
+                t.start,
+                format!("{family} is private to the generated module"),
+            ));
+        }
+        return Ok(());
+    };
     let linked = scope
         .get(family)
         .ok_or_else(|| front(t.start, format!("unknown or unimported effect {family}")))?;
     if linked != family {
-        edits.push((t.start, t.start + family.len(), linked.clone()));
+        edits.push((t, format!("{linked}.{operation}")));
     }
     Ok(())
 }
@@ -357,11 +421,11 @@ pub(crate) fn check_interaction(t: &Tree, private: &BTreeSet<String>) -> Result<
 
 // Only global reference positions are rewritten. A local binder, quoted data
 // or a same-spelled type parameter has independent lexical meaning.
-fn expression(
-    t: &Tree,
+fn expression<'a>(
+    t: &'a Tree,
     scope: Option<&Scope>,
     root: &BTreeSet<String>,
-    edits: &mut Edits,
+    edits: &mut Edits<'a>,
 ) -> Result<()> {
     let Node::List(parts) = &t.node else {
         return Ok(());
@@ -369,7 +433,7 @@ fn expression(
     let Some((head, args)) = parts.split_first() else {
         return Ok(());
     };
-    let walk = |xs: &[Tree], edits: &mut Edits| -> Result<()> {
+    let walk = |xs: &'a [Tree], edits: &mut Edits<'a>| -> Result<()> {
         for x in xs {
             expression(x, scope, root, edits)?;
         }
@@ -385,7 +449,7 @@ fn expression(
         ("lambda" | "cont", [_, _, body]) => expression(body, scope, root, edits),
         ("resume", [_, arg]) => expression(arg, scope, root, edits),
         ("perform", [key, values @ ..]) => {
-            operation_reference(key, scope, edits)?;
+            operation_reference(key, scope, root, edits)?;
             walk(values, edits)
         }
         ("handle", [body, clauses @ ..]) => {
@@ -394,7 +458,7 @@ fn expression(
                 let [key, _, rhs] = clause.list()? else {
                     return Err(front(clause.start, "malformed handler clause"));
                 };
-                operation_reference(key, scope, edits)?;
+                operation_reference(key, scope, root, edits)?;
                 expression(rhs, scope, root, edits)?;
             }
             Ok(())
@@ -402,7 +466,7 @@ fn expression(
         ("ok" | "err", _) if scope.is_some_and(|names| !names.contains_key(op)) => {
             // Resolve these short constructor names in their own module.
             // A different module may define an ordinary function named ok or err.
-            edits.push((head.start, head.end, format!("result-{op}")));
+            edits.push((head, format!("result-{op}")));
             if op == "err" && args.len() == 2 {
                 expression(&args[1], scope, root, edits)
             } else {
@@ -447,11 +511,111 @@ enum SourceMap {
     },
 }
 
+// Keep generation lazy. A module graph can contain several staged
+// libraries, but every written template in the graph must pass the same
+// ordinary checker before its first generator runs.
+struct LinkedStage {
+    plan: stage::Plan,
+    scope: Scope,
+    namespace: String,
+    offset: usize,
+    file: usize,
+    root_names: BTreeSet<String>,
+}
+
+impl LinkedStage {
+    fn project(&self, defs: &[Tree], global: usize) -> Result<Vec<Tree>> {
+        let mut scope = self.scope.clone();
+        for def in defs {
+            let (_, [name, ..]) = def.form()? else {
+                return Err(front(def.start, "missing generated name"));
+            };
+            let n = binding_name(name)?;
+            scope
+                .entry(n.clone())
+                .or_insert_with(|| format!("{}{n}", self.namespace));
+        }
+        let mut edits = Vec::new();
+        for def in defs {
+            declaration(def, &scope, &self.root_names, &mut edits)?;
+        }
+        let mut remaining = edits.as_slice();
+        let linked = defs
+            .iter()
+            .map(|t| project_tree(t, &mut remaining, self.offset, global))
+            .collect();
+        if !remaining.is_empty() {
+            return Err(Error::new(
+                Kind::HostError,
+                self.offset,
+                "incomplete CMTT module projection",
+            ));
+        }
+        Ok(linked)
+    }
+}
+
+// The resolver visits reference positions in source order. Apply each edit
+// at its exact node, keeping spans even when two synthetic nodes have the
+// same source location. Nothing in a quote or a local binder gets renamed.
+fn project_tree<'a>(
+    t: &'a Tree,
+    edits: &mut &[(&'a Tree, String)],
+    local: usize,
+    global: usize,
+) -> Tree {
+    let node = if let Some(((_, value), rest)) = (*edits)
+        .split_first()
+        .filter(|(edit, _)| std::ptr::eq(edit.0, t))
+    {
+        *edits = rest;
+        Node::Atom(value.clone())
+    } else if let Node::List(xs) = &t.node {
+        Node::List(
+            xs.iter()
+                .map(|x| project_tree(x, edits, local, global))
+                .collect(),
+        )
+    } else {
+        t.node.clone()
+    };
+    Tree {
+        start: global + t.start.saturating_sub(local),
+        end: global + t.end.saturating_sub(local),
+        node,
+    }
+}
+
+fn declaration<'a>(
+    form: &'a Tree,
+    scope: &Scope,
+    root: &BTreeSet<String>,
+    edits: &mut Edits<'a>,
+) -> Result<()> {
+    match form.form()? {
+        ("effect", [n, ..]) => reference(n, Some(scope), root, edits),
+        ("def" | "view", [n, _, _, _, body]) => {
+            reference(n, Some(scope), root, edits)?;
+            expression(body, Some(scope), root, edits)
+        }
+        _ => Err(front(form.start, "malformed module declaration")),
+    }
+}
+
 /// Expanded ordinary source, with a public interface belonging to the entry file.
 pub struct LoadedSource {
     text: String,
     exports: Option<BTreeSet<String>>,
     map: SourceMap,
+    stages: Vec<LinkedStage>,
+}
+
+#[derive(Default)]
+struct Expansion {
+    items: Vec<Tree>,
+    proofs: Vec<Tree>,
+    entry: Option<stage::Image>,
+    pending: Option<Error>,
 }
 
 impl LoadedSource {
@@ -481,17 +645,130 @@ impl LoadedSource {
         error.offset = offset;
         crate::diagnostic::annotate(error, label, text)
     }
+    fn expand(&self, generate: bool) -> Result<Expansion> {
+        let mut stages = self.stages.iter();
+        let mut out = Expansion::default();
+        for t in read(&self.text)? {
+            if crate::envelope(&t) {
+                let link = stages.next().expect("one plan per linked envelope");
+                let local = |mut e: Error| {
+                    e.offset = t.start + e.offset.saturating_sub(link.offset);
+                    e
+                };
+                if generate {
+                    let SourceMap::Linked { files, .. } = &self.map else {
+                        unreachable!()
+                    };
+                    let image = stage::build(&files[link.file].1, &link.plan).map_err(local)?;
+                    out.items
+                        .extend(link.project(&image.residual, t.start).map_err(local)?);
+                    if link.namespace.is_empty() {
+                        out.entry = Some(image);
+                    }
+                } else {
+                    out.items
+                        .extend(link.project(&link.plan.templates, t.start).map_err(local)?);
+                    if out.pending.is_none() {
+                        out.pending = link.plan.check_pending().err().map(local);
+                    }
+                }
+            } else if matches!(t.form(), Ok(("lf", _))) {
+                out.proofs.push(t);
+            } else {
+                out.items.push(t);
+            }
+        }
+        Ok(out)
+    }
+
+    fn checked_templates(&self) -> Result<(Vec<Tree>, Vec<String>)> {
+        let written = self.expand(false)?;
+        let checked = risp_kernel::prepare_trees(&written.items)?;
+        if let Some(error) = written.pending {
+            return Err(error);
+        }
+        Ok((written.items, checked.public_names().to_vec()))
+    }
+
+    /// Compare the written templates without specializing or replaying LF.
+    pub fn comparison_image(&self) -> Result<String> {
+        if self.stages.is_empty() {
+            return crate::comparison_image(&self.text).map_err(|e| self.locate(e));
+        }
+        let templates = self.expand(false).map_err(|e| self.locate(e))?.items;
+        risp_compiler::comparison_image(&tree::source(&templates))
+    }
+
     pub fn analyze(&self) -> Result<Vec<String>> {
-        let mut names = analyze(&self.text).map_err(|e| self.locate(e))?;
+        let mut names = if self.stages.is_empty() {
+            analyze(&self.text)
+        } else {
+            self.checked_templates().map(|(_, names)| names)
+        }
+        .map_err(|e| self.locate(e))?;
         if let Some(exports) = &self.exports {
             names.retain(|n| exports.contains(n));
         }
         Ok(names)
     }
+
+    fn prepare_stages(&self) -> Result<Ready> {
+        let (templates, _) = self.checked_templates()?;
+        let Expansion {
+            items,
+            proofs,
+            entry,
+            ..
+        } = self.expand(true)?;
+        let core = risp_kernel::prepare_trees(&items)?;
+        let exports = self.exports.as_ref().expect("linked interface");
+        let public: Vec<_> = core
+            .public_names()
+            .iter()
+            .filter(|n| exports.contains(*n))
+            .cloned()
+            .collect();
+        crate::lf::check(&proofs, &core, &public)?;
+        let (stage_report, origins, unlinked_residual) = match entry {
+            Some(image) => (
+                Some(image.report),
+                image.origins,
+                Some(tree::source(&image.residual)),
+            ),
+            None => (None, crate::item_origins(&items)?, None),
+        };
+        Ok(Ready {
+            core,
+            public,
+            stage_report,
+            module_exports: None,
+            origins,
+            unlinked_residual,
+            residual: tree::source(&items),
+            metadata_source: Some(tree::source(&templates)),
+        })
+    }
     pub fn prepare(&self) -> Result<Ready> {
-        let mut ready = prepare(&self.text).map_err(|e| self.locate(e))?;
+        let mut ready = if self.stages.is_empty() {
+            prepare(&self.text)
+        } else {
+            self.prepare_stages()
+        }
+        .map_err(|e| self.locate(e))?;
         if let Some(exports) = &self.exports {
             ready.public.retain(|n| exports.contains(n));
+            if ready.stage_report.is_none() {
+                // Preserve declaration order, including when an ordinary
+                // entry imports a generated library.
+                ready.module_exports = Some(
+                    ready
+                        .origins
+                        .iter()
+                        .filter(|origin| exports.contains(&origin.name))
+                        .map(|origin| origin.name.clone())
+                        .collect(),
+                );
+            }
         }
         Ok(ready)
     }
@@ -502,16 +779,44 @@ fn at_module(error: Error, module: &Module) -> Error {
 }
 
 fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
+    link(id, input, imports, None)
+}
+
+/// The session supplies earlier declarations as a private context. Only
+/// the newly submitted envelope is materialized as REPL declarations.
+pub(crate) fn prepare_interaction(
+    input: String,
+    restricted: bool,
+    private: &BTreeSet<String>,
+    path: Option<&Path>,
+) -> Result<Ready> {
+    let imports = if restricted {
+        Imports::EmbeddedOnly
+    } else {
+        Imports::All
+    };
+    let id = SourceId::File(path.unwrap_or(Path::new("<repl>")).to_owned());
+    link(id, input, imports, Some(private))?.prepare()
+}
+
+fn link(
+    id: SourceId,
+    input: String,
+    imports: Imports,
+    interaction: Option<&BTreeSet<String>>,
+) -> Result<LoadedSource> {
     let text = mask_shebang(input);
     let forms = read(&text).map_err(|e| crate::diagnostic::annotate(e, &id.label(), &text))?;
-    if !forms
-        .iter()
-        .any(|t| matches!(t.form(), Ok(("import" | "export", _))))
+    if interaction.is_none()
+        && !forms
+            .iter()
+            .any(|t| matches!(t.form(), Ok(("import" | "export", _))))
     {
         return Ok(LoadedSource {
             text,
             exports: None,
             map: SourceMap::Single(id.label()),
+            stages: Vec::new(),
         });
     }
     let base = match &id {
@@ -520,8 +825,6 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
     };
     let mut packages = crate::packages::Resolver::default();
     let entry = Module::parse(id.clone(), text, forms, &base, &mut packages, imports)?;
-    let root_names = entry.names.clone();
-    let public = entry.exports.clone();
     let mut modules = Vec::new();
     let mut done = BTreeMap::new();
     let mut visiting = BTreeSet::from([id]);
@@ -566,14 +869,42 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
             modules.push(module);
         }
     }
+    // Reserve CMTT stems from the whole graph. This includes implicit
+    // imports and unresolved references in siblings of a generated module.
+    let mut reserved = BTreeSet::new();
+    for m in &modules {
+        if m.text.contains("__cm") {
+            let mut todo: Vec<_> = m.forms.iter().collect();
+            while let Some(t) = todo.pop() {
+                match &t.node {
+                    Node::Atom(n) if n.starts_with("__cm") => {
+                        reserved.insert(n.clone());
+                    }
+                    Node::List(xs) => todo.extend(xs.iter()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let reserved: Vec<_> = reserved.into_iter().collect();
+    let last = modules.len() - 1;
+    for (i, m) in modules.iter_mut().enumerate() {
+        let session = if i == last { interaction } else { None };
+        m.plan(&reserved, session).map_err(|e| at_module(e, m))?;
+    }
+    let root_names = modules[last].names.clone();
+    let public = modules[last].exports.clone();
     let mut prefix = "__risp_module_".to_string();
     while modules.iter().any(|m| m.text.contains(&prefix)) {
         prefix.push('_');
     }
     let mut output = String::new();
     let mut marks = Vec::new();
-    for (i, m) in modules.iter().enumerate() {
-        let is_entry = i + 1 == modules.len();
+    let mut stages = Vec::new();
+    for i in 0..modules.len() {
+        let (dependencies, tail) = modules.split_at_mut(i);
+        let m = &mut tail[0];
+        let is_entry = i == last;
         let symbol = |index: usize, n: &str| format!("{prefix}{index}_{n}");
         let mut scope: Scope = m
             .names
@@ -582,7 +913,7 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
             .collect();
         for imp in &m.imports {
             let j = done[&imp.from];
-            let target = &modules[j];
+            let target = &dependencies[j];
             let selected: Vec<_> = if imp.names.is_empty() {
                 target.exports.iter().map(|s| (s, s)).collect()
             } else {
@@ -612,35 +943,43 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
         let mut edits = Vec::new();
         for form in &m.forms {
             match form.form().map_err(|e| at_module(e, m))? {
-                ("effect", [n, ..]) => {
-                    reference(n, Some(&scope), &root_names, &mut edits)
-                        .map_err(|e| at_module(e, m))?;
-                }
-                ("def" | "view", [n, _, _, _, body]) => {
-                    reference(n, Some(&scope), &root_names, &mut edits)
-                        .map_err(|e| at_module(e, m))?;
-                    expression(body, Some(&scope), &root_names, &mut edits)
-                        .map_err(|e| at_module(e, m))?;
-                }
+                ("staged" | "contextual" | "lf", _) => {}
                 ("import" | "export", _) => {
                     let blank = m.text.as_bytes()[form.start..form.end]
                         .iter()
                         .map(|&b| if b == b'\n' { '\n' } else { ' ' })
                         .collect();
-                    edits.push((form.start, form.end, blank));
+                    edits.push((form, blank));
                 }
-                _ => {
-                    return Err(at_module(
-                        front(form.start, "malformed module declaration"),
-                        m,
-                    ))
-                }
+                _ => declaration(form, &scope, &root_names, &mut edits)
+                    .map_err(|e| at_module(e, m))?,
             }
         }
-        edits.sort_by_key(|e| e.0);
+        if let Some(plan) = m.stage.take() {
+            let offset = m
+                .forms
+                .iter()
+                .find(|t| crate::envelope(t))
+                .expect("planned envelope")
+                .start;
+            stages.push(LinkedStage {
+                plan,
+                scope,
+                file: i,
+                offset,
+                root_names: root_names.clone(),
+                namespace: if is_entry {
+                    String::new()
+                } else {
+                    symbol(i, "")
+                },
+            });
+        }
+        edits.sort_by_key(|e| e.0.start);
         let mut cursor = 0;
         marks.push((output.len(), 0, i));
-        for (start, end, replacement) in edits {
+        for (token, replacement) in edits {
+            let (start, end) = (token.start, token.end);
             output.push_str(&m.text[cursor..start]);
             marks.push((output.len(), start, i));
             output.push_str(&replacement);
@@ -653,6 +992,7 @@ fn load(id: SourceId, input: String, imports: Imports) -> Result<LoadedSource> {
     Ok(LoadedSource {
         text: output,
         exports: Some(public),
+        stages,
         map: SourceMap::Linked {
             files: modules
                 .into_iter()
@@ -789,7 +1129,8 @@ pub(crate) fn editor_export(path: &Tree, name: &str) -> Option<String> {
     };
     let text = id.read(&packages).ok()?;
     let forms = read(&text).ok()?;
-    let module = Module::parse(id, text, forms, base, &mut packages, imports).ok()?;
+    let mut module = Module::parse(id, text, forms, base, &mut packages, imports).ok()?;
+    module.plan(&[], None).ok()?;
     if !module.exports.contains(name) {
         return None;
     }
@@ -816,7 +1157,9 @@ mod tests {
     #[test]
     fn generated_helpers_are_private_only_in_reference_positions() {
         let private = BTreeSet::from(["hidden".to_string()]);
-        for form in read("(hidden 0) (fn-val hidden) ((inst hidden U32) 1)").unwrap() {
+        let references = "(hidden 0) (fn-val hidden) ((inst hidden U32) 1)
+            (via hidden) (perform hidden.log 1) (handle 2 (hidden.log (x k) x))";
+        for form in read(references).unwrap() {
             assert!(check_interaction(&form, &private).is_err());
         }
         for form in read("(quote (hidden 0)) (lambda ((hidden U32)) U32 hidden)").unwrap() {

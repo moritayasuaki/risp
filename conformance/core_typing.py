@@ -38,7 +38,7 @@ def main():
             # receives exactly the ordinary residual before any backend lowering.
             source=original
             if original.startswith("(staged"):
-                source=subprocess.check_output([emitter,"residual","-"],input=original,text=True)
+                source=subprocess.check_output([emitter,"residual","--raw","-"],input=original,text=True)
             f=Path(d)/"input.risp"
             f.write_text(source)
             rust=subprocess.run([emitter,"check",f],capture_output=True,text=True)

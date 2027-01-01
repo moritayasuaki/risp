@@ -9,7 +9,7 @@
 (import "../stdlib/cmtt/source.risp" read-source prepare-input module-text has-import)
 (import "../stdlib/cmtt/diagnostics.risp" program-result)
 (import "../stdlib/cmtt/binary.risp" risp-output risp-path)
-(import "pipeline.risp" compile-phase compile-source source-text compiler-input)
+(import "pipeline.risp" compile-phase-named compile-named source-text)
 (import "print.risp" show-forms)
 
 (def options () () (List (List String))
@@ -78,15 +78,14 @@
       (if (string-equal style "sexpr") #t (string-equal style "compact")) #t)
       "proof bundles require --view sexpr or compact"))
     (let producer (map-get-or flags "--producer" ""))
-    (let-ok source (if (string-equal producer "") (read-source file)
-      (produce file producer budget)))
+    (let-ok source (if (string-equal producer "") (read-source (string-concat file ""))
+      (produce (string-concat file "") producer budget)))
     (if proving
       (with-proof source budget (if full stop "phase") index style path)
       (begin
-        (let-ok output (if full (compile-source source budget stop)
+        (let-ok output (if full (compile-named file source budget stop)
           (begin
-            (let-ok forms (compiler-input source))
-            (let-ok tree (compile-phase forms budget index))
+            (let-ok tree (compile-phase-named file source budget index))
             (ok (list Json tree)))))
         (ok (print (show-forms output style)))))))
 

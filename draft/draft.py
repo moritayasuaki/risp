@@ -352,12 +352,27 @@ class Inspection:
             return is_string(x) or isinstance(x, list) and any(map(contains_string, x))
         need(not any(contains_string(x) for _, x in blocks), "unexpected string literal in LF")
         self.exports=[]
-        if any(form(x,"staged") for _,x in execs):
+        self.contextual=any(form(x,"contextual") for _,x in execs)
+        self.analyzed=False
+        if self.contextual or any(form(x,"staged") for _,x in execs):
+            # A closed contextual or linked buffer has no goals to infer.
+            # Let the Risp analyzer resolve aliases, contexts and named splices.
+            linked=any(form(x,"import") for _,x in execs)
+            if not self.ids and (self.contextual or linked):
+                kernel("analyze", source(self.forms)[0])
+                self.analyzed=True
+                return
+            need(not linked,"imported signatures require a closed draft",OutsideProfile)
             need(len(execs)==1,"staged envelope mixed with other executable items")
             p,st=execs[0]
-            need(len(st)>=4 and numeral(st[1]) and int(st[1])>0 and form(st[2],"base"),"invalid staged envelope")
-            self.last=int(st[1])
-            need(self.last<=256,"Limit(build): phase nesting")
+            if self.contextual:
+                need(len(st)>=2 and form(st[1],"phases",2),
+                     "open contextual drafts require an explicit phase count",OutsideProfile)
+            need(len(st)>=4 and form(st[2],"base"),"invalid staged envelope")
+            depth=st[1][1] if self.contextual else st[1]
+            need(numeral(depth) and int(depth)>0,"invalid staged envelope")
+            self.last=int(depth)
+            need(self.last<=128,"Limit(build): phase nesting")
             execs=[(p+(2,i),d) for i,d in enumerate(st[2][1:],1)]
             self.exports=[(p+(i,),e) for i,e in enumerate(st[3:],3)]
         checked=[]
@@ -739,8 +754,8 @@ class Inspection:
                 k=self.ty(e[1],p+(1,),phase,env,via,scalar=True)
                 self.equal(k,self.expr(e[2],p+(2,),phase,frames,(*via,("lift",p))))
                 return shape("Code",k)
-            if form(e,"code",4):
-                v=(*via,("code",p))
+            if form(e,"code",4) or (self.contextual and form(e,"box",4)):
+                v=(*via,(e[0],p))
                 with self.function_body():
                     local,params=self.params(e[1],p+(1,),phase+1,v)
                     k=self.ty(e[2],p+(2,),phase+1,{},v)
@@ -1057,7 +1072,7 @@ def edit(parent, forms, expansions=None):
 
 def check_edited(doc, expansions):
     inspection = Inspection(doc, expansions)
-    if not inspection.goals:
+    if not inspection.goals and not inspection.analyzed:
         kernel("analyze", source(inspection.forms)[0])
     return doc
 

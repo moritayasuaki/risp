@@ -176,7 +176,14 @@ risp> :effects (print "example")
 
 Bare expressions use the script interpreter, including its file and stream primitives. For example, `(read-line)` consumes the next line of standard input. A non-Unit result appears in the CLI's portable value syntax. A function value displays its type. Unit expressions such as `print` simply perform their effects.
 
-A session retains `def`, `view` and `import` declarations. A top-level `(let NAME EXPR)` evaluates its initializer once, infers its type and retains the resulting portable value. Supply `(let NAME TYPE EXPR)` to check a type annotation. Each new expression receives a fresh copy of these session values. Define functions with explicit parameters for values they need. Re-enter a binding or declaration to replace it. A failed type check leaves the previous definition available. A runtime error returns to the prompt and preserves host effects that completed before the error.
+Submit a complete `staged` or `contextual` envelope to install its public functions. Earlier definitions and imports are available to runtime templates. If a template, generator or inline proof fails, the session keeps its previous definitions. Private packages stay hidden when inspecting types, checking effects and evaluating expressions. For example, enter these two forms on consecutive lines.
+
+```risp
+(contextual (emit answer (box () U32 42)))
+(answer)
+```
+
+A session retains `def`, `view`, `effect` and `import` declarations. A top-level `(let NAME EXPR)` evaluates its initializer once, infers its type and retains the resulting portable value. Supply `(let NAME TYPE EXPR)` to check a type annotation. Each new expression receives a fresh copy of these session values. Define functions with explicit parameters for values they need. Re-enter a binding or declaration to replace it. A failed type check leaves the previous definition available. A runtime error returns to the prompt and preserves host effects that completed before the error.
 
 Use `:type EXPR` to check the result type and `:effects EXPR` to inspect the effects of evaluating that expression. Both commands only check the expression. `:help` lists the commands, `:reset` clears the session, and `:quit` or EOF exits. Piped sessions omit prompts. Diagnostics go to standard error. EOF inside an unfinished form produces an error exit.
 

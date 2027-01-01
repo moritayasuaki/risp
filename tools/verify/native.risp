@@ -62,7 +62,7 @@
     (let-ok linked (command (rustc) (list String "--edition=2024" "-Awarnings" file "-o" (string-concat exe ""))))
     (let-ok raw (command exe (list String)))
     (let-ok native (equal (string-trim raw) expected))
-    (let-ok core (command "target/debug/risp" (list String "residual" (string-concat path ""))))
+    (let-ok core (command "target/debug/risp" (list String "residual" "--raw" (string-concat path ""))))
     (let-ok lowered (try-write-file (string-concat residual "") core))
     (let-ok stored (try-write-file (string-concat observed "") (string-concat raw "")))
     (let check (append (list String "return" residual (string-concat observed ""))

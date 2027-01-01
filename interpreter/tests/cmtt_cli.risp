@@ -181,3 +181,101 @@
     (let-ok bad (report (list String "--in-process" "check" "--json" "-")
       "(import \"std/test\" expect) (def f () () U32 42)" 1))
     (expect (string-equal (atom (part bad "checker")) "risp-restricted") "retried through native linker")))
+
+(def linked-example () () String "interpreter/tests/cmtt/runtime.risp")
+
+(def checked-answer () ((source String)) (Result Unit)
+  (begin
+    (let-ok names (risp-output (list String (risp-path) "check" "-") (string-concat source "") "invalid output"))
+    (let-ok private (expect (string-equal (string-trim names) "Ready (answer)") "a helper or import leaked"))
+    (let-ok value (risp-output (list String (risp-path) "run" "-" "answer") source "broken alias"))
+    (expect (string-equal (string-trim value) "(word 42)") value)))
+
+(def test-contextual-import-cross-entry-points () () (Result Unit)
+  (begin
+    (let-ok names (cli (list String "--budget" "0" "analyze" (linked-example)) "" 0))
+    (let-ok static (expect (string-equal names "Analyzed (answer)") names))
+    (let-ok desc (report (list String "describe" (linked-example)) "" 0))
+    (let summary (copy-map desc))
+    (let-ok runnable (checked-answer (atom (map-get-or summary "residual" (json-null)))))
+    (let-ok raw (cli (list String "residual" "--raw" (linked-example)) "" 0))
+    (let-ok replay (expect (if (string-contains raw "(export ") #f (string-contains raw "(def answer "))
+      "raw replay image should contain just definitions"))
+    (let-ok repl (cli (list String "repl" (linked-example)) "(answer)\n:quit\n" 0))
+    (let-ok called (expect (string-equal repl "(word 42)") repl))
+    (let-ok trace (report (list String "editor" "--linked" "stages" (linked-example)) "" 0))
+    (let-ok same (expect (same-node (part (part trace "program") "origins") (map-get-or summary "origins" (json-null)))
+      "editor and CLI origins differ"))
+    (let-ok jump (report (list String "editor" "--linked" "definition" (linked-example) "107") "" 0))
+    (let selected (copy-map (part jump "symbol")))
+    (let-ok kind (expect (string-equal (atom (map-get-or selected "kind" (json-null))) "import")
+      "import alias did not resolve"))
+    (expect (string-equal (json-stringify (map-get-or selected "start" (json-null))) "33")
+      "wrong byte position for import alias")))
+
+(def test-compiler-contextual-import () () (Result Unit)
+  (begin
+    (let-ok text (cli (list String "compile" (linked-example) "--emit" "residual") "" 0))
+    (let-ok residual (checked-answer text))
+    (let-ok phase (cli (list String "compile" (linked-example) "--phase" "0") "" 0))
+    (let-ok alias (expect (string-contains phase "(bump 40)") phase))
+    (let-ok lowered (cli (list String "compile" (linked-example) "--emit" "lowered") "" 0))
+    (checked-answer lowered)))
+
+(def test-linked-boundaries-and-diagnostics () () (Result Unit)
+  (begin
+    (let-ok restricted (report (list String "editor" "check" (linked-example)) "" 1))
+    (let-ok local (expect (string-equal (atom (part restricted "checker")) "risp-restricted")
+      "default editor must not load files"))
+    (let-ok limited (report (list String "--budget" "0" "check" "--json" (linked-example)) "" 1))
+    (let-ok bound (expect (string-equal (json-stringify (part limited "offset")) "92")
+      "lost build site after import"))
+    (let header "(import \"interpreter/tests/cmtt/math.risp\" plus-two)\n")
+    (let-ok build (report (list String "check" "--json" "-") (string-concat (string-concat header "")
+      "(staged 1 (base) (emit x () U32 (lift U32 (plus-two 40))))") 1))
+    (let-ok forbid (expect (string-contains (atom (part build "message")) "unsupported build operation")
+      "runtime import reached the generator"))
+    (let-ok invalid (report (list String "--budget" "0" "check" "--json" "-") (string-concat header
+      "(contextual (phases 1) (base) (emit x () U32 (box () U32 (plus-two #f))))") 1))
+    (let issue (copy-map invalid))
+    (let-ok template (expect (string-equal (atom (map-get-or issue "class" (json-null))) "StaticError")
+      (json-stringify (json-object issue))))
+    (expect (string-equal (json-stringify (map-get-or issue "column" (json-null))) "68") "lost template column")))
+
+(def test-written-metadata-and-ordinary-exports () () (Result Unit)
+  (begin
+    (let-ok meta (cli (list String "--budget" "0" "metadata" (example)) "" 0))
+    (let-ok written (expect (string-contains meta "fn build") "metadata specialized its input"))
+    (let-ok linked (cli (list String "--budget" "0" "metadata" (linked-example)) "" 0))
+    (let-ok static (expect (string-contains linked "40u32") "metadata lost a written template"))
+    (let-ok text (cli (list String "residual" "-") (string-concat
+      "(import \"interpreter/tests/cmtt/math.risp\" plus-two) (effect Log (log (String) Unit)) "
+      "(def answer () () U32 (plus-two 40)) (export answer Log)") 0))
+    (let-ok visible (expect (string-contains text "(export Log answer)") "missing public effect"))
+    (checked-answer text)))
+
+(def test-staged-output-retains-imports-and-collision-free-names () () (Result Unit)
+  (begin
+    (let-ok staged (cli (list String "--budget" "0" "compile" (linked-example) "--emit" "staged") "" 0))
+    (let-ok reentered (cli (list String "compile" "-" "--emit" "residual") staged 0))
+    (let-ok result (checked-answer reentered))
+    (let input (string-concat "(import \"interpreter/tests/cmtt/math.risp\" (plus-two as __cm-package-0))\n"
+      "(contextual (phases 1) (base) (emit answer () U32 (box () U32 (__cm-package-0 40))))"))
+    (let-ok output (cli (list String "residual" "-") input 0))
+    (let-ok fresh (expect (string-contains output "(def __cm0-package-0 ") "generated name shadowed an alias"))
+    (checked-answer output)))
+
+(def test-contextual-import-preserves-dependency-diagnostics () () (Result Unit)
+  ((inst with-temp-file Unit) (lambda ((file String)) (Result Unit)
+    (begin
+      (let-ok bad (try-write-file (string-concat file "") "(def label () () String \"雪\")\r\n(def bad () () U32 #f)"))
+      (let source (string-join (list String "(import " (json-stringify (json-string (string-concat file "")))
+        " bad)\n(contextual (phases 1) (base) (emit test () U32 (box () U32 (bad))))") ""))
+      (let-ok result (report (list String "check" "--json" "-") source 1))
+      (let data (copy-map result))
+      (let-ok path (expect (string-contains (atom (map-get-or data "file" (json-null))) (path-name file))
+        "wrong file in dependency diagnostic"))
+      (let-ok line (expect (string-equal (json-stringify (map-get-or data "line" (json-null))) "2")
+        "wrong dependency line"))
+      (expect (string-equal (json-stringify (map-get-or data "column" (json-null))) "20")
+        (json-stringify (json-object data)))))))

@@ -1,0 +1,76 @@
+;; Split at the module boundary once, before choosing a checker. An import
+;; supplies runtime names only. It never becomes a generator expression.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" head items join-args)
+(import "diagnostics.risp" front)
+(import "locations.risp" project-site)
+(import "phase-core.risp" after-fields)
+(export split-unit with-import-sites)
+
+(def split-unit () ((forms (List Json)) (spans (List Json))) (Map Json)
+  (begin
+    (let-mut code (list Json))
+    (let-mut sites (list Json))
+    (let-mut proofs (list Json))
+    (let-mut proof-sites (list Json))
+    (let-mut imports (list Json))
+    (let-mut import-sites (list Json))
+    (let-mut envelope (json-null))
+    (let-mut tree (json-null))
+    (let-mut linked #f)
+    (let-mut i 0)
+    (for-each form forms
+      (begin
+        (let row (list Json form))
+        (let tag (head (list-get-or row 0 (json-null))))
+        (let site (list-get-or spans i (json-null)))
+        (drop (if (string-equal tag "lf")
+          (begin
+            (assign-root proofs (list-push proofs (list-get-or row 0 (json-null))))
+            (assign-root proof-sites (list-push proof-sites site))
+            (unit))
+          (begin
+            (drop (if (string-equal tag "import")
+              (begin
+                (assign-root linked #t)
+                (assign-root imports (list-push imports (list-get-or row 0 (json-null))))
+                (assign-root import-sites (list-push import-sites (list-get-or spans i (json-null))))
+                (unit))
+              (if (string-equal tag "export") (begin (assign-root linked #t) (unit))
+                (if (if (string-equal tag "staged") #t (string-equal tag "contextual"))
+                  (if (string-equal (json-kind envelope) "null")
+                    (begin
+                      (assign-root envelope (list-get-or spans i (json-null)))
+                      (assign-root tree (list-get-or row 0 (json-null)))
+                      (unit)) (unit)) (unit)))))
+            (assign-root code (list-push code (list-get-or row 0 (json-null))))
+            (assign-root sites (list-push sites site))
+            (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let generated (if (string-equal (json-kind envelope) "null") #f #t))
+    (let location (list Json envelope))
+    (let issue (if (if generated (if (lex-equal (list-len code) (add 1 (list-len imports))) #f #t) #f)
+      (front "staged envelope mixed with other items" (list-get-or location 0 (json-null)))
+      (if (if linked (if (is-zero (list-len proofs)) #f #t) #f)
+        (front "inline LF cannot accompany import or export" (list-get-or proof-sites 0 (json-null)))
+        (json-null))))
+    (let code-data (map-put (map-put (map-empty Json) "code" (json-array code)) "sites" (json-array sites)))
+    (let deps (map-put (map-put code-data "imports" (json-array imports)) "importSpans" (json-array import-sites)))
+    (let blocks (map-put (map-put deps "proofs" (json-array proofs)) "proofSpans" (json-array proof-sites)))
+    (let raw (map-put (map-put blocks "tree" tree) "envelope" (list-get-or location 0 (json-null))))
+    (map-put raw "issue" issue)))
+
+;; The template pass prepends placeholder positions for trusted runtime
+;; imports. Fill them from the source file without shifting template spans.
+(def with-import-sites () ((imports (List Json)) (check (Fn ((List Json) Json) Json)))
+    (Fn ((List Json) Json) Json)
+  (lambda ((defs (List Json)) (span Json)) Json
+    (if (if (is-zero (list-len imports)) #t (string-equal (json-kind span) "null"))
+      (invoke check defs span)
+      (begin
+        (let row (items span))
+        (let fields (items (list-get-or row 2 (json-null))))
+        (let rest (after-fields fields (list-len imports)))
+        (let sites (join-args (items (json-array imports)) rest))
+        (invoke check defs (project-site (json-array row) sites))))))

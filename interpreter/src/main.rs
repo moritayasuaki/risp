@@ -37,7 +37,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
-const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp edit [FILE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp tasks [ARG...]  (run ./tasks.risp in a trusted project)\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check [--json] FILE\nrisp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG...]\nrisp build-restricted FILE [-o EXECUTABLE]\nrisp analyze|describe|origins|residual|metadata|flow-graphs|certificate|control-certificate FILE\nrisp prove [--json] PROGRAM CONTRACT.lf\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
+const USAGE:&str="risp FILE [ARG...]\nrisp run FILE -- [ARG...]\nrisp emit-script FILE\nrisp build FILE [-o EXECUTABLE]\nrisp edit [FILE]\nrisp repl\nrisp test [FILE|DIRECTORY ...]\nrisp tasks [ARG...]  (run ./tasks.risp in a trusted project)\nrisp pkg init|search|add|sync|list|pack|publish [ARGS...]\nrisp check [--json] FILE\nrisp restricted FILE [--read PATH] [--write PATH] [--write-once PATH] [--stderr] [--json] -- [ARG...]\nrisp build-restricted FILE [-o EXECUTABLE]\nrisp residual [--raw] FILE\nrisp analyze|describe|origins|metadata|flow-graphs|certificate|control-certificate FILE\nrisp prove [--json] PROGRAM CONTRACT.lf\nrisp effects FILE NAME [--stage N]\nrisp run|trace FILE NAME [--type TYPE]... [--steps N] [--trap-int] [--trap-term] [HOST_VALUE]...\nrisp emit FILE [NAME [--type TYPE]... [HOST_VALUE]...]\nUse - as FILE to read source from stdin.";
 fn origins_json(ready: &risp_interpreter::Ready) -> String {
     // Every emitted string is a §2 identifier or an implementation tag.
     let rows = ready
@@ -217,6 +217,8 @@ fn run() -> Result<u8, Box<dyn Error>> {
     } else {
         ("script".to_owned(), first)
     };
+    let raw = op == "residual" && file == "--raw";
+    let file = if raw { argv.next().ok_or(USAGE)? } else { file };
     let input = if matches!(op.as_str(), "restricted" | "build-restricted") {
         modules::load_restricted_file(Path::new(&file))?
     } else if op == "script" && file == risp_kernel::SQLITE_REQUEST {
@@ -233,10 +235,7 @@ fn run() -> Result<u8, Box<dyn Error>> {
         return Ok(0);
     }
     if op == "metadata" && argv.len() == 0 {
-        print!(
-            "{}",
-            risp_interpreter::comparison_image(input.source()).map_err(|e| input.locate(e))?
-        );
+        print!("{}", input.comparison_image()?);
         return Ok(0);
     }
     let ready = input.prepare()?;
@@ -340,11 +339,12 @@ fn run() -> Result<u8, Box<dyn Error>> {
             println!(
                 r#"{{"status":"Ready","public":[{}],"residual":{},"origins":{}}}"#,
                 names,
-                json_string(ready.residual()),
+                json_string(&ready.portable_residual()),
                 origins_json(&ready)
             );
         }
-        ("residual", None) => println!("{}", ready.residual()),
+        ("residual", None) if raw => println!("{}", ready.residual()),
+        ("residual", None) => println!("{}", ready.portable_residual()),
         ("emit", None) => print!("{}", ready.emit_module()?),
         ("emit-script", None) => print!("{}", ready.emit_script()?),
         ("run" | "trace" | "emit", Some(name)) => {

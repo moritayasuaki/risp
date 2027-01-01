@@ -20,7 +20,13 @@ pub use risp_kernel::{
 pub struct Ready {
     core: risp_kernel::Ready,
     public: Vec<String>,
+    // A linked ordinary module can export views and effects as well as
+    // functions. They are importable but are never callable entry points.
+    module_exports: Option<Vec<String>>,
     residual: String,
+    // REPL probes retain the original import scope instead of re-importing
+    // the already flattened dependencies of a generated module.
+    pub(crate) unlinked_residual: Option<String>,
     metadata_source: Option<String>,
     stage_report: Option<String>,
     origins: Vec<Origin>,
@@ -118,6 +124,8 @@ pub fn prepare(input: &str) -> Result<Ready> {
             core,
             public: image.public,
             residual: tree::source(&image.residual),
+            module_exports: None,
+            unlinked_residual: None,
             metadata_source: Some(image.metadata),
             stage_report: Some(image.report),
             origins: image.origins,
@@ -139,6 +147,8 @@ pub fn prepare(input: &str) -> Result<Ready> {
             core,
             public,
             residual,
+            module_exports: None,
+            unlinked_residual: None,
             metadata_source: None,
             stage_report: None,
             origins: item_origins(&items)?,
@@ -190,9 +200,28 @@ impl Ready {
     pub fn origins(&self) -> &[Origin] {
         &self.origins
     }
+    /// Raw kernel input for verification tools. It has no export filter.
     pub fn residual(&self) -> &str {
         &self.residual
     }
+    /// A module which can be read back without making linked definitions
+    /// or generated packages callable through the public interface.
+    pub fn portable_residual(&self) -> String {
+        let exports = match &self.module_exports {
+            Some(names) => names,
+            None if self.stage_report.is_some() => &self.public,
+            None => return self.residual.clone(),
+        };
+        let mut text = self.residual.clone();
+        text.push_str("\n(export");
+        for name in exports {
+            text.push(' ');
+            text.push_str(name);
+        }
+        text.push(')');
+        text
+    }
+
     fn public_call(&self, name: &str) -> Result<()> {
         if self.public.iter().any(|s| s == name) {
             Ok(())

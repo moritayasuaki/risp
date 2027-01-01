@@ -21,6 +21,26 @@
     (let tagged (map-put (offsets site) "kind" (json-string kind)))
     (map-put env key (json-object (map-put tagged "declaration" tree)))))
 
+;; An explicit import or rename introduces a local binding. A wildcard
+;; import has no local identifier to jump to in this buffer.
+(def import-bindings () ((env (Map Json)) (row (List Json)) (sites (List Json))) (Map Json)
+  (begin
+    (let-mut table env)
+    (let-mut i 0)
+    (for-each item (items (json-array row))
+      (begin
+        (drop (if (i64-ge (u32-to-i64 i) +2)
+          (begin
+            (let alias (string-equal (json-kind item) "array"))
+            (let name (if alias (atom (list-get-or (items item) 2 (json-null))) (atom item)))
+            (let site (child (json-array sites) i))
+            (assign-root table (register table (string-concat "core:" name) "import"
+              (if alias (child site 2) site) (json-array row)))
+            (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    table))
+
 ;; LF and executable names have independent namespaces. Keep the original
 ;; emit, never a generated wrapper or a private helper, as the jump target.
 (def collect () ((env (Map Json)) (tree Json) (span Json)) (Map Json)
@@ -30,6 +50,7 @@
     (let op (head (json-array row)))
     (let proof (if (string-equal op "family") #t
       (if (string-equal op "theorem") #t (string-equal op "rule"))))
+    (if (string-equal op "import") (import-bindings env row sites)
     (if (if proof #t (if (string-equal op "def") #t
           (if (string-equal op "emit") #t (string-equal op "letbox"))))
       (begin
@@ -39,7 +60,7 @@
       (if (if (string-equal op "base") #t (if (string-equal op "staged") #t
           (if (string-equal op "contextual") #t (string-equal op "lf"))))
         (collect-all env (tail (json-array row)) (tail (list-get-or sites 2 (json-null))))
-        env))))
+        env)))))
 
 (def collect-all () ((env (Map Json)) (nodes (List Json)) (sites (List Json))) (Map Json)
   (begin
@@ -176,8 +197,8 @@
     (let staged (if (is-zero (list-len (items (map-get-or data "phases" (json-null))))) #f #t))
     (let syntax (map-get-or data "input" (json-null)))
     (let spans (map-get-or data "spans" (json-null)))
-    (let nodes (if staged (list Json syntax) (items syntax)))
-    (let sites (if staged (list Json spans) (items spans)))
+    (let nodes (if staged (list-push (items (map-get-or data "imports" (json-null))) syntax) (items syntax)))
+    (let sites (if staged (list-push (items (map-get-or data "importSpans" (json-null))) spans) (items spans)))
     (let n (list-len nodes))
     (let roots (join-args nodes (items (map-get-or data "proofs" (json-null)))))
     (let ranges (join-args sites (items (map-get-or data "proofSpans" (json-null)))))

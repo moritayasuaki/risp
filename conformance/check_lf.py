@@ -93,20 +93,20 @@ class Elaborator:
 def check_case(runner,text,expected,writer=False):
     program=forms(text)
     erased="\n".join(source(x) for x in program if x[0]!="lf")
-    def call(cmd,s):
-        return subprocess.run([runner,cmd,"-"],input=s,text=True,capture_output=True)
+    def call(cmd,s,*flags):
+        return subprocess.run([runner,cmd,*flags,"-"],input=s,text=True,capture_output=True)
     verdict=call("check",text)
     actual=verdict.returncode==0
     if actual!=expected or (not expected and not verdict.stderr.startswith(("StaticError","FrontError"))):
         raise ValueError(f"Rust did not report the expected verdict: {verdict.stderr}")
-    residual=call("residual",erased)
+    residual=call("residual",erased,"--raw")
     if residual.returncode:
         raise ValueError(residual.stderr)
     public_result=call("check",erased)
     if public_result.returncode:
         raise ValueError(public_result.stderr)
     if expected:
-        with_proofs=call("residual",text)
+        with_proofs=call("residual",text,"--raw")
         if with_proofs.returncode or forms(with_proofs.stdout)!=forms(residual.stdout) or verdict.stdout!=public_result.stdout:
             raise ValueError("accepted proof declarations changed the residual or public map")
     public=public_result.stdout.strip().removeprefix("Ready (").removesuffix(")").split()

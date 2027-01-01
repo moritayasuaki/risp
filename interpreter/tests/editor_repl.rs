@@ -27,12 +27,23 @@ impl EditorProject {
         let cwd = self.0.join("project");
         let snapshot = self.0.join("snapshot");
         fs::write(&snapshot, source).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_risp"))
-            .args(["repl", mode])
-            .env("RISP_EDITOR_TEST_SECRET", "secret-test-value")
-            .arg(cwd.join("lesson.risp"))
-            .arg(snapshot)
-            .current_dir(cwd)
+        self.interact(
+            Command::new(env!("CARGO_BIN_EXE_risp"))
+                .args(["repl", mode])
+                .env("RISP_EDITOR_TEST_SECRET", "secret-test-value")
+                .arg(cwd.join("lesson.risp"))
+                .arg(snapshot),
+            input,
+        )
+    }
+
+    fn terminal(&self, input: &str) -> Output {
+        self.interact(Command::new(env!("CARGO_BIN_EXE_risp")).arg("repl"), input)
+    }
+
+    fn interact(&self, command: &mut Command, input: &str) -> Output {
+        let mut child = command
+            .current_dir(self.0.join("project"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -290,4 +301,138 @@ fn contextual_wrappers_do_not_gain_file_access_in_the_console() {
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(errors.contains("permission denied: write-file"), "{errors}");
     assert!(!project.0.join("project/notes.txt").exists());
+}
+
+#[test]
+fn terminal_installs_contextual_and_staged_modules_in_the_current_session() {
+    let project = EditorProject::new();
+    let output = project.terminal(
+        r#"(let saved 20)
+(def twice () ((x U32)) U32 (add x x))
+(staged 1 (base)
+  (emit bump (U32) U32 (code ((x U32)) U32 (add (twice x) 1))))
+(contextual (phases 1) (base)
+  (emit finish (U32) U32 (box ((y U32)) U32 (add (bump y) 1))))
+:type (finish saved)
+:effects (finish saved)
+(finish saved)
+(bump saved)
+:reset
+(contextual (emit answer (box () U32 42))) (answer)
+"#,
+    );
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"U32\n()\n(word 42)\n(word 41)\n(word 42)\n");
+}
+
+#[test]
+fn failed_replacement_and_private_references_leave_the_old_session_usable() {
+    let project = EditorProject::new();
+    let output = project.terminal(
+        r#"(contextual (emit inc (box ((x U32)) U32 (add x 1))))
+(staged 1 (base) (emit inc (U32) U32 (code ((x U32)) U32 (add x 2)))) (lf (theorem wrong (Returns (core inc) 41 42) (by-run inc 41 32))) (print "must not run")
+(inc 41)
+(contextual (phases 1) (base) (emit leak () U32 (box () U32 (__cm-package-0 1))))
+(contextual (emit inc (box ((x U32)) U32 #f)))
+(inc 41)
+"#,
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"(word 42)\n(word 42)\n");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("LF type mismatch"), "{errors}");
+    assert!(
+        errors.contains("private to the generated module"),
+        "{errors}"
+    );
+    assert!(errors.matches("StaticError").count() >= 2, "{errors}");
+}
+
+#[test]
+fn replaced_wrappers_release_their_obsolete_templates() {
+    let project = EditorProject::new();
+    let output = project.terminal(
+        r#"(def node () () U32 41)
+(staged 1 (base) (emit answer () U32 (code () U32 (node))))
+(answer)
+(staged 1 (base) (emit answer () U32 (lift U32 42)))
+(def node () () Bool #t)
+(answer)
+(node)
+"#,
+    );
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"(word 41)\n(word 42)\n(boolean #t)\n");
+}
+
+#[test]
+fn editor_preserves_import_aliases_for_generated_functions_and_interactions() {
+    let project = EditorProject::new();
+    let output = project.run(
+        r#"(import "std/core" (singleton-symbol as one))
+(contextual (phases 1) (base)
+  (emit make (Symbol) Datum (box ((s Symbol)) Datum (one s))))"#,
+        r#":type (one (symbol x))
+:type (make (symbol x))
+(staged 1 (base) (emit another () Datum (code () Datum (one (symbol y)))))
+:type (another)
+"#,
+    );
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"Datum\nDatum\nDatum\n");
+}
+
+#[test]
+fn explicit_exports_survive_residual_round_trip_into_the_editor() {
+    let project = EditorProject::new();
+    let module = "(contextual (emit answer (box () U32 42)))";
+    let residual = risp_interpreter::prepare(module)
+        .unwrap()
+        .portable_residual();
+    for source in [module, residual.as_str()] {
+        let output = project.run(
+            source,
+            "(answer)\n(__cm-package-0)\n(def other () () U32 (answer))\n(other)\n",
+        );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"(word 42)\n(word 42)\n");
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            errors.contains("private to the generated module"),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn generated_calls_report_the_original_operand_instead_of_the_synthetic_probe() {
+    let project = EditorProject::new();
+    let module = "(contextual (emit answer (box () U32 42)))";
+    let out = project.run(&format!("{module}\n\n(add (answer) #t)"), "");
+    assert!(!out.status.success());
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("lesson.risp:3:15"), "{error}");
+    assert!(!error.contains("(begin (drop"), "{error}");
+
+    let out = project.terminal(&format!("{module}\n(add (answer) #t)\n(answer)\n"));
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"(word 42)\n");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("<repl>:1:15"), "{error}");
+    assert!(!error.contains("(begin (drop"), "{error}");
 }

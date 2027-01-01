@@ -6,7 +6,7 @@
 (import "analyze.risp" analyze-with)
 (import "syntax.risp" atom items head copy-map render)
 (import "direct.risp" check-linked-file)
-(import "phase-core.risp" host-forms)
+(import "link.risp" linked-check link-image)
 (import "prepare.risp" prepare-with host-program mask-spans)
 (import "diagnostics.risp" problem during diagnostic issue-text)
 (export load-source read-source named-report prepare-input analyze-input has-import module-text)
@@ -87,19 +87,30 @@
 
 (def analyze-input () ((file String) (source String)) (Result (List Json))
   (analyze-with (string-concat source "") (lambda ((forms (List Json)) (span Json)) Json
-    (if (named-module (string-concat file "") (items (json-array forms)))
-      (check-saved (string-concat file "") (string-concat source "")) (host-forms forms span)))))
+    (begin
+      ;; Only an ordinary module has a synthetic root without byte offsets.
+      (let sites (items span))
+      (let ordinary (string-equal (json-kind (list-get-or sites 0 (json-null))) "null"))
+      (if (if ordinary (named-module (string-concat file "") (items (json-array forms))) #f)
+        (check-saved (string-concat file "") (string-concat source ""))
+        (linked-check (string-concat file "") forms (json-array sites)))))))
 
 (def prepare-input () ((file String) (source String) (budget U32) (local Bool)) Json
   (if local (restricted-report source budget)
-    (prepare-with source budget (fn-val normalize) (fn-val host-forms)
-      (lambda ((text String) (image Json) (generated Bool)) Json
-        (begin
-          (let data (copy-map image))
-          (let linked (if generated #f (named-module (string-concat file "")
-            (items (map-get-or data "forms" (json-null))))))
-          (if linked (check-saved (string-concat file "") text)
-            (host-program text (json-object data) generated)))))))
+    (begin
+      (let root (string-concat file ""))
+      (let label (string-concat file ""))
+      (let result (prepare-with source budget (fn-val normalize)
+        (lambda ((forms (List Json)) (span Json)) Json
+          (linked-check (string-concat root "") forms span))
+        (lambda ((text String) (image Json) (generated Bool)) Json
+          (begin
+            (let data (copy-map image))
+            (let linked (if generated #f (named-module (string-concat label "")
+              (items (map-get-or data "forms" (json-null))))))
+            (if linked (check-saved (string-concat label "") text)
+              (host-program text (json-object data) generated))))))
+      (link-image file result))))
 
 ;; Leave diagnostics in an imported file attached to that file.
 (def named-report () ((file String) (report Json)) Json

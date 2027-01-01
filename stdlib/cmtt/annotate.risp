@@ -1,10 +1,150 @@
 ;; Attach positions to checked operators, before evaluation can select,
 ;; duplicate or discard syntax. Pair by occurrence, never by spelling.
-(import "syntax.risp" items head atom same-node)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" items head atom same-node copy-map)
+(import "context.risp" ordered-arguments arity ground)
 (import "locations.risp" child located plain offsets project-site)
-(import "compact-spans.risp" compact-generator actuals)
+(import "compact-spans.risp" compact-generator compact-sites compact-envelope actuals)
 (import "std/test" expect)
-(export annotate compact-module check-sites)
+(import "diagnostics.risp" front)
+(export annotate compact-module check-sites elaboration-error)
+
+;; A failed normalization returns a message, with no elaborated tree to
+;; project. Refine only a matching error in its syntactic position.
+(def invalid-type () ((ty Json)) Bool
+  (match-result (ground ty) (ok _ #f) (err _ #t)))
+
+(def type-site () ((op String) (row (List Json)) (loc (List Json))) Json
+  (if (string-equal op "let")
+    (if (invalid-type (list-get-or (items (list-get-or row 1 (json-null))) 1 (json-null)))
+      (child (child (json-array loc) 1) 1) (json-null))
+    (begin
+      (let box (string-equal op "box"))
+      (let index (if box 1 2))
+      (let field-index (if box 1 (if (string-equal (json-kind (list-get-or row 1 (json-null))) "string") 1 2)))
+      (let-mut found (json-null))
+      (let-mut i 0)
+      (for-each param (items (list-get-or row index (json-null)))
+        (begin
+          (drop (if (if (string-equal (json-kind found) "null") (string-equal (json-kind param) "array") #f)
+            (if (invalid-type (list-get-or (items param) field-index (json-null)))
+              (begin
+                (assign-root found (child (child (child (json-array loc) index) i) field-index))
+                (unit)) (unit)) (unit)))
+          (assign-root i (add i 1))
+          (unit)))
+      (if (if box (if (string-equal (json-kind found) "null") (invalid-type (list-get-or row 2 (json-null))) #f) #f)
+        (child (json-array loc) 2) found))))
+
+;; The empty key cannot be a source name. It carries the current schema
+;; while visiting a generic box, so repeated weakenings remain distinct.
+(def weakening-error () ((why String) (row (List Json)) (loc (List Json)) (schema (List Json))) Json
+  (begin
+    (let id (atom (list-get-or row 1 (json-null))))
+    (let unknown (string-equal why (string-concat "unknown contextual parameter " (string-concat id ""))))
+    (let head (list-get-or schema 1 (json-null)))
+    (let name (list-fold (items (list-get-or schema 2 (json-null))) (json-null)
+      (lambda ((prior Json) (param Json)) Json
+        (begin
+          (let fields (items param))
+          (if (string-equal (atom (list-get-or fields 0 (json-null))) id)
+            (if (string-equal (json-kind head) "string") head (list-get-or fields 1 (json-null))) prior)))))
+    (let use (list-get-or (items (list-get-or row 2 (json-null))) 1 (json-null)))
+    (if (string-equal (json-kind name) "null")
+      (if unknown (child (json-array loc) 1) (json-null))
+      (if (if (string-equal why "incorrect context in weakening") (same-node name use) #t)
+        (json-null) (child (child (json-array loc) 2) 1)))))
+
+(def closure-error () ((why String) (row (List Json)) (loc (List Json)) (scope (Map Json))) Json
+  (begin
+    (let id (atom (list-get-or row 1 (json-null))))
+    (let explicit (lex-equal (list-len row) 5))
+    (let box (items (map-get-or scope id (json-null))))
+    (let unknown (if (map-has scope id) #f (string-equal why (string-concat "unknown box " id))))
+    (if (string-equal (head (list-get-or row 2 (json-null))) "wk")
+      (weakening-error why row loc (items (map-get-or scope "" (json-null))))
+    (if unknown (child (json-array loc) 1)
+    (if (if (string-equal why "extra substitution binding") #t (string-contains why "missing substitution for "))
+      (begin
+        (let params (if explicit (list-get-or row 1 (json-null)) (list-get-or box 1 (json-null))))
+        (let index (if explicit 4 2))
+        (match-result (ordered-arguments params (list-get-or row index (json-null)))
+          (ok _ (json-null))
+          (err issue (if (string-equal why issue) (child (json-array loc) index) (json-null)))))
+      (json-null))))))
+
+(def application-error () ((why String) (row (List Json)) (loc (List Json)) (scope (Map Json))) Json
+  (begin
+    (let schema (items (map-get-or scope (atom (list-get-or row 1 (json-null))) (json-null))))
+    (let actuals (items (list-get-or row 3 (json-null))))
+    (let expected (list-len (items (list-get-or schema 2 (json-null)))))
+    (let-mut found (if (if (string-equal why "expected a prior context abstraction")
+        (string-equal (atom (list-get-or schema 0 (json-null))) "ctx-lam") #t)
+      (if (if (string-equal why "wrong number of contextual arguments") (lex-equal expected (list-len actuals)) #t)
+        (json-null) (child (json-array loc) 3)) (child (json-array loc) 1)))
+    (let-mut i 0)
+    (for-each entry actuals
+      (begin
+        (let binding (items entry))
+        (let label (atom (list-get-or binding 0 (json-null))))
+        (let id (atom (list-get-or binding 1 (json-null))))
+        (let missing (if (string-equal (head (map-get-or scope id (json-null))) "box") #f
+          (string-equal why (string-concat "expected a prior box for parameter " label))))
+        (drop (if (if missing #t (string-equal why (string-concat "context mismatch for box " id)))
+          (begin
+            (assign-root found (child (child (child (json-array loc) 3) i) 1))
+            (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    found))
+
+(def error-site () ((why String) (source Json) (span Json) (scope (Map Json))) Json
+  (begin
+    (let row (items source))
+    (let loc (items span))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (let module (string-equal op "contextual"))
+    (let bindings (string-equal op ""))
+    (let quoted (if (string-equal op "quote") #t (string-equal op "symbol")))
+    ;; Check arity so an outer (add ...) cannot claim the site of a malformed inner (add ...).
+    (let malformed (if (string-equal why (string-concat "unknown contextual operation or wrong arity " (string-concat op "")))
+      (match-result (arity #f (string-concat op "") (list-len row)) (ok _ #f) (err _ #t)) #f))
+    (let generic (string-equal op "ctx-lam"))
+    (let typed (if generic #t (if (string-equal op "box") #t (string-equal op "let"))))
+    (let-mut found (if malformed (child (json-array loc) 0)
+      (if (if typed (string-equal why "expected U32, Bool or Datum") #f)
+        (type-site (string-concat op "") (items (json-array row)) (items (json-array loc)))
+      (if (string-equal op "ctx-app") (application-error (string-concat why "") (items (json-array row))
+        (items (json-array loc)) (copy-map (json-object scope)))
+      (if (string-equal op "clo") (closure-error (string-concat why "") (items (json-array row))
+        (items (json-array loc)) (copy-map (json-object scope))) (json-null))))))
+    (let-mut env (if module (map-empty Json) (if generic (map-put scope "" (json-array row)) scope)))
+    (let-mut seen #f)
+    (let-mut i 0)
+    (for-each entry row
+      (begin
+        (drop (if (if quoted #f (if (string-equal (json-kind found) "null") (string-equal (json-kind entry) "array") #f))
+          (begin
+            (let fields (items entry))
+            (let place (items (child (json-array loc) i)))
+            (let label (if module 1 0))
+            (let name (atom (list-get-or fields label (json-null))))
+            (let repeated (if (if module #t bindings)
+              (string-equal why (string-concat (if module "duplicate box " "duplicate binding ") (string-concat name ""))) #f))
+            (assign-root found (if (if repeated seen #f) (child (json-array place) label)
+              (error-site (string-concat why "") (json-array fields) (json-array place) (copy-map (json-object env)))))
+            (drop (if repeated (begin (assign-root seen #t) (unit)) (unit)))
+            (if module (begin (assign-root env (map-put env name (list-get-or fields 2 (json-null)))) (unit)) (unit)))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    found))
+
+(def elaboration-error () ((why String) (source Json) (span Json)) Json
+  (begin
+    (let loc (items span))
+    (let site (error-site (string-concat why "") source (json-array loc) (map-empty Json)))
+    (front why (if (string-equal (json-kind site) "null") (json-array loc) site))))
 
 (def compact-module () ((source Json)) Bool
   (begin
@@ -63,7 +203,7 @@
         (if sites (json-array where) (json-array dst))
       (if (if (string-equal written "contextual")
             (if (string-equal op "code") #t (string-equal op "glet")) #f)
-        (if sites (project-site (json-array where) (list Json))
+        (if sites (compact-sites (json-array src) (json-array where) (json-array dst))
           (compact-generator (json-array src) (json-array where) (json-array dst)))
       (if (if splice (string-equal written "clo") #f) (closure src where dst sites)
         (begin
@@ -84,7 +224,7 @@
     (let loc (items span))
     (if (if (is-zero (list-len loc)) #t (string-equal (head (json-array src)) "staged"))
       (json-array loc)
-      (if (compact-module (json-array src)) (project-site (json-array loc) (list Json))
+      (if (compact-module (json-array src)) (compact-envelope (json-array src) (json-array loc) term)
         (annotate-expr (json-array src) (json-array loc) term #t)))))
 
 (def annotate () ((source Json) (span Json) (exports (List Json))) (Result (List Json))

@@ -1,0 +1,3 @@
+(import "math.risp" (plus-two as bump))
+(contextual (phases 1) (base)
+  (emit answer () U32 (box () U32 (bump 40))))

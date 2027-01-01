@@ -3,7 +3,7 @@
 (import "../../bootstrap/reader.risp" lex-equal lex-identifier)
 (import "syntax.risp" atom items tail head)
 (import "std/test" expect)
-(export bindings ground walk ordered-arguments map-boxes)
+(export bindings ground arity walk ordered-arguments map-boxes)
 
 (def ground () ((ty Json)) (Result Unit)
   (begin

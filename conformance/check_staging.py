@@ -65,12 +65,12 @@ def template(t):
     return "(.literal " + tree(t) + ")"
 
 
-def call(runner, cmd, text):
-    return subprocess.check_output([runner, cmd, "-"], input=text, text=True)
+def call(runner, cmd, text, *flags):
+    return subprocess.check_output([runner, cmd, *flags, "-"], input=text, text=True)
 
 
 def checked(name, source, runner, corrupt=False):
-    residual_text = call(runner, "residual", source)
+    residual_text = call(runner, "residual", source, "--raw")
     if name in {"generated-inc", "generated-inc.risp"} and source == (ROOT / "examples/generated-inc.risp").read_text():
         # The archived proof fixes two private names and one wrapper binder.
         # Apply that one fixed renaming to the reference, never the candidate.

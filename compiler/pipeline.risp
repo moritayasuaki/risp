@@ -1,15 +1,18 @@
 ;; Full compilation consumes one checked CMTT image. Static and partial
 ;; requests stop before later phases and cannot discharge inline proofs.
-(import "../bootstrap/reader.risp" lex-equal)
 (import "../stdlib/cmtt/syntax.risp" head items render join-args copy-map)
-(import "../stdlib/cmtt.risp" elaborate-contextual cmtt-prepare-report)
-(import "../stdlib/cmtt/reader.risp" core-read)
+(import "../stdlib/cmtt/analyze.risp" analyze-stage)
+(import "../stdlib/cmtt/unit.risp" split-unit with-import-sites)
+(import "../stdlib/cmtt/diagnostics.risp" issue-text)
+(import "../stdlib/cmtt/source.risp" prepare-input named-report)
+(import "../stdlib/cmtt/link.risp" dependencies linked-check)
+(import "../stdlib/cmtt/reader.risp" core-read core-read-spans)
 (import "../stdlib/cmtt/phase-core.risp" phase-tokens)
-(import "../stdlib/cmtt/phases.risp" check-phases inspect-phase inspect-through)
+(import "../stdlib/cmtt/phases.risp" inspect-planned)
 (import "passes/fold.risp" fold-module)
 (import "passes/lower.risp" lower-module)
 (import "std/test" expect)
-(export compile-forms compile-phase compile-history compile-source compile-history-source source-text compiler-input)
+(export compile-named compile-phase-named proof-history compile-forms compile-phase compile-history compile-source compile-history-source source-text compiler-input)
 
 (def section () ((tag String) (forms (List Json))) Json
   (json-array (join-args (list Json (json-string tag)) forms)))
@@ -25,21 +28,37 @@
     (let-ok safe (phase-tokens (json-array forms)))
     (ok (string-join (list-map forms (fn-val render)) "\n"))))
 
-(def elaborate () ((forms (List Json))) (Result Json)
+(def partial-output () ((file String) (source String) (history (List Json))
+    (stop String) (budget U32) (index U32)) (Result (List Json))
   (begin
-    (let-ok partial (expect (if (has-item (items (json-array forms)) "lf") #f #t)
+    (let-ok parsed (core-read-spans source))
+    (let part (split-unit (field parsed 0) (field parsed 1)))
+    (let-ok complete (expect (is-zero (list-len (items (map-get-or part "proofs" (json-null)))))
       "inline LF requires complete compilation, use --emit residual or a later boundary"))
-    (let-ok one (expect (lex-equal (list-len forms) 1) "expected one contextual or staged module"))
-    (elaborate-contextual (list-get-or forms 0 (json-null)))))
+    (let issue (map-get-or part "issue" (json-null)))
+    (let-ok valid (expect (string-equal (json-kind issue) "null") (issue-text issue)))
+    (let site (map-get-or part "envelope" (json-null)))
+    (let-ok one (expect (string-equal (json-kind site) "array") "expected one contextual or staged module"))
+    (let imports (items (map-get-or part "imports" (json-null))))
+    (let root (string-concat file ""))
+    (let check (with-import-sites (items (map-get-or part "importSpans" (json-null)))
+      (lambda ((forms (List Json)) (span Json)) Json (linked-check (string-concat root "") forms span))))
+    (let-ok plan (analyze-stage (map-get-or part "tree" (json-null)) site
+      (items (json-array imports)) (json-null) check))
+    (let rows (items (field plan 0)))
+    (if (string-equal stop "staged")
+      (begin
+        ;; A standalone staged view can be fed back to the compiler on stdin.
+        (let-ok deps (dependencies file imports))
+        (ok (list-push (join-args history deps) (json-array rows))))
+      (begin
+        (let-ok result (inspect-planned (items (json-array rows)) (field plan 1)
+          (map-get-or part "tree" (json-null)) (map-get-or part "envelope" (json-null)) budget #t index 0))
+        (ok (join-args (list-push history (json-array rows)) (field result 0)))))))
 
-(def compile-phase () ((forms (List Json)) (budget U32) (index U32)) (Result Json)
+(def prepare () ((file String) (source String) (budget U32)) (Result (Map Json))
   (begin
-    (let-ok program (elaborate forms))
-    (inspect-phase program budget index)))
-
-(def prepare () ((source String) (budget U32)) (Result (Map Json))
-  (begin
-    (let report (copy-map (cmtt-prepare-report source budget)))
+    (let report (copy-map (named-report (string-concat file "") (prepare-input file source budget #f))))
     (if (map-has report "program") (ok (copy-map (map-get-or report "program" (json-null))))
       (err (Map Json) (string-concat "Risp rejected compilation input " (json-stringify (json-object report)))))))
 
@@ -48,13 +67,13 @@
     (ok forms (ok forms))
     ;; Recover the same structured read diagnostic as whole-program
     ;; preparation. No generator can run after a reader failure.
-    (err why (begin (let-ok checked (prepare source 0)) (err (List Json) why)))))
+    (err why (begin (let-ok checked (prepare "-" source 0)) (err (List Json) why)))))
 
 ;; Recheck each runtime transformation with no generator budget.
 (def checked () ((forms (List Json))) (Result (List Json))
   (begin
     (let-ok text (source-text forms))
-    (let-ok image (prepare text 0))
+    (let-ok image (prepare "-" text 0))
     (ok (items (map-get-or image "forms" (json-null))))))
 
 ;; Record the actual input to each pass when a caller requests a trace.
@@ -75,29 +94,23 @@
         (runtime steps typed "lowered" stop trace))
       (err (List Json) (string-concat "unknown compiler output " stop)))))))
 
-(def compile-to () ((source String) (budget U32) (stop String) (trace Bool) (index U32))
+(def compile-to () ((file String) (source String) (budget U32) (stop String) (trace Bool) (index U32))
     (Result (List Json))
   (begin
     ;; Check the entry language before the host could resolve any imports.
     ;; This parse also retains proof order for certificate comparisons.
     (let-ok forms (compiler-input (string-concat source "")))
     (let-ok present (expect (if (is-zero (list-len forms)) #f #t) "empty compilation unit"))
-    (let-ok closed (expect (if (has-item (items (json-array forms)) "import") #f #t)
-      "imports are outside the compiler input language"))
+    ;; Linked inputs must declare their runtime interface through emit.
+    (let staged (if (has-item (items (json-array forms)) "contextual") #t
+      (has-item (items (json-array forms)) "staged")))
+    (let-ok closed (expect (if staged #t (if (has-item (items (json-array forms)) "import") #f #t))
+      "imports are outside the compiler input language without a staged or contextual module"))
     (let history (if trace (list Json (section "source" (items (json-array forms)))) (list Json)))
     (if (if (string-equal stop "staged") #t (string-equal stop "phase"))
+      (partial-output file source history stop budget index)
       (begin
-        (let-ok tree (elaborate forms))
-        (let program (items tree))
-        (if (string-equal stop "staged")
-          (begin
-            (let-ok depth (check-phases (json-array program)))
-            (ok (list-push history (json-array program))))
-          (begin
-            (let-ok phases (inspect-through (json-array program) budget index))
-            (ok (join-args (list-push history (json-array program)) phases)))))
-      (begin
-        (let-ok image (prepare source budget))
+        (let-ok image (prepare file source budget))
         (let steps (if (if trace (map-has image "staged") #f)
           (join-args (list-push history (map-get-or image "staged" (json-null)))
             (items (map-get-or image "phases" (json-null))))
@@ -105,14 +118,35 @@
         (runtime steps (items (map-get-or image "forms" (json-null))) "residual" stop trace)))))
 
 (def compile-history-source () ((source String) (budget U32) (stop String) (index U32)) (Result (List Json))
-  (compile-to source budget (if (string-equal stop "pipeline") "optimized" stop) #t index))
+  (compile-to "-" source budget (if (string-equal stop "pipeline") "optimized" stop) #t index))
+
+;; Certificates commit to one closed source. An import path alone cannot
+;; certify the code found there when a bundle is replayed.
+(def proof-history () ((source String) (budget U32) (stop String) (index U32)) (Result (List Json))
+  (begin
+    (let-ok forms (compiler-input (string-concat source "")))
+    (let-ok closed (expect (if (has-item forms "import") #f #t) "proof bundles require a closed module"))
+    (compile-history-source source budget stop index)))
+
+(def compile-phase-named () ((file String) (source String) (budget U32) (index U32)) (Result Json)
+  (begin
+    (let-ok steps (compile-to file source budget "phase" #f index))
+    (ok (list-get-or steps (add 1 index) (json-null)))))
+
+(def compile-phase () ((forms (List Json)) (budget U32) (index U32)) (Result Json)
+  (begin
+    (let-ok source (source-text forms))
+    (compile-phase-named "-" source budget index)))
 
 (def compile-source () ((source String) (budget U32) (stop String)) (Result (List Json))
+  (compile-named "-" source budget stop))
+
+(def compile-named () ((file String) (source String) (budget U32) (stop String)) (Result (List Json))
   (if (string-equal stop "pipeline")
     (begin
-      (let-ok steps (compile-history-source source budget stop 0))
+      (let-ok steps (compile-to file source budget "optimized" #t 0))
       (ok (list Json (section "compilation" steps))))
-    (compile-to source budget stop #f 0)))
+    (compile-to file source budget stop #f 0)))
 
 (def compile-history () ((forms (List Json)) (budget U32) (stop String) (index U32)) (Result (List Json))
   (begin
