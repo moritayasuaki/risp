@@ -12,7 +12,7 @@
 (import "syntax.risp" items atom head tail render join-args copy-map)
 (import "std/test" expect)
 (import "diagnostics.risp" front problem during first-error is-front prepared check-result program-result start-of number)
-(export plan-templates stage-public finish-stage build-error plan-stage stage-with stage-verdict stage-result check-phases run-phases run-linked residual-forms inspect-phases inspect-phase inspect-through)
+(export plan-templates stage-public finish-stage build-error plan-stage stage-with stage-verdict stage-result check-phases run-phases run-linked residual-forms inspect-phases inspect-phase inspect-through inspect-planned)
 
 ;; At every intermediate phase the export must be a nullary package
 ;; returning the package expected by the following phase.
@@ -271,6 +271,12 @@
   (begin
     (let rows (items program))
     (let-ok checked (check-linked (json-array rows) (list Json)))
+    (inspect-planned rows checked (json-null) (json-null) budget partial index first)))
+
+;; Compiler phase views continue from the same static plan as analyze.
+(def inspect-planned () ((rows (List Json)) (checked (Pair U32 String)) (source Json) (span Json)
+    (budget U32) (partial Bool) (index U32) (first U32)) (Result (Pair (List Json) (List Json)))
+  (begin
     (let depth (field checked 0))
     (let prefix (field checked 1))
     (let-ok valid (expect (i64-lt (u32-to-i64 index) (u32-to-i64 depth))
@@ -278,9 +284,11 @@
     (let exports (after-fields (items (json-array rows)) 3))
     (let names (export-names (items (json-array exports))))
     (let count (if partial (add index 1) depth))
-    (let-ok generated (generate-recorded count (items (json-array exports)) budget #t))
+    (let-ok marked (if (string-equal (json-kind span) "null") (ok (items (json-array exports)))
+      (annotate source span (items (json-array exports)))))
+    (let-ok generated (generate-recorded count marked budget #t))
     (let recorded (snapshots (string-concat prefix "") names first
-      (field generated 0) (field (field generated 1) 0)))
+      (field generated 0) (list-map (field (field generated 1) 0) (fn-val plain))))
     (let history (field recorded 0))
     (let table (field recorded 1))
     (if partial (ok (pair history (list Json)))

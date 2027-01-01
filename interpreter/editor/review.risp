@@ -7,15 +7,15 @@
 (import "../cmtt/trace.risp" stage-view)
 (import "editor.risp" editor-action)
 (import "symbols.risp" editor-symbol)
-(export editor-review)
+(export editor-review editor-present)
 
-(def review-error () ((source String) (message String) (offset U32)) Json
+(def review-error () ((source String) (message String) (offset U32) (local Bool)) Json
   (begin
     (let size (bytes-len (bytes-from-utf8 (string-concat source ""))))
     (let pos (if (i64-le (u32-to-i64 offset) size) offset 0))
     (let issue (during "editor" (problem "InterfaceError" message pos)))
     (let report (copy-map (diagnostic source issue)))
-    (json-object (map-put report "checker" (json-string "risp-restricted")))))
+    (if local (json-object (map-put report "checker" (json-string "risp-restricted"))) (json-object report))))
 
 (def signatures () ((image Json)) String
   (begin
@@ -61,9 +61,14 @@
 ;; Produce the same program image for all modes. Text is a presentation
 ;; of that checked snapshot, never a second staging or proof replay.
 (def editor-review () ((source String) (budget U32) (mode String) (cursor U32)) Json
+  (editor-present (string-concat source "") (cmtt-prepare-restricted-report source budget) mode cursor))
+
+(def editor-present () ((source String) (checked Json) (mode String) (cursor U32)) Json
   (begin
     ;; Accept only the two read-only requests from the source editor
     ;; controller. Run, save and session management belong to the host.
+    (let report (copy-map checked))
+    (let local (map-has report "checker"))
     (let requests (editor-action (string-concat mode "") #f #f #f))
     (let request (list-get-or requests 0 ""))
     (let check (string-equal request "start-review"))
@@ -72,7 +77,6 @@
     (let browse (if jump #t (string-equal mode "explain")))
     (if (if check #t (string-equal request "inspect"))
       (begin
-        (let report (copy-map (cmtt-prepare-restricted-report (string-concat source "") budget)))
         (if (map-has report "program")
           (begin
             (let image (map-get-or report "program" (json-null)))
@@ -81,7 +85,7 @@
               (begin
                 (let hit (editor-symbol image cursor))
                 (if (string-equal (json-kind hit) "null")
-                  (review-error source "Place the cursor on a symbol in the source." cursor)
+                  (review-error source "Place the cursor on a symbol in the source." cursor local)
                   (begin
                     (let info (copy-map hit))
                     (let text (navigation (json-object info) jump))
@@ -91,8 +95,11 @@
                 (let text (if check (signatures image) (if trace (stage-view image)
                   (begin
                     (let data (copy-map image))
-                    (string-concat "No imports in this closed module.\nPublic functions  "
+                    (let deps (items (map-get-or data "imports" (json-null))))
+                    (let imports (if (is-zero (list-len deps)) (if local "No imports in this closed module." "No imports.")
+                      (string-join (list-map deps (fn-val render)) "\n")))
+                    (string-concat (string-concat imports "\nPublic functions  ")
                       (render (map-get-or data "public" (json-null))))))))
                 (json-object (map-put tagged "text" (json-string text))))))
           (json-object report)))
-      (review-error source "Unknown editor review mode." cursor))))
+      (review-error source "Unknown editor review mode." cursor local))))

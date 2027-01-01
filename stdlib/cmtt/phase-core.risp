@@ -265,7 +265,11 @@
         (let where (match-result (core-read-spans text)
           (ok parsed (original-site target (field parsed 1) (items (list-get-or sites 2 (json-null))) fallback))
           (err _ fallback)))
-        (json-object (map-put info "offset" (number where)))))))
+        ;; Errors in a dependency already carry that file's byte offset.
+        (let file (atom (map-get-or info "file" (json-null))))
+        (if (if (string-equal file "") #t (string-equal file "<stdin>"))
+          (json-object (map-put info "offset" (number where)))
+          (json-object info))))))
 
 (def template-report () ((prefix String) (depth U32) (base (List Json)) (exports (List Json))
     (imports (List Json)) (span Json)) (Result Json)

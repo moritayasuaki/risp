@@ -170,7 +170,7 @@
   (begin
     (let file (path-join dir "test.risp"))
     (let-ok save (try-write-file (string-concat file "") (string-concat source "")))
-    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+    (let-ok residual (command "target/debug/risp" (list String "residual" "--raw" (string-concat file ""))))
     (let-ok origins (command "target/debug/risp" (list String "origins" (string-concat file ""))))
     (let-ok ready (command "target/debug/risp" (list String "check" file)))
     (let-ok canonical (if (string-equal label "generated-inc")

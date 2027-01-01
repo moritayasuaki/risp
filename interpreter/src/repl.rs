@@ -14,10 +14,11 @@ use risp_kernel::{binding_name, read, ExprNode, Stmt, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const HELP: &str = "Enter an expression, a def, a view, an import, or (let name [Type] expression).
+A staged or contextual module installs its checked functions in the session.
 :type EXPR      show the inferred result type
 :effects EXPR   show the effects of evaluating EXPR
 :reset          forget definitions, imports and bindings
@@ -48,8 +49,8 @@ impl Access {
 }
 
 struct Session {
-    declarations: Vec<(Option<String>, String)>,
-    private_helpers: BTreeSet<String>,
+    declarations: Declarations,
+    document: Option<PathBuf>,
     bindings: BTreeMap<String, (Type, Value)>,
     host: ProcessHost,
     access: Access,
@@ -62,12 +63,114 @@ enum Mode {
     Effects,
 }
 
-fn declaration_source(declarations: &[(Option<String>, String)]) -> String {
-    declarations
-        .iter()
-        .map(|(_, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
+// Keep the import spelling and unlinked definitions. Every probe can then
+// resolve aliases in the same module, without exposing dependency internals.
+#[derive(Clone, Default)]
+struct Declarations {
+    rows: Vec<(Option<String>, String)>,
+    private: BTreeSet<String>,
+    packages: BTreeSet<String>,
+    calls: BTreeMap<String, Vec<String>>,
+}
+
+impl Declarations {
+    fn source(&self) -> String {
+        self.rows
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn record(&mut self, name: Option<String>, source: &str) {
+        if name.is_some() || !self.rows.iter().any(|(_, old)| old == source) {
+            self.rows.push((name, source.to_owned()));
+        }
+    }
+
+    fn install(&mut self, ready: &Ready, forms: &[Tree], source: &str) -> Result<()> {
+        // A re-opened portable residual is an ordinary module. Its export
+        // list must hide the same definitions as the original envelope.
+        let public = ready
+            .module_exports
+            .as_deref()
+            .or_else(|| ready.stage_report().is_some().then(|| ready.public_names()));
+        let mut add = |t: &Tree, text: &str| -> Result<()> {
+            let name = match t.form()? {
+                ("def" | "view" | "effect", [name, ..]) => {
+                    let name = binding_name(name)?;
+                    if public.is_some_and(|exports| !exports.contains(&name)) {
+                        self.private.insert(name.clone());
+                    }
+                    Some(name)
+                }
+                ("import", _) => None,
+                _ => return Ok(()),
+            };
+            self.record(name, &text[t.start..t.end]);
+            Ok(())
+        };
+        for t in forms.iter().filter(|t| document_item(t)) {
+            add(t, source)?;
+        }
+        if ready.stage_report().is_none() {
+            return Ok(());
+        }
+        let text = ready
+            .unlinked_residual
+            .as_deref()
+            .unwrap_or_else(|| ready.residual());
+        for t in read(text)? {
+            add(&t, text)?;
+        }
+        for origin in ready.origins() {
+            if matches!(origin.kind, "lift" | "template") {
+                self.packages.insert(origin.name.clone());
+            }
+            if !origin.calls.is_empty() {
+                self.calls.insert(
+                    origin.name.clone(),
+                    origin
+                        .calls
+                        .iter()
+                        .map(|(name, _, _)| name.clone())
+                        .collect(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Re-entering an export replaces its wrapper. Follow CMTT's call edges
+    // from the remaining wrappers so shared packages survive and obsolete
+    // bodies cannot constrain subsequent type checks.
+    fn replacing(&self, names: &BTreeSet<String>) -> Result<Self> {
+        if let Some(name) = names.intersection(&self.private).next() {
+            return Err(format!("{name} is private to the generated module").into());
+        }
+        let mut dead = self.packages.clone();
+        let mut work: Vec<_> = self
+            .calls
+            .keys()
+            .filter(|key| !self.packages.contains(*key) && !names.contains(*key))
+            .collect();
+        while let Some(name) = work.pop() {
+            if let Some(edges) = self.calls.get(name) {
+                for target in edges {
+                    if dead.remove(target) {
+                        work.push(target);
+                    }
+                }
+            }
+        }
+        let keep = |name: &String| !dead.contains(name) && !names.contains(name);
+        let mut next = self.clone();
+        next.rows.retain(|(name, _)| name.as_ref().is_none_or(keep));
+        next.calls.retain(|name, _| keep(name));
+        next.private.retain(keep);
+        next.packages.retain(keep);
+        Ok(next)
+    }
 }
 
 type Binding = Option<(String, Option<Type>)>;
@@ -104,8 +207,8 @@ fn form_parts<'a>(t: &'a Tree, text: &str) -> Result<(&'a Tree, Binding)> {
 impl Session {
     fn new(access: Access) -> Self {
         Self {
-            declarations: Vec::new(),
-            private_helpers: BTreeSet::new(),
+            declarations: Declarations::default(),
+            document: None,
             bindings: BTreeMap::new(),
             host: ProcessHost::default(),
             access,
@@ -120,23 +223,81 @@ impl Session {
         })
     }
 
-    fn declare(&mut self, name: Option<String>, source: &str) -> Result<()> {
-        let mut declarations = self.declarations.clone();
-        if let Some(i) = declarations.iter().position(|(n, text)| {
-            (name.is_some() && *n == name) || (name.is_none() && text == source)
-        }) {
-            declarations[i] = (name, source.to_owned());
-        } else {
-            declarations.push((name, source.to_owned()));
+    fn prepare(&self, text: String) -> Result<Ready> {
+        self.access.prepare(self.document.as_deref(), text)
+    }
+
+    fn declare(&mut self, name: Option<String>, t: &Tree, text: &str) -> Result<()> {
+        let mut next = self
+            .declarations
+            .replacing(&name.iter().cloned().collect())?;
+        next.record(name, &text[t.start..t.end]);
+        self.prepare(next.source())?;
+        self.declarations = next;
+        Ok(())
+    }
+
+    // Only an entire checked envelope may update the session. Existing
+    // functions and imports are available to ordinary templates. Session
+    // values stay parameters of interaction probes, as for an ordinary def.
+    fn stage(&mut self, envelope: &Tree, forms: &[Tree], text: &str) -> Result<()> {
+        // The linker also sees previous declarations and imports. Validate
+        // these combinations against the newly submitted forms alone.
+        let front = |at: &Tree, message: &str| {
+            let err = crate::tree::error(at, crate::Kind::FrontError, message);
+            crate::diagnostic::annotate(err, "<repl>", text)
+        };
+        if forms
+            .iter()
+            .any(|t| matches!(t.form(), Ok(("def" | "view" | "effect" | "export", _))))
+        {
+            return Err(front(envelope, "staged envelope mixed with other items").into());
         }
-        self.access
-            .prepare(None, declaration_source(&declarations))?;
-        self.declarations = declarations;
+        if self
+            .declarations
+            .rows
+            .iter()
+            .any(|(name, _)| name.is_none())
+            || forms.iter().any(|t| matches!(t.form(), Ok(("import", _))))
+        {
+            if let Some(lf) = forms.iter().find(|t| matches!(t.form(), Ok(("lf", _)))) {
+                return Err(front(lf, "inline LF cannot accompany import or export").into());
+            }
+        }
+        // Determine replacement candidates only. CMTT checks all grammar,
+        // types and names before anything is installed.
+        let mut names = BTreeSet::new();
+        for item in envelope.form()?.1 {
+            let defs = match item.form() {
+                Ok(("base", defs)) => defs,
+                Ok(("emit", _)) => std::slice::from_ref(item),
+                _ => continue,
+            };
+            for def in defs {
+                if let Ok((_, [name, ..])) = def.form() {
+                    if let Ok(key) = name.atom() {
+                        names.insert(key.to_owned());
+                    }
+                }
+            }
+        }
+        let mut next = self.declarations.replacing(&names)?;
+        let mut input = mask_expressions(text, forms.iter().filter(|t| !document_item(t)));
+        input.push('\n');
+        input.push_str(&next.source());
+        let ready = modules::prepare_interaction(
+            input,
+            matches!(self.access, Access::Console),
+            &self.declarations.private,
+            self.document.as_deref(),
+        )?;
+        next.install(&ready, forms, text)?;
+        self.declarations = next;
         Ok(())
     }
 
     fn wrap(&self, entry: &str, ty: &str, body: &str) -> String {
-        let declarations = declaration_source(&self.declarations);
+        let declarations = self.declarations.source();
         let params = self
             .bindings
             .iter()
@@ -146,19 +307,10 @@ impl Session {
         format!("{declarations}\n(def {entry} () ({params}) {ty}\n{body})")
     }
 
-    fn probe(
-        &self,
-        operand: &Tree,
-        text: &str,
-        document: Option<&Path>,
-    ) -> Result<(Ready, String, Type)> {
-        if !self.private_helpers.is_empty() {
-            modules::check_interaction(operand, &self.private_helpers).map_err(|err| {
-                if let Some(file) = document {
-                    crate::diagnostic::annotate(err, &file.to_string_lossy(), text)
-                } else {
-                    err
-                }
+    fn probe(&self, operand: &Tree, text: &str, document: &Path) -> Result<(Ready, String, Type)> {
+        if !self.declarations.private.is_empty() {
+            modules::check_interaction(operand, &self.declarations.private).map_err(|err| {
+                crate::diagnostic::annotate(err, &document.to_string_lossy(), text)
             })?;
         }
         let expr = &text[operand.start..operand.end];
@@ -170,6 +322,7 @@ impl Session {
         let probe = loop {
             if self
                 .declarations
+                .rows
                 .iter()
                 .any(|(_, text)| text.contains(&entry))
                 || expr.contains(&entry)
@@ -180,7 +333,7 @@ impl Session {
             }
             let wrapped = self.wrap(&entry, "Unit", &body);
             let expr_start = wrapped.len() - 1 - body.len() + prefix.len();
-            match self.access.prepare(None, wrapped) {
+            match self.prepare(wrapped) {
                 // An import without an export list can introduce a name which
                 // does not occur in any of the session's declarations.
                 Err(e)
@@ -194,18 +347,16 @@ impl Session {
                 Err(mut e) => {
                     // Only translate offsets in the original operand. Imported
                     // definitions retain their own source coordinates.
-                    if let (Some(file), Some(error)) = (document, e.downcast_mut::<crate::Error>())
-                    {
-                        if error
-                            .location
-                            .as_ref()
-                            .is_some_and(|loc| loc.file == "<repl>")
-                            && (expr_start..expr_start + expr.len()).contains(&error.offset)
-                        {
+                    if let Some(error) = e.downcast_mut::<crate::Error>() {
+                        let local = error.location.as_ref().is_some_and(|loc| {
+                            matches!(loc.file.as_str(), "<repl>" | "<stdin>")
+                                || self.document.as_deref() == Some(Path::new(&loc.file))
+                        });
+                        if local && (expr_start..expr_start + expr.len()).contains(&error.offset) {
                             error.offset = operand.start + (error.offset - expr_start);
                             *error = crate::diagnostic::annotate(
                                 error.clone(),
-                                &file.to_string_lossy(),
+                                &document.to_string_lossy(),
                                 text,
                             );
                         }
@@ -231,8 +382,9 @@ impl Session {
         text: &str,
         mode: Mode,
         binding: Binding,
+        document: &Path,
     ) -> Result<()> {
-        let (probe, entry, ty) = self.probe(operand, text, None)?;
+        let (probe, entry, ty) = self.probe(operand, text, document)?;
         let expr = &text[operand.start..operand.end];
         let spelling = host::encode_type(&ty);
         match mode {
@@ -256,9 +408,7 @@ impl Session {
                 println!("<{spelling}>");
             }
         } else {
-            let ready = self
-                .access
-                .prepare(None, self.wrap(&entry, &spelling, expr))?;
+            let ready = self.prepare(self.wrap(&entry, &spelling, expr))?;
             let value = self.invoke(&ready, &entry, args)?;
             if let Some((name, _)) = binding {
                 self.bindings.insert(name, (ty, value));
@@ -269,29 +419,45 @@ impl Session {
         Ok(())
     }
 
-    fn form(&mut self, t: &Tree, text: &str, mode: Mode) -> Result<()> {
-        let source = |t: &Tree| &text[t.start..t.end];
+    fn submit(&mut self, forms: &[Tree], text: &str, mode: Mode) {
+        let envelope = forms
+            .iter()
+            .find(|t| mode == Mode::Evaluate && crate::envelope(t));
+        if let Some(stage) = envelope {
+            if let Err(e) = self.stage(stage, forms, text) {
+                eprintln!("{e}");
+                return;
+            }
+        }
+        for t in forms {
+            if envelope.is_some() && document_item(t) {
+                continue;
+            }
+            if let Err(e) = self.form(t, text, mode, Path::new("<repl>")) {
+                eprintln!("{e}");
+            }
+        }
+    }
+
+    fn form(&mut self, t: &Tree, text: &str, mode: Mode, document: &Path) -> Result<()> {
         if mode == Mode::Evaluate {
             match t.form() {
                 Ok((kind @ ("def" | "view" | "effect"), [name, rest @ ..])) => {
                     let name = binding_name(name)?;
-                    if self.private_helpers.contains(&name) {
-                        return Err(format!("{name} is private to the generated module").into());
-                    }
-                    if !self.private_helpers.is_empty() {
+                    if !self.declarations.private.is_empty() {
                         if let ("def" | "view", [_, _, _, body]) = (kind, rest) {
-                            modules::check_interaction(body, &self.private_helpers)?;
+                            modules::check_interaction(body, &self.declarations.private)?;
                         }
                     }
-                    return self.declare(Some(name), source(t));
+                    return self.declare(Some(name), t, text);
                 }
-                Ok(("import", _)) => return self.declare(None, source(t)),
+                Ok(("import", _)) => return self.declare(None, t, text),
                 _ => {}
             }
             let (expr, binding) = form_parts(t, text)?;
-            return self.expression(expr, text, mode, binding);
+            return self.expression(expr, text, mode, binding, document);
         }
-        self.expression(t, text, mode, None)
+        self.expression(t, text, mode, None, document)
     }
 }
 
@@ -354,13 +520,15 @@ pub fn run_trusted_editor(source_name: &Path, snapshot: &Path) -> Result<()> {
 fn run_buffer(source_name: &Path, snapshot: String, access: Access) -> Result<()> {
     let (mut session, _, source, expressions) = editor_source(source_name, snapshot, access)?;
     for t in expressions {
-        session.form(&t, &source, Mode::Evaluate).map_err(|e| {
-            let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
-            format!(
-                "{}:{line}: while evaluating a top-level form\n{e}",
-                source_name.display()
-            )
-        })?;
+        session
+            .form(&t, &source, Mode::Evaluate, source_name)
+            .map_err(|e| {
+                let line = source[..t.start].bytes().filter(|b| *b == b'\n').count() + 1;
+                format!(
+                    "{}:{line}: while evaluating a top-level form\n{e}",
+                    source_name.display()
+                )
+            })?;
     }
     interactions(session)
 }
@@ -371,6 +539,20 @@ fn document_item(t: &Tree) -> bool {
             t.form(),
             Ok(("def" | "view" | "effect" | "import" | "export" | "lf", _))
         )
+}
+
+// Preserve source byte positions even when expressions precede the
+// declarations or contain multibyte text.
+fn mask_expressions<'a>(source: &str, expressions: impl Iterator<Item = &'a Tree>) -> String {
+    let mut module = source.as_bytes().to_vec();
+    for t in expressions {
+        for byte in &mut module[t.start..t.end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(module).expect("masked whole UTF-8 spans")
 }
 
 fn editor_source(
@@ -385,46 +567,16 @@ fn editor_source(
         .into_iter()
         .partition(document_item);
 
-    // Preserve byte positions and line breaks so the module checker reports
-    // errors against the document even when expressions precede its definitions.
-    let mut module = source.as_bytes().to_vec();
-    for t in &expressions {
-        for byte in &mut module[t.start..t.end] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-    }
-    let module = String::from_utf8(module).expect("masked whole UTF-8 spans");
+    let module = mask_expressions(&source, expressions.iter());
     let ready = access.prepare(Some(source_name), module)?;
     let mut session = Session::new(access);
-    // Staged definitions become ordinary functions only after preparation.
-    // For ordinary programs keep the import declarations, including aliases,
-    // so expressions in the editor share the document's vocabulary.
-    let (declaration_text, forms) = if ready.stage_report().is_some() {
-        // The synthetic probe links all residual definitions so generated
-        // wrappers can call their helpers. Only the wrappers and base names
-        // should be visible to expressions and later user definitions.
-        session.private_helpers = ready
-            .origins()
-            .iter()
-            .filter(|origin| matches!(origin.kind, "lift" | "template"))
-            .map(|origin| origin.name.clone())
-            .collect();
-        (ready.residual(), read(ready.residual())?)
-    } else {
-        (source.as_str(), declarations)
-    };
-    for t in forms {
-        let name = match t.form()? {
-            ("def" | "view" | "effect", [name, ..]) => Some(binding_name(name)?),
-            ("import", _) => None,
-            _ => continue,
-        };
-        session
-            .declarations
-            .push((name, declaration_text[t.start..t.end].to_owned()));
+    if matches!(access, Access::Trusted) {
+        session.document =
+            Some(std::fs::canonicalize(source_name).unwrap_or_else(|_| source_name.to_owned()));
     }
+    session
+        .declarations
+        .install(&ready, &declarations, &source)?;
     Ok((session, ready, source, expressions))
 }
 
@@ -468,7 +620,9 @@ fn interactions(mut session: Session) -> Result<()> {
                     continue;
                 }
                 ":reset" if arg.trim().is_empty() => {
+                    let document = session.document.take();
                     session = Session::new(session.access);
+                    session.document = document;
                     continue;
                 }
                 ":type" | ":effects" if !arg.trim().is_empty() => {
@@ -503,13 +657,7 @@ fn interactions(mut session: Session) -> Result<()> {
             Ok(forms) if mode != Mode::Evaluate && forms.len() != 1 => {
                 eprintln!("expected one expression")
             }
-            Ok(forms) => {
-                for t in forms {
-                    if let Err(e) = session.form(&t, &input.source, mode) {
-                        eprintln!("{e}");
-                    }
-                }
-            }
+            Ok(forms) => session.submit(&forms, &input.source, mode),
         }
         input = Input::default();
         mode = Mode::Evaluate;

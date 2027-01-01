@@ -1,12 +1,13 @@
 ;; Source front end for an existing interpreter. Only the explicit
-;; execution commands may run user code. Editor review is always local.
+;; execution commands may run user code. Editor review is local by default.
 (import "../bootstrap/reader.risp" lex-equal)
 (import "../stdlib/cmtt/syntax.risp" render copy-map)
 (import "../stdlib/cmtt/diagnostics.risp" number issue-text)
 (import "../compiler/compile.risp" (main as compile-main))
 (import "../stdlib/cmtt/source.risp" load-source named-report prepare-input analyze-input)
-(import "commands.risp" runtime-command execute residual)
-(import "editor/review.risp" editor-review)
+(import "../stdlib/cmtt/link.risp" raw-forms render-forms)
+(import "commands.risp" runtime-command execute residual session metadata)
+(import "editor/review.risp" editor-review editor-present)
 (export main)
 
 (def usage () () String
@@ -14,8 +15,10 @@
     "risp interpreter/cli.risp [--budget N] [--in-process] COMMAND ..."
     "  SCRIPT.risp [ARGS...] or run FILE -- [ARGS...]"
     "  check [--json] FILE"
-    "  analyze|prepare|describe|origins|residual|stages FILE"
-    "  editor check|stages|modules|definition|explain FILE [BYTE]"
+    "  analyze|prepare|describe|origins|stages FILE"
+    "  residual [--raw] FILE"
+    "  repl FILE (open a checked module in a full-host session)"
+    "  editor [--linked] check|stages|modules|definition|explain FILE [BYTE]"
     "  compile FILE [COMPILER OPTIONS]"
     "  run|trace|effects|emit|emit-script FILE [ARGS...]"
     "  metadata|flow-graphs|certificate|control-certificate FILE"
@@ -57,11 +60,13 @@
     (if (string-equal op "stages") (display (json-stringify (map-get-or data "phases" (json-null))))
       (begin
         (let-ok text (residual file source (json-object data)))
+        (if (string-equal op "raw")
+          (begin (let-ok forms (raw-forms text)) (display (render-forms forms)))
         (if (string-equal op "residual") (display text)
           (begin
             (let ready (map-put (map-put (map-empty Json) "status" (json-string "Ready")) "public" names))
             (let detail (map-put (map-put ready "residual" (json-string text)) "origins" origins))
-            (display (json-stringify (label detail data)))))))))))
+            (display (json-stringify (label detail data))))))))))))
 
 (def respond () ((op String) (file String) (args (List String)) (json Bool) (source String)
     (report Json)) (Result U32)
@@ -72,9 +77,10 @@
       (if full (display (json-stringify (json-object result)))
         (begin
           (let image (map-get-or result "program" (json-null)))
+          (if (string-equal op "repl") (session file source image)
           (if (runtime-command (string-concat op ""))
             (execute op file args json source image)
-            (present op file source image json))))
+            (present op file source image json)))))
       (if (if json #t full)
         (begin (print (json-stringify (json-object result))) (ok 1))
         (err U32 (issue-text (json-object result)))))))
@@ -90,21 +96,26 @@
     (let source (field input 0))
     (let issue (field input 1))
     (if (string-equal (json-kind issue) "null")
+      (if (string-equal op "metadata") (metadata file source)
       (if (string-equal op "analyze")
         (begin
           (let-ok names (analyze-input file source))
           (display (string-concat "Analyzed " (render (json-array names)))))
         (begin
           (let restricted (if (string-equal op "restricted") #t local))
-          (let result (if (string-equal op "editor")
+          (let linked (string-equal op "editor-linked"))
+          (let result (if linked
+            (editor-present (string-concat source "")
+              (prepare-input (string-concat file "") (string-concat source "") budget #f) mode cursor)
+            (if (string-equal op "editor")
             (editor-review (string-concat source "") budget mode cursor)
-            (prepare-input (string-concat file "") (string-concat source "") budget restricted)))
-          (respond op file args json source result)))
+            (prepare-input (string-concat file "") (string-concat source "") budget restricted))))
+          (respond (if linked "editor" op) file args json source result))))
       (respond op file args json "" issue))))
 
 (def request () ((op String) (args (List String)) (budget U32) (local Bool)) (Result U32)
   (begin
-    (let editor (string-equal op "editor"))
+    (let editor (if (string-equal op "editor-linked") #t (string-equal op "editor")))
     (let check (string-equal op "check"))
     (let first (list-get-or args 0 ""))
     (let flag (if (if check #t (string-equal op "prove")) (string-equal first "--json") #f))
@@ -160,10 +171,17 @@
     (if (string-equal op "compile") (compile (skip args 1) limit)
       (begin
         (let known (if (review-command (string-concat op "")) #t
-          (if (string-equal op "analyze") #t (runtime-command (string-concat op "")))))
+          (if (string-equal op "analyze") #t (if (string-equal op "metadata") #t
+          (if (string-equal op "repl") #t (runtime-command (string-concat op "")))))))
+        (let raw (if (string-equal op "residual") (string-equal (list-get-or args 1 "") "--raw") #f))
+        (let linked (if (string-equal op "editor") (string-equal (list-get-or args 1 "") "--linked") #f))
         (let-ok budget (from-checked (parse-u32 (if (string-equal limit "") "1000000" limit)) "invalid budget"))
+        (if linked
+          (if local (err U32 "linked editor review cannot use --in-process")
+            (request "editor-linked" (skip args 2) budget #f))
+        (if raw (request "raw" (skip args 2) budget local)
         (if known (request op (skip args 1) budget local)
-          (script op (skip args 1) budget))))))))))
+          (script op (skip args 1) budget))))))))))))
 
 (def main () ((args (List String))) (Result U32)
   (dispatch args "" #f))

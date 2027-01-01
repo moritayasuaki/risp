@@ -135,8 +135,7 @@ fn locations(t: &Tree) -> Json {
     json_array(vec![index(t.start), index(t.end), json_array(children)])
 }
 
-fn request(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Fields> {
-    let reserved = json_array(blocks.iter().map(|b| tokens(b, input)).collect());
+fn request(input: &str, envelope: &Tree, reserved: Json) -> Result<Fields> {
     invoke(
         "cmtt-plan",
         vec![
@@ -150,18 +149,37 @@ fn request(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Fields> {
 // Metadata compares written code, even for ill-typed programs. No template
 // checks, generator evaluation or proof replay are requested here.
 pub(crate) fn written(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<String> {
-    string(&mut request(input, envelope, blocks)?, "metadata")
+    let reserved = json_array(blocks.iter().map(|b| tokens(b, input)).collect());
+    string(&mut request(input, envelope, reserved)?, "metadata")
 }
 
-struct Plan {
+pub(crate) struct Plan {
     continuation: Json,
-    templates: Vec<Tree>,
-    public: Vec<String>,
+    pub templates: Vec<Tree>,
+    pub public: Vec<String>,
     metadata: String,
+    pending: Json,
 }
 
-fn checked(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Plan> {
-    let mut data = request(input, envelope, blocks)?;
+impl Plan {
+    // The front end must resolve every written ordinary reference before
+    // reporting a pending generator type error, including in linked files.
+    pub fn check_pending(&self) -> Result<()> {
+        if self.pending != Json::default() {
+            response(self.pending.clone())?;
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn plan_linked(input: &str, envelope: &Tree, names: &[String]) -> Result<Plan> {
+    let reserved = json_array(names.iter().cloned().map(json_string).collect());
+    plan(input, envelope, reserved)
+}
+
+fn plan(input: &str, envelope: &Tree, reserved: Json) -> Result<Plan> {
+    let mut data = request(input, envelope, reserved)?;
     let mut templates = read(&string(&mut data, "templates")?)?;
     let (range, sites) = site(take(&mut data, "sites")?, (0, input.len()))?;
     if sites.len() != templates.len() {
@@ -170,18 +188,21 @@ fn checked(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Plan> {
     for (t, pos) in templates.iter_mut().zip(sites) {
         locate(t, pos, range)?;
     }
-    risp_kernel::prepare_trees(&templates)?;
-    let pending = take(&mut data, "pending")?;
-    if pending != Json::default() {
-        response(pending)?;
-        return Err(invalid());
-    }
     Ok(Plan {
+        pending: take(&mut data, "pending")?,
         continuation: take(&mut data, "plan")?,
         templates,
         public: names(&mut data)?,
         metadata: string(&mut data, "metadata")?,
     })
+}
+
+fn checked(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Plan> {
+    let reserved = json_array(blocks.iter().map(|b| tokens(b, input)).collect());
+    let plan = plan(input, envelope, reserved)?;
+    risp_kernel::prepare_trees(&plan.templates)?;
+    plan.check_pending()?;
+    Ok(plan)
 }
 
 pub(crate) fn analyze(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Vec<String>> {
@@ -244,10 +265,16 @@ pub(crate) struct Image {
 }
 
 pub(crate) fn prepare(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<Image> {
-    let plan = checked(input, envelope, blocks)?;
+    build(input, &checked(input, envelope, blocks)?)
+}
+
+pub(crate) fn build(input: &str, plan: &Plan) -> Result<Image> {
     let mut data = invoke(
         "cmtt-build",
-        vec![Value::Json(plan.continuation), Value::U32(BUILD_BUDGET)],
+        vec![
+            Value::Json(plan.continuation.clone()),
+            Value::U32(BUILD_BUDGET),
+        ],
     )?;
     let mut residual = read(&string(&mut data, "text")?)?;
     let records = project(json_as_array(take(&mut data, "origins")?))?;
@@ -276,7 +303,7 @@ pub(crate) fn prepare(input: &str, envelope: &Tree, blocks: &[Tree]) -> Result<I
         public,
         origins,
         report: string(&mut data, "report")?,
-        metadata: plan.metadata,
+        metadata: plan.metadata.clone(),
     })
 }
 

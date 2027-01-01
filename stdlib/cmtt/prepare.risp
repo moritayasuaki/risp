@@ -6,6 +6,8 @@
 (import "locations.risp" offsets)
 (import "diagnostics.risp" index-of problem during front diagnostic prepared)
 (import "direct.risp" check-ordinary)
+(import "annotate.risp" elaboration-error)
+(import "unit.risp" split-unit with-import-sites)
 (import "phases.risp" stage-with)
 (import "phase-core.risp" host-forms)
 (export prepare-program prepare-with ordinary-image host-program mask-spans)
@@ -27,6 +29,7 @@
             (unit))
           (unit))))
     (let-mut public (list Json))
+    (let-mut exports (list Json))
     (let-mut defs (list Json))
     (let-mut origins (list Json))
     (let-mut i 0)
@@ -37,8 +40,13 @@
         (drop (if (if (string-equal op "import") #t (string-equal op "export")) (unit)
           (begin
             (let name (atom (list-get-or row 1 (json-null))))
-            (drop (if (if (string-equal op "def") (if explicit (map-has selected name) #t) #f)
-              (begin (assign-root public (list-push public (json-string (string-concat name "")))) (unit))
+            ;; The import interface also includes views and effects.
+            (drop (if (if explicit (map-has selected name) #t)
+              (begin
+                (assign-root exports (list-push exports (json-string (string-concat name ""))))
+                (if (string-equal op "def")
+                  (begin (assign-root public (list-push public (json-string (string-concat name "")))) (unit))
+                  (unit)))
               (unit)))
             (let pos (offsets (list-get-or spans i (json-null))))
             (let base (map-put (map-put pos "kind" (json-string "base")) "name" (json-string name)))
@@ -51,7 +59,8 @@
     (let raw (map-put (map-put (map-empty Json) "input" (json-array forms)) "spans" (json-array spans)))
     (let executable (map-put (map-put raw "forms" (json-array forms)) "residual" (json-array defs)))
     (let named (map-put (map-put executable "public" (json-array public)) "origins" (json-array origins)))
-    (let phases (map-put named "phases" (json-array (list Json))))
+    (let api (map-put named "exports" (json-array exports)))
+    (let phases (map-put api "phases" (json-array (list Json))))
     (json-object (map-put phases "phaseOrigins" (json-array (list Json))))))
 
 (def signatures () ((names (List Json)) (defs (List Json))) Json
@@ -138,45 +147,29 @@
     (elaborate (Fn (Json) (Result Json))) (check (Fn ((List Json) Json) Json))
     (verify (Fn (String Json Bool) Json))) Json
   (begin
-    (let-mut programs (list Json))
-    (let-mut sites (list Json))
-    (let-mut blocks (list Json))
-    (let-mut proof-sites (list Json))
-    (let-mut envelope (json-null))
-    (let-mut i 0)
-    (for-each entry forms
-      (begin
-        (let row (list Json entry))
-        (let tag (head (list-get-or row 0 (json-null))))
-        (let site (list-get-or spans i (json-null)))
-        (drop (if (string-equal tag "lf")
-          (begin
-            (assign-root blocks (list-push blocks (list-get-or row 0 (json-null))))
-            (assign-root proof-sites (list-push proof-sites site))
-            (unit))
-          (begin
-            (let staged (if (string-equal tag "staged") #t (string-equal tag "contextual")))
-            (drop (if (if staged (string-equal (json-kind envelope) "null") #f)
-              (begin (assign-root envelope (list-get-or spans i (json-null))) (unit)) (unit)))
-            (assign-root programs (list-push programs (list-get-or row 0 (json-null))))
-            (assign-root sites (list-push sites site))
-            (unit))))
-        (assign-root i (add i 1))
-        (unit)))
+    (let part (split-unit forms spans))
+    (let blocks (items (map-get-or part "proofs" (json-null))))
+    (let proof-sites (items (map-get-or part "proofSpans" (json-null))))
+    (let issue (map-get-or part "issue" (json-null)))
+    (let envelope (map-get-or part "envelope" (json-null)))
     (let generated (if (string-equal (json-kind envelope) "null") #f #t))
-    (let candidate (if generated
-      (if (lex-equal (list-len programs) 1)
-        (match-result (invoke elaborate (list-get-or programs 0 (json-null)))
-          (ok stage (stage-with stage (list-get-or programs 0 (json-null)) envelope
-            (list Json) budget (json-array blocks) check))
-          (err why (front why envelope)))
-        (front "staged envelope mixed with other items" envelope))
-      (prepared (ordinary-image programs sites))))
+    (let candidate (if (string-equal (json-kind issue) "null")
+      (if generated
+        (match-result (invoke elaborate (map-get-or part "tree" (json-null)))
+          (ok stage (stage-with stage (map-get-or part "tree" (json-null)) envelope
+            (items (map-get-or part "imports" (json-null))) budget (json-array blocks)
+            (with-import-sites (items (map-get-or part "importSpans" (json-null))) check)))
+          (err why (elaboration-error why (map-get-or part "tree" (json-null)) envelope)))
+        (prepared (ordinary-image (items (map-get-or part "code" (json-null)))
+          (items (map-get-or part "sites" (json-null))))))
+      issue))
     (let data (copy-map candidate))
     (if (map-has data "program")
       (begin
         (let image (copy-map (map-get-or data "program" (json-null))))
-        (let proofs (map-put image "proofs" (json-array blocks)))
+        (let deps (map-put image "imports" (map-get-or part "imports" (json-null))))
+        (let located (map-put deps "importSpans" (map-get-or part "importSpans" (json-null))))
+        (let proofs (map-put located "proofs" (json-array blocks)))
         (let complete (map-put proofs "proofSpans" (json-array proof-sites)))
         (let issue (invoke verify source (json-object complete) generated))
         (if (string-equal (json-kind issue) "null")

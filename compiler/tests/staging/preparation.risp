@@ -82,3 +82,11 @@
     (match-result (compile-forms (list Json (json-string "(def x () () U32 1)")) 0 "residual")
       (ok _ (err Unit "interpreted one forged token as a declaration"))
       (err why (expect (string-contains why "invalid syntax atom") why)))))
+
+(def test-certificates-require-closed-source () () (Result Unit)
+  (begin
+    (let src (string-concat "(import \"missing.risp\" bump) "
+      "(contextual (phases 1) (base) (emit f (U32) U32 (box ((x U32)) U32 (bump x))))"))
+    (match-result (certify-source src 100 "residual" 0)
+      (ok _ (err Unit "certified code from a mutable import path"))
+      (err why (expect (string-contains why "closed module") why)))))

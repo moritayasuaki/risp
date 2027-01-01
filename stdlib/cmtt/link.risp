@@ -1,0 +1,78 @@
+;; Runtime dependencies are separate from the generator language. Only
+;; ordinary declarations reach the host linker, including in a phase view.
+(import "binary.risp" risp-path risp-output)
+(import "reader.risp" core-read)
+(import "syntax.risp" atom head items tail render join-args copy-map)
+(import "phase-core.risp" host-forms)
+(import "diagnostics.risp" front problem)
+(export dependencies linked-check portable-forms raw-forms render-forms link-image)
+
+(def render-forms () ((forms (List Json))) String
+  (string-join (list-map forms (fn-val render)) "\n"))
+
+;; Checking a template via stdin changes its import root. Rebase only
+;; relative filesystem imports. std/ and pkg/ belong to the host loader.
+(def import-path () ((file String) (raw Json)) (Result String)
+  (begin
+    (let-ok value (json-parse (atom raw)))
+    (let-ok path (from-checked (json-as-string value) "expected quoted import path"))
+    (let prefix (list-get-or (string-split (string-concat path "") "/") 0 ""))
+    (let local (if (string-equal file "-") #f
+      (if (string-equal prefix "") #f
+      (if (string-equal prefix "std") #f (if (string-equal prefix "pkg") #f #t)))))
+    (ok (if local (path-join (path-parent file) path) path))))
+
+(def dependencies () ((file String) (forms (List Json))) (Result (List Json))
+  (list-fold forms (ok (list Json))
+    (lambda ((prior (Result (List Json))) (form Json)) (Result (List Json))
+      (begin
+        (let-ok out prior)
+        (let row (items form))
+        (if (string-equal (head (json-array row)) "import")
+          (begin
+            (let-ok name (import-path (string-concat file "") (list-get-or row 1 (json-null))))
+            (let part (list Json (json-string "import") (json-string (json-stringify (json-string name)))))
+            (ok (list-push out (json-array (join-args part (tail (json-array (tail (json-array row)))))))))
+          (ok (list-push out (json-array row))))))))
+
+(def linked-check () ((file String) (forms (List Json)) (sites Json)) Json
+  (match-result (dependencies file forms)
+    (ok defs (host-forms defs sites))
+    (err why (front why sites))))
+
+;; Flatten through the ordinary linker so aliases, private symbols and
+;; shared dependencies use exactly the runtime's resolution. Older hosts
+;; omit the export filter. Always reconstruct it from the checked image.
+(def raw-forms () ((text String)) (Result (List Json))
+  (begin
+    (let-ok linked (core-read text))
+    (ok (list-filter linked (lambda ((entry Json)) Bool
+      (if (string-equal (head entry) "export") #f #t))))))
+
+(def portable-forms () ((text String) (names (List Json))) (Result (List Json))
+  (begin
+    (let-ok defs (raw-forms text))
+    (let public (join-args (list Json (json-string "export")) names))
+    (ok (list-push defs (json-array public)))))
+
+(def link-image () ((file String) (report Json)) Json
+  (begin
+    (let data (copy-map report))
+    (let image (copy-map (map-get-or data "program" (json-null))))
+    (let deps (items (map-get-or image "imports" (json-null))))
+    (if (if (is-zero (list-len deps)) #f (map-has image "staged"))
+      (match-result (flatten file (json-object image))
+        (ok forms
+          (begin
+            (let linked (map-put image "forms" (json-array forms)))
+            (json-object (map-put data "program" (json-object linked)))))
+        (err why (problem "HostError" why 0)))
+      (json-object data))))
+
+(def flatten () ((file String) (program Json)) (Result (List Json))
+  (begin
+    (let image (copy-map program))
+    (let-ok forms (dependencies file (items (map-get-or image "forms" (json-null)))))
+    (let-ok linked (risp-output (list String (risp-path) "residual" "-")
+      (render-forms forms) "cannot link generated definitions"))
+    (portable-forms linked (items (map-get-or image "public" (json-null))))))

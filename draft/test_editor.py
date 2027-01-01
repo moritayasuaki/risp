@@ -18,6 +18,24 @@ def testfun(result,body,params=None):
     return ["def","run",[],params or [],result,body]
 
 class EditorTests(unittest.TestCase):
+    def test_contextual_drafts_share_the_written_phase_and_import_boundary(self):
+        stage = ["contextual", ["phases", "1"], ["base"],
+                 ["emit", "f", [], "U32", ["box", [], "U32", hole(0)]]]
+        goal = inspect(doc([stage]))["goals"][0]
+        self.assertEqual((goal["phase"], goal["type_constraint"]), (1, "U32"))
+        stage[1][1] = "129"
+        with self.assertRaisesRegex(FrontError, "phase nesting"):
+            inspect(doc([stage]))
+        stage[1][1] = "1"
+        stage[3][4][3] = ["bump", "40"]
+        dep = ["import", {"string": "interpreter/tests/cmtt/math.risp"}, ["plus-two", "as", "bump"]]
+        checked = doc([dep, stage], 0)
+        self.assertEqual(inspect(checked)["status"], "NeedsKernelPreparation")
+        self.assertIn("(export f)", prepareDraft(checked)["residual"])
+        stage[3][4][3] = ["bump", "#f"]
+        with self.assertRaises(StaticError):
+            inspect(checked)
+
     def test_kernel_uses_source_cli_for_expanded_buffers(self):
         root = Path(__file__).resolve().parents[1]
         text = '(def run () () String "雪")\n'

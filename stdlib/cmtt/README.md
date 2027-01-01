@@ -41,22 +41,46 @@ The example returns `(word 42)` after replaying the inline proof. Use `-` as the
 |---|---|
 | `analyze FILE` | [Static analysis](analyze.risp) checks the written program and templates and lists public names. It skips generation and LF replay. |
 | `check [--json] FILE`, `prepare FILE` | Check the whole program. `prepare` gives the entire JSON image. A rejected check returns status 1. |
-| `describe`, `origins`, `stages`, `residual` | Select the public summary, origin table, phase history or runnable ordinary module. Generated helpers stay private behind an explicit export. |
+| `describe`, `origins`, `stages`, `residual` | Select the public summary, origin table, phase history or runnable ordinary module. Generated helpers stay private behind an explicit export. Only `residual --raw` removes that filter for kernel replay. |
 | `run`, `trace`, `effects`, `prove`, emission and certificate commands | [Runtime dispatch](../../interpreter/commands.risp) passes the prepared module to the existing interpreter. Use `run FILE -- ARGS...` for a script. The `prove` command expects a separate native LF contract. |
 | `compile FILE ...` | The [Risp compiler](../../compiler/STAGING.md) consumes the normalized tree, phases and executable forms from one full preparation. Partial views such as `--phase 0` reject inline proofs. |
-| `editor MODE FILE [BYTE]` | [Editor review](../../interpreter/editor/review.risp) returns JSON for `check`, `stages`, `modules`, `definition` or `explain`. The cursor is a zero-based UTF-8 byte offset in the original buffer. |
+| `metadata FILE` | Compare written templates without generator evaluation or LF replay. |
+| `repl FILE` | Start a full-host interactive session with the public interface of the prepared module. |
+| `editor [--linked] MODE FILE [BYTE]` | [Editor review](../../interpreter/editor/review.risp) returns JSON for `check`, `stages`, `modules`, `definition` or `explain`. The cursor is a zero-based UTF-8 byte offset in the original buffer. |
 
-The [input adapter](source.risp) preserves byte positions across shebangs and CRLF. Named ordinary imports use the native linker at the file's original location. Standard input resolves imports from the working directory. The compiler accepts closed compilation units. The [draft editor](../../draft/README.md) uses the CLI for static analysis, preparation and checking candidate completions.
+The [input adapter](source.risp) preserves byte positions across shebangs and CRLF. Named ordinary imports use the native linker at the file's original location. Standard input resolves imports from the working directory. The compiler accepts runtime imports alongside a staged or contextual envelope. The [draft editor](../../draft/README.md) uses the CLI for static analysis, preparation and checking candidate completions.
 
-Editor review always uses the [restricted checker](#restricted-in-process-checking) on a complete, closed buffer. It never runs expressions or retries with host access. The same checker is available via `--in-process` for `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The script still reads its input and writes its response. `restricted FILE --` requires this closed subset before invoking the native restricted runtime. Grants cannot expand the checker's language.
+By default editor review uses the [restricted checker](#restricted-in-process-checking) on a complete, closed buffer. It never runs expressions or retries with host access. The same checker is available via `--in-process` for `check`, `prepare`, `describe`, `origins`, `stages` and `residual`. The script still reads its input and writes its response. `restricted FILE --` requires this closed subset before invoking the native restricted runtime. Grants cannot expand the checker's language.
+
+### Runtime imports
+
+A staged module may import runtime definitions by name or alias. The same names are available in base definitions and all written runtime templates, including untaken branches. Generators cannot evaluate imported functions. A single envelope declares its public functions through base definitions and `emit`. A separate `export` beside the envelope is an error. Linked modules cannot contain inline LF.
+
+The [example](../../interpreter/tests/cmtt/runtime.risp) calls `plus-two` under the alias `bump`. Only `answer` is callable after reloading the residual. The last command opens a full-host session. Enter `(answer)` to get `(word 42)`.
+
+```sh
+file=interpreter/tests/cmtt/runtime.risp
+"$RISP" interpreter/cli.risp analyze "$file"
+"$RISP" interpreter/cli.risp editor --linked definition "$file" 107
+"$RISP" interpreter/cli.risp compile "$file" --emit residual | "$RISP" check -
+"$RISP" interpreter/cli.risp repl "$file"
+```
+
+`editor --linked` explicitly selects the file-aware host checker. It can load dependencies and never runs top-level expressions. It cannot be combined with `--in-process`. The desktop editor keeps its existing permissions for background review and restricted sessions.
+
+The checkout adapter works with an earlier binary for a contextual entry that imports ordinary modules. Importing a **generated library** as a dependency, entering envelopes directly at the native prompt and changing the direct CLI's residual format require an interpreter containing the updated host code.
 
 ### Direct CLI and desktop preparation
 
-The CLI and desktop workers embed the same [Risp bridge](../../interpreter/cmtt/bridge.risp) and [stage inspector](../../interpreter/cmtt/trace.risp). Both accept `staged` and `contextual`. Ordinary programs skip the bridge. The [module loader](../../interpreter/src/modules.rs) links the bridge from a fixed set of embedded sources. A document cannot import those private sources or redirect preparation to a file on disk.
+The CLI and desktop workers embed the same [Risp bridge](../../interpreter/cmtt/bridge.risp) and [stage inspector](../../interpreter/cmtt/trace.risp). Both accept `staged` and `contextual`. An ordinary module without generated dependencies skips the bridge. The [module loader](../../interpreter/src/modules.rs) links the bridge from a fixed set of embedded sources. A document cannot import those private sources or redirect preparation to a file on disk.
 
 1. `cmtt-plan` normalizes the envelope, reserves names from inline LF and projects the byte locations of ordinary templates. The [host adapter](../../interpreter/src/stage.rs) checks every template in the ordinary kernel, including unreachable code. Analysis stops here. Compile-only metadata uses the written normalized envelope.
 2. `cmtt-build` specializes the checked plan once with a shared 1,000,000-tick budget. The editor shows reachable packages from this evaluation. Its stage report and the residual use the same private names.
 3. The [interpreter](../../interpreter/src/lib.rs) checks the residual definitions and checks the original LF blocks against the public interface. The desktop checker can inspect effects without running top-level expressions. Interactive calls cannot name private helpers.
+
+The native linker checks every written template across the dependency graph before generating any module. It resolves imports, aliases and private names in the same scope during both checks. A REPL submission installs its declarations only after a successful check. Re-entering a public name keeps packages still used by other exports.
+
+`risp residual FILE` and the residual in `risp describe FILE` include the public export list for linked and generated modules. Use `risp residual --raw FILE` only for tools that need the unfiltered kernel definitions. Reloading raw definitions exposes private helpers.
 
 Both bridge entries have empty effect rows and run with no grants. They never dispatch the CLI or start another process. This path uses the regular kernel for ordinary code and LF. The restricted checker described below remains a separate option for Risp scripts.
 
@@ -145,15 +169,17 @@ Use [`cmtt-prepare`](prepare.risp) for a complete source file. For example, [gen
 RISP
 ```
 
-`cmtt-prepare` and `cmtt-prepare-bounded` return a [structured image](#structured-results) with three additional fields.
+`cmtt-prepare` and `cmtt-prepare-bounded` return a [structured image](#structured-results) with the following additional fields.
 
 | Field | Contents |
 |---|---|
 | `signatures` | Public function names mapped to `typeParameters`, `parameters` and `result` from the checked definitions |
 | `proofs` | Top-level `(lf ...)` trees in source order, excluded from executable `forms` |
 | `proofSpans` | Original span trees parallel to `proofs` |
+| `imports`, `importSpans` | Written imports and matching byte spans, retained for navigation |
+| `exports` | Ordinary module interface including importable views and effects. `public` lists callable functions only. |
 
-A file can contain ordinary declarations, a single `staged` or `contextual` envelope, or just LF. LF blocks can precede, follow or separate ordinary declarations. Mixing an envelope with another executable item fails. In ordinary programs `input` and `spans` are arrays of executable forms and their locations, and the phase arrays are empty. Ordinary imports resolve as for `risp check --json -`, relative to the current directory. The existing linker rejects inline LF in files using `import` or `export`.
+A file can contain ordinary declarations, a single `staged` or `contextual` envelope, or just LF. LF blocks can precede, follow or separate ordinary declarations. Only runtime imports may accompany an envelope as other executable items. In the file adapter, `forms` contains the standalone linked runtime program for a generated entry. Its `residual` and `origins` describe the entry module before dependency names are rewritten. In ordinary programs `input` and `spans` are arrays of executable forms and their locations, and the phase arrays are empty. Ordinary imports resolve as for `risp check --json -`, relative to the current directory. The existing linker rejects inline LF in files using `import` or `export`.
 
 For staged files CMTT checks all written bodies, runs the generators once, checks the linked module and replays the LF blocks together. The native LF checker sees the ordinary residual definitions, including public wrappers. This preserves `by-run` derivation heights. The replay input omits the generated `export`. Private names are chosen against *every* executable and LF token, so no proof can refer to a private helper. The runnable `forms` retain the export boundary. Inline LF permits declared rules as assumptions. Use the [proof library](../../lf/library/README.md#the-native-proof-foundation) for stricter rule policies.
 

@@ -1,0 +1,52 @@
+;; Both ordinary template checkers and the bridge consume the same
+;; projected source tree. Split each input at the expected byte offset.
+(import "../cmtt.risp" cmtt-prepare-report cmtt-prepare-restricted-report)
+(import "../cmtt/syntax.risp" atom copy-map)
+(import "std/test" expect)
+
+(def at () ((issue Json) (kind String) (offset U32)) (Result Unit)
+  (begin
+    (let data (copy-map issue))
+    (let-ok class (expect (string-equal (atom (map-get-or data "class" (json-null))) kind)
+      (json-stringify (json-object data))))
+    (expect (string-equal (json-stringify (map-get-or data "offset" (json-null))) (format-u32 offset))
+      (string-join (list String "expected byte " (format-u32 offset) ", got " (json-stringify (json-object data))) ""))))
+
+(def site () ((prefix String) (suffix String) (kind String)) (Result Unit)
+  (begin
+    (let pos (list-len (bytes-to-list (bytes-from-utf8 (string-concat prefix "")))))
+    (let source (string-concat prefix suffix))
+    (let-ok host (at (cmtt-prepare-report (string-concat source "") 100) (string-concat kind "") pos))
+    (at (cmtt-prepare-restricted-report source 100) kind pos)))
+
+(def test-compact-box-and-let-sites () () (Result Unit)
+  (begin
+    (let-ok emit (site "(contextual\n  (emit answer (box () U32 " "#f)))" "StaticError"))
+    (let-ok dead (site "(contextual (letbox bad (box () U32 " "#f)) (emit answer (box () U32 0)))" "StaticError"))
+    (let-ok bound (site "(contextual (emit answer (box () U32 (let (x U32) " "#f x))))" "StaticError"))
+    (let-ok body (site "(contextual (emit answer (box () U32 (let (x U32) 1 (add " "#f x)))))" "StaticError"))
+    (site "(contextual (phases 1) (base) (emit answer () U32 (contextual (emit result (box () U32 "
+      "#f)))))" "StaticError")))
+
+(def test-compact-substitution-sites () () (Result Unit)
+  (begin
+    ;; Repeated literals in reverse formal order have different sites.
+    (let header "(contextual (letbox f (box ((x U32) (b Bool)) U32 x))\n  (emit answer (box () U32 (clo f ")
+    (let-ok arg (site (string-concat (string-concat header "") "((b #f) (x ") "#f))))))" "StaticError"))
+    (let-ok missing (site (string-concat header "") "((b #f))))))" "FrontError"))
+    (site (string-concat header "((b #f) (x 1) (") "x 1))))))" "FrontError")))
+
+(def test-compact-context-sites () () (Result Unit)
+  (begin
+    (let-ok use (site "(contextual (letbox f (ctx-lam (G H) ((p G Bool) (q H U32)) (box (G H) U32 "
+      "(clo p (wk G))))) (emit answer (box () U32 42)))" "StaticError"))
+    (site (string-concat "(contextual (letbox k (box () U32 1)) "
+        "(letbox f (ctx-lam G ((p Bool)) (box (G) Bool (clo p (wk G))))) (emit answer (ctx-app f () (")
+      "(p k)))))" "StaticError")))
+
+(def test-compact-normalization-sites () () (Result Unit)
+  (begin
+    (let-ok id (site "(contextual (emit answer (box () U32 (clo " "missing ()))))" "FrontError"))
+    (let-ok box (site "(contextual (letbox f (box () U32 1)) (emit " "f (box () U32 2)))" "FrontError"))
+    (let-ok nested (site "(contextual (emit answer (box () U32 (add 1 (" "add 2)))))" "FrontError"))
+    (site "(contextual (emit answer (box () Bool (" "unknown 1))))" "FrontError")))

@@ -44,7 +44,7 @@
       (command "target/debug/risp" (list String "certificate" (string-concat file ""))) (ok "")))
     (let-ok staged (if (starts src "(staged")
       (begin
-        (let-ok ordinary (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+        (let-ok ordinary (command "target/debug/risp" (list String "residual" "--raw" (string-concat file ""))))
         (from-tagged (try-write-file (string-concat file "") ordinary))) (ok (unit))))
     (let-ok rust (observe "target/debug/risp" (list String "check" (string-concat file ""))))
     (let-ok lean (observe ".lake/build/bin/coreCheck" (list String file)))

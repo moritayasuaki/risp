@@ -164,7 +164,7 @@ def main():
             compiled = raw.decode("utf-8").strip()
             if verified:
                 residual = tmp / "residual.risp"
-                residual.write_text(execute([RIS, "residual", file]))
+                residual.write_text(execute([RIS, "residual", "--raw", file]))
                 observed = tmp / "stdout"
                 observed.write_bytes(raw)
                 check = [CHECKER, "return", residual, observed, *args]

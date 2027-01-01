@@ -3,7 +3,7 @@
 ;; source. A certificate never chooses the stages, exports or projections.
 (import "../../bootstrap/reader.risp" lex-equal)
 (import "../../stdlib/cmtt/syntax.risp" atom head items same-node)
-(import "../pipeline.risp" source-text compile-history-source)
+(import "../pipeline.risp" source-text proof-history)
 (import "affine.risp" prove-word)
 (import "interpret.risp" exported-names interpret-step check-interface)
 (import "std/test" expect)
@@ -82,13 +82,13 @@
 
 (def certify-source () ((source String) (budget U32) (stop String) (index U32)) (Result Json)
   (begin
-    (let-ok steps (compile-history-source source budget stop index))
+    (let-ok steps (proof-history source budget stop index))
     (chain steps #f (json-null))))
 
 (def check-certificate-source () ((source String) (budget U32) (stop String) (index U32) (proof Json))
     (Result Unit)
   (begin
-    (let-ok steps (compile-history-source source budget stop index))
+    (let-ok steps (proof-history source budget stop index))
     (let-ok replayed (chain steps #t proof))
     (ok (unit))))
 

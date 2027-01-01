@@ -23,7 +23,7 @@
 
 (def check-erasure () ((file String) (residual String) (visible String) (actual String)) (Result Unit)
   (begin
-    (let-ok code (command "target/debug/risp" (list String "residual" file)))
+    (let-ok code (command "target/debug/risp" (list String "residual" "--raw" file)))
     (let-ok same (equal (string-join (forms code) "\n") (string-join (forms residual) "\n")))
     (equal actual visible)))
 
@@ -48,7 +48,7 @@
     (let-ok count (expect (if (is-zero (list-len decls)) #f #t) "missing LF declarations"))
     (let raw (path-join dir "erased.risp"))
     (let-ok saved (try-write-file (string-concat raw "") (string-join erased "\n")))
-    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat raw ""))))
+    (let-ok residual (command "target/debug/risp" (list String "residual" "--raw" (string-concat raw ""))))
     (let-ok visible (command "target/debug/risp" (list String "check" raw)))
     (let-ok stable (if wanted
       (check-erasure file (string-concat residual "") (string-concat visible "") observed) (ok (unit))))

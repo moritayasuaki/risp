@@ -2,18 +2,24 @@
 ;; explicit exports around private packages, including for replay by a
 ;; different process. Never reconstruct an argv by splitting shell text.
 (import "std/os" with-temp-file)
+(import "../stdlib/cmtt/reader.risp" core-read-spans)
+(import "../stdlib/cmtt/unit.risp" split-unit)
+(import "../stdlib/cmtt/executable.risp" normalize)
+(import "../stdlib/cmtt/phases.risp" plan-templates)
+(import "../stdlib/cmtt/diagnostics.risp" issue-text)
 (import "../stdlib/cmtt/binary.risp" risp-path risp-output)
-(import "../stdlib/cmtt/syntax.risp" items copy-map render join-args)
+(import "../stdlib/cmtt/syntax.risp" items copy-map)
+(import "../stdlib/cmtt/link.risp" portable-forms render-forms dependencies)
 (import "../stdlib/cmtt/source.risp" has-import module-text)
-(export runtime-command execute residual)
+(export runtime-command execute residual session metadata)
 
 (def runtime-command () ((op String)) Bool
-  (list-fold (list String "run" "trace" "emit" "emit-script" "effects" "metadata" "flow-graphs"
+  (list-fold (list String "run" "trace" "emit" "emit-script" "effects" "flow-graphs"
       "certificate" "control-certificate" "prove" "restricted")
     #f (lambda ((found Bool) (name String)) Bool (if found #t (string-equal op name)))))
 
 ;; A portable residual of a file with imports needs the host linker.
-;; Its flattened output lacks the entry module's export filter.
+;; Older hosts omit the entry filter. Restore the complete checked interface.
 (def residual () ((file String) (source String) (program Json)) (Result String)
   (begin
     (let image (copy-map program))
@@ -21,9 +27,9 @@
       (begin
         (let input (if (string-equal file "-") source ""))
         (let-ok linked (risp-output (list String (risp-path) "residual" file) input "cannot link imports"))
-        (let names (items (map-get-or image "public" (json-null))))
-        (let exports (render (json-array (join-args (list Json (json-string "export")) names))))
-        (ok (string-join (list String linked exports) "\n")))
+        (let names (items (map-get-or image "exports" (map-get-or image "public" (json-null)))))
+        (let-ok defs (portable-forms linked names))
+        (ok (render-forms defs)))
       (ok (module-text source (json-object image))))))
 
 (def command () ((op String) (path String) (args (List String)) (json Bool)) (List String)
@@ -63,3 +69,41 @@
           (let text (module-text source (json-object data)))
           (let-ok saved (try-write-file (string-concat path "") text))
           (child (command op path args json))))))))
+
+;; Use a single import so the ordinary REPL installs only public names.
+;; This is an explicit, full-host REPL, never an editor review operation.
+(def session () ((file String) (source String) (program Json)) (Result U32)
+  (begin
+    (let-ok code (residual (string-concat file "") source program))
+    ((inst with-temp-file U32) (lambda ((module String)) (Result U32)
+      (begin
+        (let-ok saved (try-write-file (string-concat module "") (string-concat code "")))
+        (let line (string-join (list String "(import " (json-stringify (json-string module)) ")") ""))
+        ((inst with-temp-file U32) (lambda ((snapshot String)) (Result U32)
+          (begin
+            (let-ok ready (try-write-file (string-concat snapshot "") (string-concat line "")))
+            (child (list String (risp-path) "repl" "--trusted-editor-buffer" (string-concat file "") snapshot))))))))))
+
+;; Metadata describes the written program, even when the generator
+;; would exceed its budget or an LF proof would fail. For a linked stage
+;; ask the ordinary host to compare the templates in the imported scope.
+(def metadata () ((file String) (source String)) (Result U32)
+  (begin
+    (let-ok parsed (core-read-spans (string-concat source "")))
+    (let parts (split-unit (field parsed 0) (field parsed 1)))
+    (let issue (map-get-or parts "issue" (json-null)))
+    (let deps (items (map-get-or parts "imports" (json-null))))
+    (let tree (map-get-or parts "tree" (json-null)))
+    (if (string-equal (json-kind issue) "null")
+      (if (if (is-zero (list-len deps)) #t (string-equal (json-kind tree) "null"))
+        (linked "metadata" file (list String) #f source)
+        (begin
+          (let-ok stage (normalize tree))
+          (let-ok plan (plan-templates stage deps (json-null) (json-null)))
+          (let data (copy-map (field plan 1)))
+          (if (map-has data "definitions")
+            (begin
+              (let-ok defs (dependencies file (items (map-get-or data "definitions" (json-null)))))
+              (linked "metadata" "-" (list String) #f (render-forms defs)))
+            (err U32 (issue-text (json-object data))))))
+      (err U32 (issue-text issue)))))

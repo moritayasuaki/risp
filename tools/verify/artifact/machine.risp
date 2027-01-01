@@ -43,7 +43,7 @@
     (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
     (let-ok actual (command "target/debug/risp" (append-args (list String "run" (string-concat file "")) (list-map args (lambda ((v String)) String v)))))
     (let-ok correct (equal (string-trim actual) (string-concat want "")))
-    (let-ok residual (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+    (let-ok residual (command "target/debug/risp" (list String "residual" "--raw" (string-concat file ""))))
     (let prepared (if (string-contains source "(staged") residual
                       (if (string-contains source "(lf") residual source)))
     (let-ok saved (try-write-file (string-concat file "") prepared))
@@ -153,7 +153,7 @@
     (let-ok wrote (try-write-file (string-concat file "") (string-concat source "")))
     (let-ok prepare (if (string-contains source "(staged")
       (begin
-        (let-ok ordinary (command "target/debug/risp" (list String "residual" (string-concat file ""))))
+        (let-ok ordinary (command "target/debug/risp" (list String "residual" "--raw" (string-concat file ""))))
         (from-tagged (try-write-file (string-concat file "") ordinary))) (ok (unit))))
     (let-ok doc (json-parse data))
     (let-ok cases (from-checked (json-as-array doc) "missing replay table"))

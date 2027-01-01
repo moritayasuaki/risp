@@ -52,7 +52,7 @@ target/debug/risp compiler/compile.risp compiler/examples/open-code.risp --emit 
   target/debug/risp run - advance '(word 39)'
 ```
 
-Raw files use the [CMTT reader](../stdlib/cmtt/reader.risp). Supply a single executable `contextual` or `staged` envelope, or ordinary definitions, views, effect declarations and exports. The compiler rejects imports before checking the program. To inspect a trusted Risp function returning a `Datum`, explicitly name it. **This option executes the producer** with the interpreter's normal permissions.
+Raw files use the [CMTT reader](../stdlib/cmtt/reader.risp). Supply a single executable `contextual` or `staged` envelope, or ordinary definitions, views, effect declarations and exports. An envelope may use top-level runtime imports. Names and aliases resolve relative to the source file, or the working directory for stdin. The static and phase views check every template against the same imports. A standalone staged view rebases those paths for stdin. Residual and later views contain linked definitions with an explicit export list. Ordinary compiler input and proof bundles still require closed modules. To inspect a trusted Risp function returning a `Datum`, explicitly name it. **This option executes the producer** with the interpreter's normal permissions.
 
 ```sh
 target/debug/risp compiler/compile.risp lf/library/examples/nested-context.risp --producer declarations --phase 0

@@ -1,0 +1,3 @@
+(def two () () U32 2)
+(def plus-two () ((x U32)) U32 (add x (two)))
+(export plus-two)
