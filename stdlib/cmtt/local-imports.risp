@@ -4,10 +4,10 @@
 (import "../../bootstrap/reader.risp" lex-equal)
 (import "local-ops.risp" literal-string)
 (import "local-types.risp" binder make-pair unary-type fn-type)
-(import "syntax.risp" atom items tail same-node copy-map)
+(import "syntax.risp" atom items tail same-node copy-map join-args)
 (import "diagnostics.risp" front)
 (import "locations.risp" child)
-(export standard-scope standard-exports)
+(export standard-scope standard-exports module-scope)
 
 (def argument () ((name String) (ty Json)) Json
   (json-array (list Json (json-string name) ty)))
@@ -152,17 +152,23 @@
         (pair env (front (string-join (list String module "does not export" actual) " ") statement)))
       (pair env bad))))
 
-(def add-import () ((env (Map Json)) (form Json) (span Json)) (Pair (Map Json) Json)
+(def add-import () ((env (Map Json)) (form Json) (span Json) (modules (Map Json))) (Pair (Map Json) Json)
   (begin
     (let row (items form))
     (let sites (items span))
     (match-result (literal-string (atom (list-get-or row 1 (json-null))))
       (ok path
         (begin
-          (let defs (standard-exports (string-concat path "")))
-          (if (is-zero (list-len defs))
+          ;; Caller-supplied sources are checked before their interfaces
+          ;; enter this map. Only embedded modules can occupy std/.
+          (let linked (items (map-get-or modules path (json-null))))
+          (let std (string-equal (list-get-or (string-split (string-concat path "") "/") 0 "") "std"))
+          (let supplied (if std #f (map-has modules path)))
+          (let id (if supplied (atom (list-get-or linked 0 (json-null))) (string-concat path "")))
+          (let defs (if supplied (items (list-get-or linked 1 (json-null)))
+            (standard-exports (string-concat path ""))))
+          (if (if supplied #f (is-zero (list-len defs)))
             (begin
-              (let std (string-equal (list-get-or (string-split (string-concat path "") "/") 0 "") "std"))
               (let msg (if std (string-concat "unknown standard module " path)
                 "restricted source may import only embedded std/ modules"))
               (pair env (front msg (json-array sites))))
@@ -183,7 +189,7 @@
                 (begin
                   (drop (if (string-equal (json-kind issue) "null")
                     (begin
-                      (let checked (select-one scope (string-concat path "") (copy-map (json-object available))
+                      (let checked (select-one scope (string-concat id "") (copy-map (json-object available))
                         item (child (json-array sites) i) (json-array sites)))
                       (assign-root scope (field checked 0))
                       (assign-root issue (field checked 1))
@@ -192,7 +198,7 @@
               (pair scope issue)))))
       (err _ (pair env (front "expected quoted import path" (json-array sites)))))))
 
-(def standard-scope () ((forms (List Json)) (sites (List Json))) (Pair (Map Json) Json)
+(def module-scope () ((forms (List Json)) (sites (List Json)) (modules (Map Json))) (Pair (Map Json) Json)
   (begin
     (let-mut scope (map-empty Json))
     (let-mut issue (json-null))
@@ -203,7 +209,7 @@
         (drop (if (if (string-equal (json-kind issue) "null")
             (string-equal (atom (list-get-or r 0 (json-null))) "import") #f)
           (begin
-            (let linked (add-import scope (json-array r) (list-get-or sites i (json-null))))
+            (let linked (add-import scope (json-array r) (list-get-or sites i (json-null)) (copy-map (json-object modules))))
             (assign-root scope (field linked 0))
             (assign-root issue (field linked 1))
             (unit)) (unit)))
@@ -213,8 +219,11 @@
       (begin
         (let binding (items (map-get-or scope name (json-null))))
         (let sig (items (list-get-or binding 1 (json-null))))
-        (let decl (json-array (list Json (json-string "def") (json-string (string-concat name ""))
-          (list-get-or sig 2 (json-null)) (list-get-or sig 3 (json-null))
-          (list-get-or sig 4 (json-null)) (json-null))))
+        (let header (list Json (list-get-or sig 0 (json-null)) (json-string (string-concat name ""))))
+        (let decl (json-array (join-args header (tail (json-array (tail (json-array sig)))))))
         (assign-root defs (map-put defs name decl)) (unit)))
     (if (string-equal (json-kind issue) "null") (pair defs issue) (pair (map-empty Json) issue))))
+
+
+(def standard-scope () ((forms (List Json)) (sites (List Json))) (Pair (Map Json) Json)
+  (module-scope forms sites (map-empty Json)))

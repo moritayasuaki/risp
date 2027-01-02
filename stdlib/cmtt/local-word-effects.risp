@@ -1,0 +1,484 @@
+;; Check the operation row of a replay entry, including unselected paths.
+;; A summary is a list of rows. The first row runs now, the second runs on
+;; invocation of the returned function, etc. An operation key with extra fields
+;; records the lexical scope, callback argument and activation stage. A handler masks only the current row.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom head items tail copy-map join-args same-node)
+(import "local-scope.risp" collect-scope)
+(import "local-types.risp" bound-env locals ground subpath)
+(import "local-expr.risp" infer)
+(import "local-word-host.risp" request-row)
+(import "local-word-plan.risp" replay-plan)
+(import "local-word-values.risp" capture)
+(export open-effects)
+
+(def member () ((op String) (names String)) Bool
+  (string-contains names (string-join (list String " " op " ") "")))
+
+(def empty () () Json (json-object (map-empty Json)))
+(def now () ((rows (List Json))) Json (list-get-or rows 0 (empty)))
+(def later () ((rows (List Json))) (List Json) (tail (json-array rows)))
+(def delay () ((rows (List Json))) (List Json) (join-args (list Json (empty)) rows))
+(def key-of () ((s String)) String (list-get-or (string-split s "|") 0 ""))
+
+(def combine () ((a Json) (b Json)) Json
+  (json-object (list-fold (map-keys (copy-map b)) (copy-map a)
+    (lambda ((acc (Map Json)) (name String)) (Map Json) (map-put acc name (json-null))))))
+
+(def merge () ((a (List Json)) (b (List Json))) (List Json)
+  (if (i64-lt (u32-to-i64 (list-len a)) (u32-to-i64 (list-len b))) (merge b a)
+    (begin
+      (let-mut out (list Json))
+      (let-mut i 0)
+      (for-each x a
+        (begin
+          (assign-root out (list-push out (combine x (list-get-or b i (empty)))))
+          (assign-root i (add i 1))
+          (unit)))
+      out)))
+
+;; Substitute only matching requests. A masked request does not reappear
+;; when an actual callback is supplied to the function.
+(def select () ((row Json) (key String)) Json
+  (json-object (list-fold (map-keys (copy-map row)) (map-empty Json)
+    (lambda ((out (Map Json)) (s String)) (Map Json)
+      (if (string-equal (key-of (string-concat s "")) key) (map-put out s (json-null)) out)))))
+
+(def coordinate () ((parts (List String)) (i U32)) U32
+  (begin (let n (parse-u32 (list-get-or parts i "0"))) (field n 1)))
+
+(def nested () ((scope (Map Json))) String
+  (begin
+    (let n (parse-u32 (atom (map-get-or scope "#depth" (json-string "0")))))
+    (format-u32 (add (field n 1) 1))))
+
+;; Keep outer callback parameters abstract until their own call. Function
+;; values rebind the level of their formals to the caller's next level.
+(def specialize () ((terms Json) (args Json) (level String) (rename Bool)) Json
+  (list-fold (map-keys (copy-map terms)) (empty)
+    (lambda ((out Json) (s String)) Json
+      (begin
+        (let parts (string-split (string-concat s "") "|"))
+        (let owner (list-get-or parts 1 ""))
+        (if (string-equal owner (if rename "0" (string-concat level "")))
+          (begin
+            (let n (coordinate (string-split (string-concat s "") "|") 2))
+            (let stage (coordinate (string-split s "|") 3))
+            (let op (list-get-or parts 0 ""))
+            (if rename
+              (begin
+                (let key (string-join (list String op (string-concat level "") (format-u32 n) (format-u32 stage)) "|"))
+                (json-object (map-put (copy-map out) key (json-null))))
+              (begin
+                (let rows (items (list-get-or (items args) n (json-null))))
+                (combine out (select (list-get-or rows stage (empty)) op)))))
+          (json-object (map-put (copy-map out) s (json-null))))))))
+
+(def apply-rows () ((rows (List Json)) (actuals (List Json)) (level String) (rename Bool)) (List Json)
+  (list-map rows (lambda ((row Json)) Json
+    (specialize row (json-array actuals) (string-concat level "") rename))))
+
+(def immediate () ((terms (List Json))) (List Json) (list Json (now terms)))
+
+;; List callbacks consume a stage. A map carries only callbacks the
+;; mapper returns. Filtering and sorting preserve the element profile.
+;; A fold also admits an empty input, and each step can feed the next.
+(def walk () ((op String) (fn (List Json)) (actuals (List Json)) (level String)) (List Json)
+  (begin
+    (let element (list-get-or actuals 0 (json-null)))
+    (if (string-equal op "list-fold")
+      (begin
+        (let-mut acc (items (list-get-or actuals 1 (json-null))))
+        (let-mut run (list Json))
+        (let-mut changed #t)
+        (let input (list Json element))
+        (for-each ignored (list-push (items (json-array fn)) (json-null))
+          (if changed
+            (begin
+              (let args (join-args (list Json (json-array acc)) (items (json-array input))))
+              (let next (apply-rows (items (json-array fn)) args (string-concat level "") #f))
+              (let joined (merge (items (json-array acc)) (later (items (json-array next)))))
+              (assign-root run (merge run (immediate next)))
+              (assign-root changed (if (same-node (json-array acc) (json-array joined)) #f #t))
+              (assign-root acc joined)
+              (unit))
+            (unit)))
+        (merge run (delay acc)))
+      (begin
+        (let next (apply-rows fn (list Json (list-get-or actuals 0 (json-null))) level #f))
+        (if (string-equal op "list-map") next
+          (merge (immediate next) (delay (items element))))))))
+
+(def call () ((known (Map Json)) (scope (Map Json)) (op String) (operands (List Json))) (List Json)
+  (begin
+    (let table (copy-map (json-object known)))
+    (let named (map-has table op))
+    (let level (nested (copy-map (json-object scope))))
+    (let callback (member (string-concat op "") " list-map list-filter list-sort-by list-fold "))
+    (let dynamic (member (string-concat op "") " invoke resume "))
+    (let-mut run (list Json))
+    (let-mut values (list Json))
+    (let-mut first (list Json))
+    (let-mut last (list Json))
+    (let-mut actuals (list Json))
+    (for-each x operands
+      (begin
+        (let rows (summary (copy-map (json-object table)) (copy-map (json-object scope)) x))
+        (let rest (later (items (json-array rows))))
+        (drop (if (is-zero (list-len actuals))
+          (begin (assign-root first (items (json-array rest))) (unit)) (unit)))
+        (assign-root last (items (json-array rest)))
+        (assign-root run (merge run (immediate rows)))
+        (assign-root actuals (list-push actuals (json-array rest)))
+        (assign-root values (merge values rest))
+        (unit)))
+    (if named
+      (begin
+        (let rows (items (map-get-or table op (json-null))))
+        (merge run (apply-rows rows actuals "0" #f)))
+    (if dynamic (merge run (apply-rows first (tail (json-array actuals)) level #f))
+    (if callback (merge run (walk op last actuals level))
+    (if (member op " pair list list-push list-get-or map-put map-get-or ok result-ok from-checked from-tagged field load ")
+      (merge run (delay values))
+      run))))))
+
+(def block () ((known (Map Json)) (outer (Map Json)) (parts (List Json))) (List Json)
+  (begin
+    (let-mut scope outer)
+    (let-mut run (list Json))
+    (let-mut n (list-len parts))
+    (for-each stmt parts
+      (begin
+        (assign-root n (lex-sub n 1))
+        (let entry (list Json stmt))
+        (let row (items (list-get-or entry 0 (json-null))))
+        (let op (atom (list-get-or row 0 (json-null))))
+        (let assigning (string-equal op "assign-root"))
+        (let binding (if (is-zero n) #f (member op " let let-mut let-ok borrow assign-root ")))
+        (let tree (if binding (list-get-or row (lex-sub (list-len row) 1) (json-null)) (list-get-or entry 0 (json-null))))
+        (let rows (summary (copy-map (json-object known)) (copy-map (json-object scope)) tree))
+        (drop (if binding
+          (begin
+            (let latent (later (items (json-array rows))))
+            (let key (atom (list-get-or row 1 (json-null))))
+            (let combined (if assigning (merge latent (items (map-get-or scope key (json-null)))) latent))
+            (assign-root scope (map-put scope key (json-array combined)))
+            (unit)) (unit)))
+        (assign-root run (merge run (if (is-zero n) rows (immediate rows))))
+        (unit)))
+    run))
+
+(def handled () ((known (Map Json)) (scope (Map Json)) (row (List Json))) (List Json)
+  (begin
+    (let body (summary (copy-map (json-object known)) (copy-map (json-object scope))
+      (list-get-or row 1 (json-null))))
+    (let requests (copy-map (now (items (json-array body)))))
+    (let-mut keys (map-empty Bool))
+    (let-mut out (empty))
+    (for-each arm (tail (json-array (tail (json-array row))))
+      (begin
+        (let parts (items arm))
+        (let op (atom (list-get-or parts 0 (json-null))))
+        (let reachable (map-len (copy-map (select (json-object requests) (string-concat op "")))))
+        (assign-root keys (map-put keys op #t))
+        (drop (if (is-zero reachable) (unit)
+          (begin
+            (let bindings (items (list-get-or parts 1 (json-null))))
+            (let local (list-fold bindings (copy-map (json-object scope)) (lambda ((acc (Map Json)) (b Json)) (Map Json)
+              (map-put acc (atom b) (json-null)))))
+            (let clause (summary (copy-map (json-object known)) local
+              (list-get-or parts 2 (json-null))))
+            (assign-root out (combine out (now clause)))
+            (unit))))
+        (unit)))
+    (for-each key (map-keys requests)
+      (if (map-has keys (key-of (string-concat key ""))) (unit)
+        (begin (assign-root out (json-object (map-put (copy-map out) key (json-null)))) (unit))))
+    (join-args (list Json out) (later body))))
+
+(def summary () ((known (Map Json)) (scope (Map Json)) (tree Json)) (List Json)
+  (if (string-equal (json-kind tree) "string")
+    (delay (items (map-get-or (copy-map (json-object scope)) (atom tree) (json-null))))
+    (begin
+      (let row (items tree))
+      (let op (atom (list-get-or row 0 (json-null))))
+      (let name (atom (list-get-or row 1 (json-null))))
+      (let args (tail (json-array row)))
+      (if (member (string-concat op "") " quote symbol ") (list Json)
+      (if (string-equal op "handle") (handled known scope row)
+      (if (string-equal op "begin") (block known scope args)
+      (if (string-equal op "perform")
+        (merge (list Json (json-object (map-put (map-empty Json) name (json-null))))
+          (call known scope op (tail (json-array args))))
+      (if (string-equal op "fn-val")
+        (delay (apply-rows (items (map-get-or known name (json-null))) (list Json) (nested scope) #t))
+      (if (string-equal op "for-each")
+        (begin
+          (let seq (summary (copy-map (json-object known)) (copy-map (json-object scope))
+            (list-get-or row 2 (json-null))))
+          (let env (map-put scope name (json-array (later (items (json-array seq))))))
+          (merge (immediate seq) (summary known env (list-get-or row 3 (json-null)))))
+      (if (member (string-concat op "") " lambda cont ")
+        (begin
+          (let level (nested (copy-map (json-object scope))))
+          (let env (parameters (items (list-get-or row 1 (json-null)))
+            (copy-map (map-get-or known "#ops" (json-null))) scope level))
+          (delay (summary known env (list-get-or row 3 (json-null)))))
+      (if (member (string-concat op "") " match-datum match-result match-ref ")
+        (begin
+          (let subject (summary (copy-map (json-object known)) (copy-map (json-object scope))
+            (list-get-or row 1 (json-null))))
+          (let data (later (items (json-array subject))))
+          (let-mut out (immediate subject))
+          (for-each arm (tail (json-array args))
+            (begin
+              (let parts (items arm))
+              (let var (atom (list-get-or parts 1 (json-null))))
+              (let env (if (string-equal (head (json-array parts)) "ok")
+                (map-put (copy-map (json-object scope)) var (json-array data)) (copy-map (json-object scope))))
+              (let rhs (list-get-or parts (lex-sub (list-len parts) 1) (json-null)))
+              (assign-root out (merge out (summary (copy-map (json-object known)) env rhs)))
+              (unit)))
+          out)
+      (if (string-equal op "if")
+        (list-fold args (list Json) (lambda ((acc (List Json)) (term Json)) (List Json)
+          (merge acc (summary (copy-map (json-object known)) (copy-map (json-object scope)) term))))
+        (begin
+          (let target (items (list-get-or row 0 (json-null))))
+          (let ptr (items (list-get-or row 1 (json-null))))
+          (let direct (if (string-equal op "invoke") (string-equal (head (json-array ptr)) "fn-val") #f))
+          (let callee (if direct (atom (list-get-or ptr 1 (json-null)))
+            (if (is-zero (list-len target)) op (atom (list-get-or target 1 (json-null))))))
+          (call known scope callee (if direct (tail (json-array args)) args)))))))))))))))
+
+(def levels () ((ty Json)) U32
+  (begin
+    (let row (items ty))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (member (string-concat op "") " Fn Cont ") (add 1 (levels (list-get-or row 2 (json-null))))
+    (if (member (string-concat op "") " List Map Result ") (levels (list-get-or row 1 (json-null)))
+    (if (string-equal op "Pair")
+      (begin
+        (let a (levels (list-get-or row 1 (json-null))))
+        (let b (levels (list-get-or row 2 (json-null))))
+        (if (i64-ge (u32-to-i64 a) (u32-to-i64 b)) a b))
+      1)))))
+
+(def parameter-rows () ((operations (Map Json)) (prefix String) (depth U32) (i U32)) (List Json)
+  (if (lex-equal depth i) (list Json)
+    (begin
+      (let-mut vars (map-empty Json))
+      (let suffix (string-concat (string-concat prefix "") (format-u32 i)))
+      (for-each op (map-keys operations)
+        (begin
+          (assign-root vars (map-put vars (string-concat op (string-concat suffix "")) (json-null)))
+          (unit)))
+      (join-args (list Json (json-object vars)) (parameter-rows operations prefix depth (add i 1))))))
+
+(def parameters () ((ps (List Json)) (operations (Map Json)) (outer (Map Json)) (level String)) (Map Json)
+  (begin
+    (let-mut i 0)
+    (let-mut scope (map-put outer "#depth" (json-string (string-concat level ""))))
+    (for-each p ps
+      (begin
+        (let fields (items p))
+        (let name (atom (list-get-or fields (if (lex-equal (list-len fields) 3) 1 0) (json-null))))
+        (let count (levels (list-get-or fields (lex-sub (list-len fields) 1) (json-null))))
+        (let prefix (string-join (list String "" (string-concat level "") (format-u32 i) "") "|"))
+        (let vars (parameter-rows (copy-map (json-object operations)) prefix count 0))
+        (assign-root scope (map-put scope name (json-array vars)))
+        (assign-root i (add i 1))
+        (unit)))
+    scope))
+
+;; Like the kernel, switch to the closed call graph when a load or
+;; assignment can change the identity of a callback. Use the elaborated
+;; type, since a variable, a field and a call can all supply that value.
+(def candidate-paths () ((expr Json) (path String) (paths (List String))) (List String)
+  (begin
+    (let row (items expr))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (member (string-concat op "") " quote symbol lambda cont ") paths
+    (if (string-equal op "load") (list-push paths path)
+      (begin
+        (let writes (member op " assign-root replace-place write-ref "))
+        (let-mut out (if writes (list-push paths (subpath (string-concat path "") 2)) paths))
+        (let-mut i 0)
+        (for-each child row
+          (begin
+            (drop (if (string-equal (json-kind child) "array")
+              (begin
+                (assign-root out (candidate-paths child (subpath (string-concat path "") i) out))
+                (unit)) (unit)))
+            (assign-root i (add i 1))
+            (unit)))
+        out)))))
+
+(def unknown-result () ((ops (Map Json)) (depth U32)) (List Json)
+  (if (lex-equal depth 1) (list Json)
+    (join-args (list Json (json-object ops)) (unknown-result ops (lex-sub depth 1)))))
+
+(def opaque () ((paths (List String)) (facts (Map Json)) (env (Map Json))) Bool
+  (list-fold paths #f (lambda ((found Bool) (path String)) Bool
+    (if found #t
+      (begin
+        (let key (string-concat "#type:" path))
+        (let ty (map-get-or facts key (json-null)))
+        (if (ground (copy-map (json-object env)) ty)
+          (if (lex-equal (levels (map-get-or facts key (json-null))) 1) #f #t)
+          #t))))))
+
+;; A captured closure together with indirect invocation switches the
+;; kernel to cell analysis. Look for a definite capture of an outer
+;; binding in the lexical plan. Names in quoted data and shadowing
+;; parameters cannot trigger a switch.
+(def closure-feature () ((expr Json) (params (Map Json)) (indirect Bool)) Bool
+  (begin
+    (let row (items expr))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (member (string-concat op "") " quote symbol ") #f
+      (begin
+        (let found (if indirect (string-equal op "invoke")
+          (if (string-equal op "lambda")
+            (if (is-zero (list-len (items (list-get-or row 1 (json-null)))))
+              (if (is-zero (map-len (capture (list-get-or row 3 (json-null))
+                (copy-map (json-object params)) (map-empty Json)))) #f #t)
+              #f) #f)))
+        (let outer (if (string-equal op "begin")
+          (list-fold (tail (json-array row)) params
+            (lambda ((scope (Map Json)) (stmt Json)) (Map Json)
+              (begin
+                (let parts (items stmt))
+                (if (member (head (json-array parts)) " let let-mut let-ok ")
+                  (map-put scope (atom (list-get-or parts 1 (json-null))) (json-null)) scope))))
+          params))
+        (list-fold row found (lambda ((yes Bool) (child Json)) Bool
+          (if yes #t (closure-feature child (copy-map (json-object outer)) indirect))))))))
+
+;; A block summary joins a local's assigned rows with its initial row.
+;; This agrees with cell analysis if all writes precede the first use
+;; and never cross block boundaries. Retain the graph for aliases and
+;; writes in branches or loop bodies that target an enclosing cell.
+(def local-writes () ((expr Json)) Bool
+  (begin
+    (let row (items expr))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (member (string-concat op "") " quote symbol ") #t
+    (if (member (string-concat op "") " load write-ref replace-place assign-root ") #f
+    (if (string-equal op "begin")
+      (begin
+        (let-mut cells (map-empty Json))
+        (let-mut read (map-empty Json))
+        (let-mut valid #t)
+        (for-each stmt (tail (json-array row))
+          (begin
+            (let parts (items stmt))
+            (let tag (atom (list-get-or parts 0 (json-null))))
+            (let id (atom (list-get-or parts 1 (json-null))))
+            (let write (string-equal tag "assign-root"))
+            (let bind (string-equal tag "let-mut"))
+            (let payload (if (if write #t bind) (list-get-or parts 2 (json-null)) (json-array parts)))
+            (assign-root read (capture payload (copy-map (json-object cells)) read))
+            (drop (if bind (begin (assign-root cells (map-put cells (string-concat id "") (json-null))) (unit)) (unit)))
+            (let safe (if write (if (map-has cells id) (if (map-has read id) #f #t) #f) #t))
+            (assign-root valid (if valid (if safe (local-writes
+              (if (if write #t bind) (list-get-or parts 2 (json-null)) (json-array parts))) #f) #f))
+            (unit)))
+        valid)
+      (list-fold row #t (lambda ((ok Bool) (child Json)) Bool (if ok (local-writes child) #f))))))))
+
+(def cell-analysis () ((plan (Map Json)) (names (List String))) Bool
+  (begin
+    (let-mut captures #f)
+    (let-mut indirect #f)
+    (for-each name names
+      (begin
+        (let row (items (map-get-or plan name (json-null))))
+        (let function (string-equal (json-kind (list-get-or row 0 (json-null))) "array"))
+        (let params (list-fold (items (list-get-or row 0 (json-null))) (map-empty Json)
+          (lambda ((out (Map Json)) (id Json)) (Map Json) (map-put out (atom id) (json-null)))))
+        (assign-root captures (if captures #t (if function (closure-feature (list-get-or row 1 (json-null)) params #f) #f)))
+        (assign-root indirect (if indirect #t (if function (closure-feature (list-get-or row 1 (json-null)) (map-empty Json) #t) #f)))
+        (unit)))
+    (if captures indirect #f)))
+
+(def fallback () ((table (Map Json)) (names (List String)) (ops Json)) (Map Json)
+  (begin
+    (let upper (copy-map ops))
+    (let-mut plan (map-empty Json))
+    (let-mut cells #f)
+    (let-mut out (map-empty Json))
+    (for-each name names
+      (begin
+        (let row (items (map-get-or table name (json-null))))
+        (let expr (list-get-or row 5 (json-null)))
+        (let paths (candidate-paths expr "5" (list String)))
+        (drop (if (is-zero (list-len paths)) (unit)
+          (begin
+            (let env (bound-env (collect-scope (copy-map (json-object table))) (list-get-or row 2 (json-null))))
+            (let scope (locals (copy-map (json-object env)) (list-get-or row 3 (json-null))))
+            (let checked (infer scope (list-get-or row 5 (json-null)) (json-null) "5"
+              (map-put (map-empty Json) "#replay" (json-null))))
+            (let uncertain (opaque paths (field checked 1) env))
+            (drop (if (if uncertain (is-zero (map-len plan)) #f)
+              (begin
+                (assign-root plan (replay-plan (copy-map (json-object table))))
+                (assign-root cells (cell-analysis (copy-map (json-object plan)) (map-keys table)))
+                (unit)) (unit)))
+            (let tracked (if cells
+              (local-writes (list-get-or (items (map-get-or plan name (json-null))) 1 (json-null))) #f))
+            (if (if tracked #f uncertain)
+              (begin
+                (let direct (request-row (copy-map (json-object table)) (string-concat name "")))
+                (let count (levels (list-get-or row 4 (json-null))))
+                (let possible (unknown-result (copy-map (json-object upper)) count))
+                (let rows (join-args (list Json direct) possible))
+                (assign-root out (map-put out name (json-array rows)))
+                (unit))
+              (unit)))))
+        (unit)))
+    out))
+
+(def open-effects () ((table (Map Json)) (name String)) String
+  (begin
+    (let-mut ops (map-empty Json))
+    (let-mut defs (map-empty Json))
+    (for-each key (map-keys table)
+      (begin
+        (let row (items (map-get-or table key (json-null))))
+        (let tag (atom (list-get-or row 0 (json-null))))
+        (if (string-equal tag "effect")
+          (for-each op (tail (json-array (tail (json-array row))))
+            (begin
+              (let k (string-join (list String (string-concat key "") (head op)) "."))
+              (assign-root ops (map-put ops k (json-null)))
+              (unit)))
+          (if (string-equal tag "def")
+            (begin (assign-root defs (map-put defs key (json-null))) (unit)) (unit)))))
+    (if (is-zero (map-len ops)) ""
+      (begin
+        (let conservative (fallback (copy-map (json-object table)) (map-keys defs) (json-object ops)))
+        (let-mut changed #t)
+        (for-each pass (list-push (map-keys defs) "")
+          (if changed
+            (begin
+              (assign-root changed #f)
+              (for-each key (map-keys defs)
+                (begin
+                  (let row (items (map-get-or table key (json-null))))
+                  (let params (parameters (items (list-get-or row 3 (json-null))) (copy-map (json-object ops)) (map-empty Json) "0"))
+                  (let body (list-get-or row 5 (json-null)))
+                  (let signatures (map-put (copy-map (json-object defs)) "#ops" (json-object ops)))
+                  (let result (if (map-has conservative key)
+                    (items (map-get-or conservative key (json-null))) (summary signatures params body)))
+                  (let prior (map-get-or defs key (json-null)))
+                  (drop (if (same-node prior (json-array result)) (unit)
+                    (begin (assign-root changed #t) (unit))))
+                  (assign-root defs (map-put defs key (json-array result)))
+                  (unit)))
+              (unit)) (unit)))
+        (let row (copy-map (now (items (map-get-or defs name (json-null))))))
+        (let open (list-filter (map-keys row)
+          (lambda ((op String)) Bool (if (string-contains op "|") #f #t))))
+        (if (is-zero (list-len open)) ""
+          (string-join (list String "unhandled effect in " name ": " (string-join open ", ")) ""))))))

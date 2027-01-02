@@ -1,0 +1,130 @@
+;; Native check --json minima for f 41 = 42. Replay the same sources
+;; through the pure public checker, including one level below each bound.
+(import "../cmtt.risp" cmtt-check-restricted)
+(import "../cmtt/syntax.risp" copy-map atom same-node)
+(import "../../bootstrap/reader.risp" lex-sub)
+(import "std/test" expect)
+
+(def check () ((source String) (height U32) (expected String)) (Result Unit)
+  (begin
+    (let text (string-join (list String source
+      " (lf (theorem final (Returns (core f) 41 42) (by-run f 41 " (format-u32 height) ")))") ""))
+    (let result (copy-map (cmtt-check-restricted (string-concat text ""))))
+    (let success (string-equal expected ""))
+    (let ok-flag (same-node (map-get-or result "ok" (json-null)) (json-bool success)))
+    (let proof-error (if (string-equal (atom (map-get-or result "class" (json-null))) "StaticError")
+      (string-equal (atom (map-get-or result "phase" (json-null))) "proof") #f))
+    (let message (atom (map-get-or result "message" (json-null))))
+    (let pass (if success #t (if proof-error (string-contains message expected) #f)))
+    (expect (if ok-flag pass #f) (string-join (list String text (json-stringify (json-object result))) "\n"))))
+
+(def boundary () ((source String) (height U32)) (Result Unit)
+  (begin
+    (let-ok short (check (string-concat source "") (lex-sub height 1) "height"))
+    (check source height "")))
+
+(def ask () ((clause String)) String
+  (string-join (list String "(effect E (ask () U32)) (def f () ((x U32)) U32 "
+    "(handle (perform E.ask) (E.ask (k) " clause ")))") ""))
+
+(def test-handler-transfer () () (Result Unit)
+  (begin
+    (let-ok verified-empty (boundary (ask "(resume k 42)") 5))
+    (let-ok verified-tail (boundary (ask "(resume k (add x 1))") 6))
+    (let-ok verified-left (boundary (ask "(add (resume k x) 1)") 6))
+    (let-ok verified-nested (boundary (ask "(add 1 (add 2 (resume k 39)))") 7))
+    (let-ok verified-different (boundary (string-join (list String
+      "(effect E (ask () Bool)) (def f () ((x U32)) U32 (handle (if (perform E.ask) x 0) (E.ask (k) "
+      "(add (resume k #t) 1))))") "") 7))
+    (boundary (ask "(relay x k)))) (def relay () ((n U32) (r (Cont U32 U32))) U32 (resume r (add n 1") 7)))
+
+(def test-handler-scopes () () (Result Unit)
+  (begin
+    (let-ok verified-begin (boundary (ask "(begin (let y (resume k x)) (add y 1))") 7))
+    (let-ok verified-discard (boundary (ask "(begin (resume k x) 42)") 7))
+    (let-ok verified-condition (boundary (ask "(if (is-zero (resume k 0)) 42 0)") 6))
+    (let-ok verified-result (boundary (ask "(match-result (ok x) (ok n (add 1 (resume k n))) (err msg (resume k 0)))") 8))
+    (let-ok verified-matchref (boundary (ask (string-join (list String
+      "(begin (let d (u32->datum x)) (borrow r shared d) (match-ref r (nil (resume k 0)) (bool (b) "
+      "(resume k 0)) (num (n) (add 1 (resume k n))) (sym (s) (resume k 0)) (cons (a b) (resume k 0))))") "")) 9))
+    (let-ok verified-symbol (boundary (ask "(begin (drop (quote (resume k 0))) (add 1 (resume k x)))") 8))
+    (let-ok verified-unique (boundary (ask "(begin (let __risp_answer_1 1) (let __risp_answer_2 42) (add __risp_answer_1 (resume k x)))") 8))
+    (boundary (string-join (list String
+      "(def err () ((x U32) (n U32)) U32 (add n x)) (effect E (ask () U32)) (def f () ((x U32)) U32 "
+      "(handle (perform E.ask) (E.ask (k) (err x (resume k 1)))))") "") 7)))
+
+(def test-handler-dynamic-extent () () (Result Unit)
+  (begin
+    (let-ok verified-outer (boundary (string-join (list String
+      "(effect E (ask () U32)) (def f () ((x U32)) U32 (handle (handle (perform E.ask) (E.ask (k) "
+      "(resume k (perform E.ask)))) (E.ask (out) (resume out 42))))") "") 8))
+    (let-ok verified-actions-lifo (boundary (string-join (list String
+      "(effect E (ask (U32) U32)) (def f () ((x U32)) U32 (handle (add (perform E.ask 0) (perform "
+      "E.ask 1)) (E.ask (n k) (if (is-zero n) (add 2 (resume k 10)) (begin (let y (resume k 10)) "
+      "(add y y))))))") "") 9))
+    (let-ok verified-group (boundary (string-join (list String
+      "(effect E (ask () U32) (alter (U32) U32)) (def f () ((x U32)) U32 (handle (perform E.alter "
+      "(perform E.ask)) (E.ask (k) (resume k x)) (E.alter (n k) (resume k (add n 1)))))") "") 6))
+    (let-ok verified-strict (boundary (string-join (list String
+      "(effect E (ask () U32)) (effect F (note () U32)) (def f () ((x U32)) U32 (handle (handle "
+      "(perform E.ask) (E.ask (k) (add (perform F.note) (resume k 1)))) (F.note (out) (resume out x))))") "") 9))
+    (let-ok verified-defer (boundary (string-join (list String
+      "(effect E (ask () U32)) (effect F (note () U32)) (def f () ((x U32)) U32 (handle (handle "
+      "(perform E.ask) (E.ask (k) (add (resume k 1) (perform F.note)))) (F.note (out) (resume out x))))") "") 7))
+    (boundary (string-join (list String
+      "(effect E (ask () U32)) (def f () ((x U32)) U32 (handle (invoke (lambda () U32 (perform "
+      "E.ask))) (E.ask (k) (resume k 42))))") "") 6)))
+
+(def test-handler-host-eligibility () () (Result Unit)
+  (begin
+    (let-ok checked-unused-host-lambda (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (begin (drop (lambda () Unit "
+      "(print \"x\"))) 42))") "") 100 ""))
+    (let-ok checked-unused-fn-val (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def hidden () () Unit (print \"x\")) (def f () ((x "
+      "U32)) U32 (begin (drop (fn-val hidden)) 42))") "") 100 ""))
+    (let-ok checked-invoke-vs-hidden (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def hidden () () Unit (print \"x\")) (def address () "
+      "() (Fn () Unit) (fn-val hidden)) (def f () ((x U32)) U32 (invoke (lambda () U32 42)))") "") 100 "host effects"))
+    (let-ok checked-handler-vs-hidden (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def hidden () () Unit (print \"x\")) (def address () "
+      "() (Fn () Unit) (fn-val hidden)) (def f () ((x U32)) U32 (handle (perform E.ask) (E.ask (k) "
+      "(resume k 42))))") "") 100 "host effects"))
+    (let-ok checked-unused-host-clause (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (handle 42 (E.ask (k) (begin "
+      "(print \"x\") (resume k 42)))))") "") 100 "host effects"))
+    (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def address () () (Fn () Unit) (lambda () Unit "
+      "(print \"x\"))) (def f () ((x U32)) U32 (begin (let fn (lambda ((n U32)) U32 n)) (drop "
+      "(list-map (list U32 1) fn)) 42))") "") 100 "host effects")))
+
+(def test-handler-custom-effects () () (Result Unit)
+  (begin
+    (let-ok checked-unused-clause (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (handle 42 (E.ask (k) "
+      "(resume k (perform E.ask)))))") "") 100 ""))
+    (let-ok checked-unused-operation (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (begin (drop (lambda () U32 "
+      "(perform E.ask))) 42))") "") 100 ""))
+    (let-ok checked-indirect-custom (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def address () () (Fn () U32) (lambda () U32 "
+      "(perform E.ask))) (def f () ((x U32)) U32 (invoke (lambda () U32 42)))") "") 100 ""))
+    (let-ok checked-unreachable (check "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (if #t 42 (perform E.ask)))" 100 "E.ask"))
+    (let-ok checked-calls (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def hidden () () U32 (perform E.ask)) (def f () ((x "
+      "U32)) U32 (if #t 42 (hidden)))") "") 100 "E.ask"))
+    (let-ok checked-masked (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def hidden () () U32 (perform E.ask)) (def f () ((x "
+      "U32)) U32 (handle (hidden) (E.ask (k) (resume k 42))))") "") 100 ""))
+    (let-ok checked-callback (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def worker () ((g (Fn () U32))) U32 (invoke g)) (def "
+      "f () ((x U32)) U32 (if #t 42 (worker (lambda () U32 (perform E.ask)))))") "") 100 "E.ask"))
+    (let-ok checked-callback-masked (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def worker () ((g (Fn () U32))) U32 (handle (invoke "
+      "g) (E.ask (k) (resume k 42)))) (def f () ((x U32)) U32 (worker (lambda () U32 (perform E.ask))))") "") 100 ""))
+    (let-ok checked-higher-return (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32)) (def need () () (Fn () U32) (lambda () U32 (perform "
+      "E.ask))) (def f () ((x U32)) U32 (if #t 42 (invoke (need))))") "") 100 "E.ask"))
+    (check (string-join (list String
+      "(effect E (ask () U32) (reply () U32))  (def f () ((x U32)) U32 (if #t 42 (add (perform "
+      "E.ask) (perform E.reply))))") "") 100 "E.ask, E.reply")))

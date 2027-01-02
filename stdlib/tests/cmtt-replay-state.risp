@@ -1,0 +1,97 @@
+;; These native minimum heights distinguish a value-only evaluator
+;; from one that also respects state, lexical addresses and call order.
+(import "../cmtt.risp" cmtt-check-restricted)
+(import "../cmtt/syntax.risp" atom copy-map same-node)
+(import "../../bootstrap/reader.risp" lex-sub)
+(import "std/test" expect)
+
+(def verdict () ((source String) (height U32) (want U32) (yes Bool)) (Result Unit)
+  (begin
+    (let program (string-join (list String source
+      " (lf (theorem check (Returns (core f) 41 " (format-u32 want) ") (by-run f 41 "
+      (format-u32 height) ")))") ""))
+    (let result (copy-map (cmtt-check-restricted (string-concat program ""))))
+    (let status (same-node (map-get-or result "ok" (json-null)) (json-bool yes)))
+    (let kind (string-equal (atom (map-get-or result "class" (json-null))) "StaticError"))
+    (let proof (string-equal (atom (map-get-or result "phase" (json-null))) "proof"))
+    (expect (if status (if yes #t (if kind proof #f)) #f)
+      (string-join (list String program (json-stringify (json-object result))) "\n"))))
+
+(def boundary () ((source String) (height U32)) (Result Unit)
+  (begin
+    (let-ok accepted (verdict (string-concat source "") height 42 #t))
+    (let-ok shallow (verdict (string-concat source "") (lex-sub height 1) 42 #f))
+    (verdict source height 41 #f)))
+
+(def test-nested-writes () () (Result Unit)
+  (begin
+    (let-ok arg-order (boundary "(def f () ((mut x U32)) U32 (add (begin (assign-root x (add x 1)) 0) x))" 6))
+    (let-ok nested-initializer (boundary "(def f () ((mut x U32)) U32 (begin (let y (begin (assign-root x 42) 0)) (add y x)))" 6))
+    (let-ok nested-shadow (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (drop (begin (assign-root "
+      "x 42) (let-mut x 0) (assign-root x 3) x)) x))") 6))
+    (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (drop (if (begin (assign-root x 1) #t) "
+      "(begin (assign-root x 42) (unit)) (begin (assign-root x 0) (unit)))) x))") 7)))
+
+(def test-loop-state () () (Result Unit)
+  (begin
+    (let-ok loop-shadow (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (for-each y (list U32 1 2) (begin (assign-root "
+      "x (add x y)) (let-mut x 7) (assign-root x 3) (unit))) (add x 4294967294)))") 8))
+    (let-ok loop-index (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let-mut sum 0) (for-each x (list U32 "
+      "0 1) (begin (assign-root sum (add sum x)) (unit))) (add sum x)))") 8))
+    (let-ok nested-loop (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (for-each y (list U32 1) (for-each "
+      "z (list U32 0) (begin (assign-root x (add x (add y z))) (unit)))) x))") 10))
+    (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (borrow r unique x) (for-each i "
+      "(list U32 0 1) (begin (write-ref r (add (load r) i)) (unit))) x))") 8)))
+
+(def test-loan-addresses () () (Result Unit)
+  (begin
+    (let-ok hiding-owner (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (borrow r unique "
+      "x) (drop (begin (let x 0) (write-ref r 42) x)) x))") 6))
+    (let-ok nested-ref (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (borrow a unique "
+      "x) (drop (begin (write-ref a 42) (load a))) x))") 6))
+    (boundary (string-concat
+      "(def f () ((x U32)) U32 (begin (let-mut p (pair x 3)) (borrow r unique "
+      "(field p 0)) (drop (begin (let p 2) (write-ref r 42) p)) (field p 0)))") 6)))
+
+(def test-result-state () () (Result Unit)
+  (begin
+    (let-ok arm (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (drop (match-result (ok 1) "
+      "(ok y (begin (assign-root x (add x y)) y)) (err msg 0))) x))") 8))
+    (let-ok early (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (drop (begin (assign-root x "
+      "42) (let-ok y (err U32 \"bad\")) (assign-root x 0) (ok y))) x))") 7))
+    (boundary (string-concat
+      "(def f () ((mut x U32)) U32 (begin (drop (match-result (begin (assign-root "
+      "x (add x 1)) (pair #t (pair x \"\"))) (ok y y) (err msg 0))) x))") 9)))
+
+(def test-continuations-and-captures () () (Result Unit)
+  (begin
+    (let-ok cps (boundary (string-concat
+      "(def apply-k () ((x U32) (k (Cont U32 U32))) U32 (resume k x)) (def "
+      "f () ((x U32)) U32 (apply-k x (cont ((v U32)) U32 (add v 1))))") 5))
+    (let-ok cps-capture (boundary (string-concat
+      "(def apply-k () ((x U32) (k (Cont U32 U32))) U32 (resume k x)) (def "
+      "f () ((x U32)) U32 (apply-k 1 (cont ((v U32)) U32 (add v x))))") 5))
+    (let-ok closure-shadow (boundary "(def f () ((x U32)) U32 (invoke (lambda ((x U32)) U32 (add x 1)) 41))" 4))
+    (let-ok closure-literal (boundary "(def f () ((x U32)) U32 (invoke (lambda () U32 (begin (drop (symbol x)) 42))))" 5))
+    (boundary (string-concat
+      "(effect E (ask () U32)) (def f () ((mut x U32)) U32 (begin (drop (handle (begin "
+      "(assign-root x (perform E.ask)) 0) (E.ask (k) (resume k 42)))) x))") 9)))
+
+(def test-result-constructor-namespace () () (Result Unit)
+  (begin
+    (let-ok success (boundary
+      "(effect ok (ask () U32)) (def f () ((x U32)) U32 (match-result (ok x) (ok n (add n 1)) (err _ 0)))" 4))
+    (let-ok failure (boundary
+      "(effect err (ask () U32)) (def f () ((x U32)) U32 (match-result (err U32 \"fail\") (ok n n) (err msg 42)))" 4))
+    (boundary
+      "(view ok (a) ((p (ref a U32))) (ref a U32) (project p)) (def f () ((x U32)) U32 (match-result (ok x) (ok n (add n 1)) (err _ 0)))" 4)))

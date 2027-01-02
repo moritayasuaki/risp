@@ -1,0 +1,67 @@
+;; Checked codecs return the same flags, payloads and messages as the
+;; runtime. Malformed *internal* values instead stop replay.
+(import "syntax.risp" atom items)
+(import "local-word-ops-encode.risp" truth word signed packed raw text words rows matrix checked-value decoded-value)
+(export json-op csv-op bytes-op)
+
+(def array-value () ((elements (List Json))) Json (json-array elements))
+(def object-value () ((fields (Map Json))) Json (json-object fields))
+
+(def json-op () ((op String) (a Json) (b String)) (Result Json)
+  (if (string-equal op "json-null") (ok (json-null))
+  (if (string-equal op "json-string") (ok (json-string (atom a)))
+  (if (string-equal op "json-bool") (ok (json-bool (string-equal (atom a) "#t")))
+  (if (string-equal op "json-stringify") (ok (json-string (json-stringify a)))
+  (if (string-equal op "json-kind") (ok (json-string (json-kind a)))
+  (if (string-equal op "json-array") (ok a)
+  (if (string-equal op "json-object") (ok a)
+  (if (string-equal op "json-number") (ok ((inst decoded-value Json) (json-number (atom a)) (fn-val raw)))
+  (if (string-equal op "json-parse") (ok ((inst decoded-value Json) (json-parse (atom a)) (fn-val raw)))
+  (if (string-equal op "json-get") (ok ((inst checked-value Json) (json-get a b) (fn-val raw)))
+  (if (string-equal op "json-as-number") (ok ((inst checked-value String) (json-as-number a) (fn-val text)))
+  (if (string-equal op "json-as-string") (ok ((inst checked-value String) (json-as-string a) (fn-val text)))
+  (if (string-equal op "json-as-bool") (ok ((inst checked-value Bool) (json-as-bool a) (fn-val truth)))
+  (if (string-equal op "json-as-array")
+    (ok ((inst checked-value (List Json)) (json-as-array a) (fn-val array-value)))
+  (if (string-equal op "json-as-object")
+    (ok ((inst checked-value (Map Json)) (json-as-object a) (fn-val object-value)))
+    (err Json "unknown JSON replay operation")))))))))))))))))
+
+(def csv-op () ((op String) (a Json)) (Result Json)
+  (if (string-equal op "csv-stringify") (ok (json-string (csv-stringify (matrix a))))
+  (if (string-equal op "csv-parse")
+    (ok ((inst decoded-value (List (List String))) (csv-parse (atom a)) (fn-val rows)))
+    (err Json "unknown CSV replay operation"))))
+
+(def parse-words () ((a Json)) (Result (List U32))
+  (list-fold (items a) (ok (list U32)) (lambda ((prior (Result (List U32))) (x Json)) (Result (List U32))
+    (begin
+      (let-ok xs prior)
+      (let-ok n (from-checked (parse-u32 (atom x)) "invalid replay word"))
+      (ok (list-push xs n))))))
+
+(def bytes-op () ((op String) (a Json) (b String) (c String)) (Result Json)
+  (if (string-equal op "bytes-from-utf8") (ok (packed (bytes-from-utf8 (atom a))))
+  (if (string-equal op "bytes-from-hex") (ok ((inst decoded-value Bytes) (bytes-from-hex (atom a)) (fn-val packed)))
+  (if (string-equal op "bytes-from-list")
+    (begin
+      (let-ok xs (parse-words a))
+      (ok ((inst decoded-value Bytes) (bytes-from-list xs) (fn-val packed))))
+    (begin
+      (let-ok data (from-tagged (bytes-from-hex (atom a))))
+      (if (string-equal op "bytes-len") (ok (signed (bytes-len data)))
+      (if (string-equal op "bytes-to-hex") (ok (json-string (bytes-to-hex data)))
+      (if (string-equal op "bytes-to-list") (ok (words (bytes-to-list data)))
+      (if (string-equal op "bytes-to-utf8") (ok ((inst decoded-value String) (bytes-to-utf8 data) (fn-val text)))
+      (if (string-equal op "bytes-concat")
+        (begin
+          (let-ok more (from-tagged (bytes-from-hex b)))
+          (ok (packed (bytes-concat data more))))
+        (begin
+          (let-ok i (from-checked (parse-i64 b) "invalid replay offset"))
+          (if (string-equal op "bytes-at") (ok ((inst decoded-value U32) (bytes-at data i) (fn-val word)))
+          (if (string-equal op "bytes-slice")
+            (begin
+              (let-ok end (from-checked (parse-i64 c) "invalid replay end"))
+              (ok ((inst decoded-value Bytes) (bytes-slice data i end) (fn-val packed))))
+            (err Json "unknown byte replay operation"))))))))))))))

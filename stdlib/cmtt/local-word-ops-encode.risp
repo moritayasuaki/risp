@@ -1,0 +1,31 @@
+;; Marshal pure kernel values into the inert replay representation.
+;; Numeric strings preserve all 64 bits. Bytes use canonical hex. Json
+;; payloads are passed as trees, so JSON numbers keep the original spelling.
+(import "syntax.risp" atom items)
+(export truth word signed decimal calendar packed raw text texts words rows
+  strings matrix checked-value decoded-value)
+
+(def truth () ((v Bool)) Json (json-string (if v "#t" "#f")))
+(def word () ((v U32)) Json (json-string (format-u32 v)))
+(def signed () ((v I64)) Json (json-string (format-i64 v)))
+(def decimal () ((v F64)) Json (json-string (format-f64 v)))
+(def calendar () ((v Date)) Json (json-string (date-format v)))
+(def packed () ((v Bytes)) Json (json-string (bytes-to-hex v)))
+(def raw () ((v Json)) Json v)
+(def text () ((v String)) Json (json-string v))
+(def texts () ((v (List String))) Json (json-array (list-map v (fn-val text))))
+(def words () ((v (List U32))) Json (json-array (list-map v (fn-val word))))
+(def rows () ((v (List (List String)))) Json (json-array (list-map v (fn-val texts))))
+
+(def strings () ((v Json)) (List String) (list-map (items v) (fn-val atom)))
+(def matrix () ((v Json)) (List (List String)) (list-map (items v) (fn-val strings)))
+
+(def checked-value ((A)) ((v (Pair Bool A)) (encode (Fn (A) Json))) Json
+  (json-array (list Json (truth (field v 0)) (invoke encode (field v 1)))))
+
+;; Errors are data for match-result, not failures of the proof checker.
+(def decoded-value ((A)) ((v (Pair Bool (Pair A String))) (encode (Fn (A) Json))) Json
+  (begin
+    (let data (field v 1))
+    (let out (list Json (invoke encode (field data 0)) (json-string (field data 1))))
+    (json-array (list Json (truth (field v 0)) (json-array out)))))

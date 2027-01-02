@@ -3,15 +3,15 @@
 ;; and its flow graph. Never import implementation code from the subject.
 (import "syntax.risp" atom items tail copy-map)
 (import "locations.risp" child)
-(import "diagnostics.risp" first-error front)
-(import "local-types.risp" binder is invalid locals bound-env equal-type)
-(import "local-scope.risp" collect-scope)
-(import "local-imports.risp" standard-scope)
+(import "diagnostics.risp" first-error front index-of is-front)
+(import "local-types.risp" binder is invalid locals bound-env equal-type control-signature)
+(import "local-scope.risp" collect-scope declaration-header)
+(import "local-imports.risp" module-scope)
 (import "local-decls.risp" signature-issue)
-(import "local-control.risp" require-tail)
+(import "local-control.risp" counted-tail)
 (import "local-expr.risp" infer)
 (import "local-flow.risp" check-flow)
-(export local-core)
+(export local-core local-core-with)
 
 (def check-body () ((globals (Map Json)) (defs (Map Json)) (row (List Json)) (loc (List Json))) Json
   (begin
@@ -23,18 +23,22 @@
     (let types (first-error issue result))
     (if (string-equal (json-kind types) "null")
       (begin
-        (let control (require-tail (list-get-or row 3 (json-null)) (list-get-or row 5 (json-null))
-            (child (json-array loc) 5)))
+        (let control (counted-tail (list-get-or row 3 (json-null)) (list-get-or row 5 (json-null))
+            (child (json-array loc) 5) (index-of (map-get-or facts "#uses" (json-null)))))
         (if (string-equal (json-kind control) "null") (check-flow (json-array row) (json-array loc) facts
             defs) control))
       types)))
 
 (def local-core () ((forms (List Json)) (sites (List Json))) Json
+  (local-core-with forms sites (map-empty Json)))
+
+(def local-core-with () ((forms (List Json)) (sites (List Json)) (modules (Map Json))) Json
   (begin
-    (let deps (standard-scope (items (json-array forms)) (items (json-array sites))))
+    (let deps (module-scope (items (json-array forms)) (items (json-array sites)) modules))
     (let-mut defs (field deps 0))
     (let-mut issue (field deps 1))
     (let-mut declared (map-empty Bool))
+    (let-mut resolved #t)
     (let-mut exports (map-empty Json))
     (let-mut i 0)
     (for-each form (items (json-array forms))
@@ -61,18 +65,28 @@
             (let why (if (map-has defs key)
               (front (if (map-has declared key) "duplicate global" "ambiguous import") (json-array loc))
               (signature-issue (json-array row) (json-array loc))))
-            (assign-root issue (first-error issue why))
+            (let signature (if (is (list-get-or row 0 (json-null)) "def")
+              (begin
+                (drop (if (string-equal (json-kind why) "null") (unit)
+                  (begin (assign-root resolved #f) (unit))))
+                (control-signature (list-get-or row 3 (json-null)) (list-get-or row 4 (json-null)) (json-array loc)))
+              (json-null)))
+            (assign-root issue (first-error issue (first-error why signature)))
             (assign-root declared (map-put declared (string-concat key "") #t))
-            (assign-root defs (map-put defs key (json-array row)))
+            (assign-root defs (map-put defs key (declaration-header row)))
             (unit)))))
         (assign-root i (add i 1))
         (unit)))
     (for-each key (map-keys exports)
       (if (map-has declared key) (unit)
         (begin
-          (assign-root issue (first-error issue (front "undefined export" (map-get-or exports key (json-null)))))
+          (assign-root issue (first-error issue (front (string-concat "undefined export " (string-concat key ""))
+            (map-get-or exports key (json-null)))))
           (unit))))
-    (drop (if (string-equal (json-kind issue) "null")
+    ;; A pending CPS obligation must not hide an unresolved name. A
+    ;; malformed parameter or return type prevents resolving that body.
+    (let pending (json-as-object issue))
+    (drop (if (if (is-front (json-object (field pending 1))) #f resolved)
       (begin
         (let globals (collect-scope (copy-map (json-object defs))))
         (assign-root i 0)

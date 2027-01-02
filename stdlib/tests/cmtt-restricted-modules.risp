@@ -1,0 +1,71 @@
+;; The host supplies strings, never capabilities. These paths need not
+;; exist, even when the module being checked mentions a host operation.
+(import "../cmtt.risp" cmtt-check-restricted-modules)
+(import "../cmtt/syntax.risp" copy-map same-node atom)
+(import "std/test" expect)
+
+(def verdict () ((sources (Map String)) (budget U32) (kind String) (file String)) (Result Unit)
+  (begin
+    (let report (copy-map (cmtt-check-restricted-modules "dir/main.risp" sources budget)))
+    (let detail (json-stringify (json-object report)))
+    (let-ok tagged (expect (string-equal (atom (map-get-or report "checker" (json-null))) "risp-restricted")
+      (string-concat detail "")))
+    (let-ok inert (expect (if (map-has report "program") #f #t) "a module verdict exposed a partial program"))
+    (let-ok status (expect (same-node (map-get-or report "ok" (json-null)) (json-bool (string-equal kind "")))
+      (string-concat detail "")))
+    (let-ok location (expect (string-equal (atom (map-get-or report "file" (json-null))) file)
+      (string-concat detail "")))
+    (expect (string-equal (atom (map-get-or report "class" (json-null))) kind) detail)))
+
+(def files () ((source String) (lib String)) (Map String)
+  (map-put (map-put (map-empty String) "dir/main.risp" source) "lib.risp" lib))
+
+(def contextual () () String
+  "(contextual (phases 1) (base) (emit inc (U32) U32 (box ((x U32)) U32 (add x 1))))")
+
+(def test-contextual-import () () (Result Unit)
+  (begin
+    (let source (string-concat "(import \"../lib.risp\" (inc as plus)) "
+      "(contextual (phases 1) (base) (emit f () U32 (box () U32 (plus 41))))"))
+    (let-ok ok1 (verdict (files (string-concat source "") (contextual)) 100 "" ""))
+    (let-ok budget (verdict (files source (contextual)) 0 "Limit" "lib.risp"))
+    (verdict (files "(import \"../lib.risp\") (def f () () U32 (inc #t))" (contextual)) 100
+      "StaticError" "dir/main.risp")))
+
+(def test-exports-and-private-bodies () () (Result Unit)
+  (begin
+    (let source "(import \"../lib.risp\" (id as g)) (def f () () U32 ((inst g U32) 42))")
+    (let library "(def id ((A)) ((x A)) A x) (export id)")
+    (let-ok valid (verdict (files (string-concat source "") (string-concat library "")) 0 "" ""))
+    (let-ok hidden (verdict (files (string-concat source "") "(def id ((A)) ((x A)) A x) (export)") 0
+      "FrontError" "dir/main.risp"))
+    (let-ok bad (verdict (files source (string-concat library " (def bad () () U32 #f)")) 0
+      "StaticError" "lib.risp"))
+    (verdict (files "(import \"../lib.risp\")" "(lf (family A type))") 0 "FrontError" "lib.risp")))
+
+(def test-import-cycle-and-missing () () (Result Unit)
+  (begin
+    (let-ok cycle (verdict (files "(import \"../lib.risp\")" "(import \"dir/./main.risp\")") 0
+      "FrontError" "lib.risp"))
+    (let-ok missing (verdict (files "(import \"../not-supplied.risp\")" "") 0 "FrontError" "dir/main.risp"))
+    (let-ok external (verdict (files "(import \"/tmp/other.risp\")" "") 0 "FrontError" "dir/main.risp"))
+    (verdict (files "(import \"../lib.risp\")" "(") 0 "ReadError" "lib.risp")))
+
+(def test-package-diamond () () (Result Unit)
+  (begin
+    (let graph (files (string-concat "(import \"../lib.risp\") (import \"pkg/sample/tools\") "
+      "(def run () () U32 (add (answer) (two)))") "(import \"pkg/sample/tools\") (def answer () () U32 (two))"))
+    (let pkg (string-concat "(import \"std/test\" expect) (def two () () U32 2) "
+      "(def hidden () () Unit (print \"no execution\")) (export two)"))
+    (let sources (map-put graph "pkg/sample/tools" pkg))
+    (verdict (map-put sources "unused.risp" "(") 0 "" "")))
+
+(def test-views-and-effects () () (Result Unit)
+  (begin
+    (let lib (string-concat "(view fst (a) ((r (ref a (Pair U32 U32)))) (ref a U32) (project r 0)) "
+      "(effect E (read () U32))"))
+    (let source (string-join (list String
+      "(import \"../lib.risp\" (fst as project-first) (E as Console))"
+      "(def run () () U32 (begin (let p (pair (perform Console.read) 1))"
+      "(borrow r (via project-first) p) (load r)))") " "))
+    (verdict (files source lib) 0 "" "")))

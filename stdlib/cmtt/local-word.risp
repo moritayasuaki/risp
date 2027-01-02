@@ -2,308 +2,17 @@
 ;; module with local-core, including every unselected branch. Interpret
 ;; only that syntax and never invoke a guest function or host operation.
 (import "../../bootstrap/reader.risp" lex-equal lex-sub lex-identifier)
-(import "syntax.risp" atom head items tail copy-map)
+(import "syntax.risp" atom head items copy-map)
 (import "locations.risp" child)
 (import "diagnostics.risp" front problem start-of during)
-(import "local-word-core.risp" word-arity param-name)
-(import "local-ops.risp" literal-string literal-type)
-(import "local-word-values.risp" quoted arm capture primitive-op primitive unpack-result)
-(import "local-word-state.risp" replay-place loan write-place)
+(import "local-word-core.risp" word-arity param-name replay-effects)
+(import "local-word-plan.risp" replay-plan)
+(import "local-word-run.risp" evaluate charge limit-error)
 (import "std/test" expect)
 (export word-type)
 
 (def literal () ((s String)) (Pair Bool U32)
   (if (if (string-contains s "+") #t (string-contains s "-")) (pair #f 0) (parse-u32 s)))
-
-(def bound-error () () String "by-run exhausted written derivation height")
-(def limit-error () () String "Limit(proof): restricted word replay budget exhausted")
-
-;; Kernel section 7.2. Siblings share the same height, while work passes
-;; from left to right. Never use a guest U32 as the host recursion bound.
-(def charge () ((height U32) (depth U32) (work U32)) (Result Unit)
-  (if (is-zero height) (err Unit (bound-error))
-    (expect (if (is-zero depth) #f (if (is-zero work) #f #t)) (limit-error))))
-
-(def bool-value () ((b Bool)) Json (json-string (if b "#t" "#f")))
-
-;; Core typing separates words, symbols, strings and named functions.
-;; Keep products structured and bound the size of each new aggregate.
-(def bounded () ((work U32) (value Json)) (Result (Pair U32 Json))
-  (begin
-    (let val (list Json value))
-    (let bytes (bytes-from-utf8 (json-stringify (list-get-or val 0 (json-null)))))
-    (let-ok size (expect (i64-le (bytes-len bytes) +16384) (limit-error)))
-    (ok (pair work (list-get-or val 0 (json-null))))))
-
-(def close-lambda () ((scope (Map Json)) (row (List Json)) (height U32) (depth U32) (work U32))
-    (Result (Pair U32 Json))
-  (begin
-    (let saved (capture (list-get-or row 3 (json-null)) scope (map-empty Json)))
-    ;; Kernel closure creation reads each captured place at child height.
-    (let n (map-len saved))
-    (let-ok room (if (is-zero n) (ok (unit)) (charge height depth work)))
-    (let-ok fits (expect (i64-le (u32-to-i64 n) (u32-to-i64 work)) (limit-error)))
-    (bounded (lex-sub work n) (json-array (list Json (list-get-or row 1 (json-null))
-      (list-get-or row 3 (json-null)) (json-object saved))))))
-
-;; All actuals and the callee's body are children of this one call.
-;; A closure uses only the bindings saved when the lambda was created.
-(def call () ((defs (Map Json)) (target Json) (args (List Json))
-    (height U32) (depth U32) (work U32)) (Result (Pair U32 Json))
-  (begin
-    (let ref-name (json-as-string target))
-    (let name (field ref-name 1))
-    (let named (field ref-name 0))
-    (let decl (if named (items (map-get-or defs name (json-null))) (items target)))
-    (let params (items (list-get-or decl (if named 3 0) (json-null))))
-    (let-ok valid (expect (if (if named (map-has defs name) (lex-equal (list-len decl) 3))
-      (lex-equal (list-len params) (list-len args)) #f) "unsupported restricted call"))
-    (let-mut scope (if named (map-empty Json) (copy-map (list-get-or decl 2 (json-null)))))
-    (let-mut i 0)
-    (for-each param params
-      (begin
-        (assign-root scope (map-put scope (param-name param) (list-get-or args i (json-null))))
-        (assign-root i (add i 1))
-        (unit)))
-    (evaluate defs scope (list-get-or decl (if named 5 1) (json-null)) height depth work #t)))
-
-(def list-walk () ((defs (Map Json)) (op String) (args (List Json))
-    (height U32) (depth U32) (work U32)) (Result (Pair U32 Json))
-  (begin
-    (let fold (string-equal op "list-fold"))
-    (let filter (string-equal op "list-filter"))
-    (let init (if fold (list-get-or args 1 (json-null)) (json-array (list Json))))
-    (list-fold (items (list-get-or args 0 (json-null))) (ok (pair work init))
-      (lambda ((prior (Result (Pair U32 Json))) (item Json)) (Result (Pair U32 Json))
-        (begin
-          (let-ok state prior)
-          (let single (list Json item))
-          (let prior-value (list Json (field state 1)))
-          (let params (if fold (list Json (list-get-or prior-value 0 (json-null)) (list-get-or single 0 (json-null)))
-            (items (json-array single))))
-          (let-ok value (call (copy-map (json-object defs)) (list-get-or args (if fold 2 1) (json-null))
-            params height depth (field state 0)))
-          (if fold (ok value)
-            (begin
-              (let out (items (list-get-or prior-value 0 (json-null))))
-              (let next (if filter (if (string-equal (atom (field value 1)) "#t")
-                (list-push out (list-get-or single 0 (json-null))) out) (list-push out (field value 1))))
-              (bounded (field value 0) (json-array next)))))))))
-
-(def apply-op () ((defs (Map Json)) (op String) (args (List Json))
-    (height U32) (depth U32) (work U32)) (Result (Pair U32 Json))
-  (begin
-    (if (primitive-op (string-concat op ""))
-      (begin (let-ok out (primitive op args)) (bounded work out))
-    (if (string-equal op "invoke")
-      (call defs (list-get-or args 0 (json-null)) (tail (json-array args)) height depth work)
-    (if (string-contains " list-fold list-map list-filter " (string-join (list String " " (string-concat op "") " ") ""))
-      (list-walk defs op args height depth work)
-    (if (if (string-equal op "add") #t (string-equal op "is-zero"))
-      (begin
-        (let-ok n (from-checked (literal (atom (list-get-or args 0 (json-null)))) "expected a word"))
-        (if (string-equal op "is-zero") (ok (pair work (bool-value (is-zero n))))
-          (begin
-            (let-ok m (from-checked (literal (atom (list-get-or args 1 (json-null)))) "expected a word"))
-            (ok (pair work (json-string (format-u32 (add n m))))))))
-      (call defs (json-string op) args height depth work)))))))
-
-(def replay-loop () ((defs (Map Json)) (scope (Map Json)) (xs (List Json))
-    (height U32) (depth U32) (work U32) (updates Bool)) (Result (Pair U32 (Map Json)))
-  (begin
-    (let-ok room (charge height depth work))
-    (let h (lex-sub height 1))
-    (let d (lex-sub depth 1))
-    (let-ok seq (evaluate (copy-map (json-object defs)) (copy-map (json-object scope))
-      (list-get-or xs 2 (json-null)) h d (lex-sub work 1) #f))
-    (let key (atom (list-get-or xs 1 (json-null))))
-    (list-fold (items (field seq 1)) (ok (pair (field seq 0) scope))
-      (lambda ((prior (Result (Pair U32 (Map Json)))) (item Json)) (Result (Pair U32 (Map Json)))
-        (begin
-          (let-ok state prior)
-          (let old (field state 1))
-          (let inner (map-put (copy-map (json-object old)) (string-concat key "") item))
-          (let body (list Json (list-get-or xs 3 (json-null))))
-          (if (string-equal (head (list-get-or body 0 (json-null))) "begin")
-            (begin
-              (let-ok available (charge h d (field state 0)))
-              (let-ok out (block-state (copy-map (json-object defs)) inner (tail (list-get-or body 0 (json-null)))
-                (lex-sub h 1) (lex-sub d 1) (lex-sub (field state 0) 1) updates #t))
-              ;; Drop loop locals and restore any name hidden by the iterator.
-              (let final (field (field out 1) 0))
-              (let visible (map-keys old))
-              (let next (list-fold visible old (lambda ((acc (Map Json)) (name String)) (Map Json)
-                (if (string-equal name key) acc
-                  (map-put acc (string-concat name "") (map-get-or final name (json-null)))))))
-              (ok (pair (field out 0) next)))
-            (begin
-              (let-ok result (evaluate (copy-map (json-object defs)) inner
-                (list-get-or body 0 (json-null)) h d (field state 0) #f))
-              (ok (pair (field result 0) old)))))))))
-
-(def member () ((op String) (set String)) Bool
-  (string-contains set (string-join (list String " " op " ") "")))
-
-;; A tagged pair in a Result position has an implicit from-tagged
-;; conversion in the kernel. Recheck its child one level lower, still
-;; charging the same work budget. Explicit Results need no conversion.
-(def operand () ((defs (Map Json)) (scope (Map Json)) (term Json) (height U32)
-    (depth U32) (work U32) (result Bool)) (Result (Pair U32 Json))
-  (begin
-    (let tree (list Json term))
-    (let-ok value (evaluate (copy-map (json-object defs)) (copy-map (json-object scope))
-      (list-get-or tree 0 (json-null)) height depth work #f))
-    (let contents (list Json (field value 1)))
-    (if (if result (member (head (list-get-or contents 0 (json-null))) " #t #f ") #f)
-      (begin
-        (let-ok nested (evaluate defs scope (list-get-or tree 0 (json-null))
-          (lex-sub height 1) (lex-sub depth 1) (field value 0) #f))
-        (ok (pair (field nested 0) (unpack-result (field nested 1)))))
-      (ok (pair (field value 0) (list-get-or contents 0 (json-null)))))))
-
-;; Statements cost one level each, and each right-hand side another.
-;; #exit belongs to the innermost block. An error from let-ok skips its
-;; remaining statements and tail without consuming derivation height.
-(def step () ((defs (Map Json)) (local (Map Json)) (row (List Json)) (height U32)
-    (depth U32) (work U32) (root-block Bool) (in-loop Bool)) (Result (Pair U32 (Map Json)))
-  (begin
-    (let-ok available (charge height depth work))
-    (let h (lex-sub height 1))
-    (let d (lex-sub depth 1))
-    (let w (lex-sub work 1))
-    (let op (atom (list-get-or row 0 (json-null))))
-    (let key (atom (list-get-or row 1 (json-null))))
-    (let checked (string-equal op "let-ok"))
-    (let bind (member (string-concat op "") " let let-ok let-mut borrow "))
-    (let shadow (if bind (map-has local key) #f))
-    (let-ok safe (expect (if in-loop (if shadow #f #t) #t) "unsupported loop shadowing"))
-    (let scope (if shadow (map-put local "#shadow" (json-null)) local))
-    (if (string-equal op "touch") (ok (pair w scope))
-    (if (string-equal op "borrow")
-      (begin (let-ok next (loan defs scope row h)) (ok (pair w next)))
-    (if (string-equal op "for-each") (replay-loop defs scope row h d w root-block)
-      (begin
-        (let writable (if root-block
-          (if (string-equal op "write-ref") (if in-loop #f (if (map-has scope "#shadow") #f #t))
-            (member (string-concat op "") " assign-root replace-place ")) #f))
-        (let-ok valid (expect (if bind #t (if writable #t (string-equal op "drop"))) "unsupported restricted statement"))
-        (let rhs (list-get-or row (lex-sub (list-len row) 1) (json-null)))
-        (let-ok value (operand defs (copy-map (json-object scope)) rhs h d w checked))
-        (let cell (list Json (field value 1)))
-        (let payload (items (list-get-or cell 0 (json-null))))
-        (let-ok next (if writable (write-place scope op (list-get-or row 1 (json-null)) (list-get-or cell 0 (json-null)))
-          (if checked
-            (if (string-equal (head (json-array payload)) "err")
-              (ok (map-put scope "#exit" (list-get-or cell 0 (json-null))))
-              (ok (map-put scope key (list-get-or payload 1 (json-null)))))
-            (ok (if bind (map-put scope key (list-get-or cell 0 (json-null))) scope)))))
-        (ok (pair (field value 0) next))))))))
-
-(def block-state () ((defs (Map Json)) (scope (Map Json)) (xs (List Json))
-    (height U32) (depth U32) (work U32) (function-root Bool) (loop-body Bool)) (Result (Pair U32 (Pair (Map Json) Json)))
-  (begin
-    (let last (lex-sub (list-len xs) 1))
-    (let-mut statements (list Json))
-    (let-mut i 0)
-    (for-each part (items (json-array xs))
-      (begin
-        (drop (if (lex-equal i last) (unit)
-          (begin (assign-root statements (list-push statements part)) (unit))))
-        (assign-root i (add i 1))
-        (unit)))
-    (let functions (copy-map (json-object defs)))
-    (let-ok state (list-fold statements (ok (pair work scope))
-      (lambda ((prior (Result (Pair U32 (Map Json)))) (stmt Json)) (Result (Pair U32 (Map Json)))
-        (begin
-          (let-ok acc prior)
-          (let local (field acc 1))
-          (if (map-has local "#exit") (ok (pair (field acc 0) local))
-            (step (copy-map (json-object functions)) local (items stmt)
-              height depth (field acc 0) function-root loop-body))))))
-    (let end (field state 1))
-    (let-ok out (if (map-has end "#exit") (ok (pair (field state 0) (map-get-or end "#exit" (json-null))))
-      (evaluate defs (copy-map (json-object end)) (list-get-or xs last (json-null)) height depth (field state 0) #f)))
-    (ok (pair (field out 0) (pair end (field out 1))))))
-
-;; The short spellings are ordinary calls if the user defined them.
-(def resolve-op () ((defs (Map Json)) (name String)) String
-  (if (map-has defs name) name
-    (if (string-equal name "ok") "result-ok" (if (string-equal name "err") "result-err" name))))
-
-(def evaluate () ((defs (Map Json)) (scope (Map Json)) (expr Json)
-    (height U32) (depth U32) (work U32) (function-root Bool)) (Result (Pair U32 Json))
-  (begin
-    (let-ok available (charge height depth work))
-    (let h (lex-sub height 1))
-    (let d (lex-sub depth 1))
-    (let w (lex-sub work 1))
-    (if (string-equal (json-kind expr) "string")
-      (begin
-        (let s (atom expr))
-        (let n (literal (string-concat s "")))
-        (if (field n 0) (ok (pair w (json-string (format-u32 (field n 1)))))
-        (if (if (string-equal s "#t") #t (string-equal s "#f")) (ok (pair w (json-string s)))
-        (if (string-equal (atom (literal-type (string-concat s ""))) "I64")
-          (begin
-            (let parts (string-split s "i64"))
-            (let-ok k (from-checked (parse-i64 (list-get-or parts 0 "")) "expected integer"))
-            (ok (pair w (json-string (format-i64 k)))))
-        (if (string-contains s "\"")
-          (begin (let-ok text (literal-string s)) (bounded w (json-string text)))
-          (begin
-            (let-ok bound (expect (map-has scope s) "unbound replay variable"))
-            (ok (pair w (map-get-or scope s (json-null))))))))))
-      (begin
-        (let xs (items expr))
-        (let target (items (list-get-or xs 0 (json-null))))
-        (let raw (if (string-equal (head (json-array target)) "inst")
-          (atom (list-get-or target 1 (json-null))) (atom (list-get-or xs 0 (json-null)))))
-        (let op (resolve-op (copy-map (json-object defs)) raw))
-        (if (member (string-concat op "") " share reborrow load ")
-          (begin (let-ok value (replay-place scope (list-get-or xs 1 (json-null)))) (ok (pair w value)))
-        (if (string-equal op "field")
-          (begin (let-ok value (replay-place scope (json-array xs))) (ok (pair w value)))
-        (if (if (string-equal op "symbol") #t (string-equal op "fn-val"))
-          (ok (pair w (list-get-or xs 1 (json-null))))
-        (if (string-equal op "unit") (ok (pair w (json-null)))
-        (if (string-equal op "quote") (bounded w (quoted (list-get-or xs 1 (json-null))))
-        (if (string-equal op "lambda") (close-lambda scope xs h d w)
-        (if (member (string-concat op "") " match-ref match-datum match-result ")
-          (begin
-            (let-ok subject (if (string-equal op "match-ref")
-              (begin
-                (let-ok value (replay-place (copy-map (json-object scope)) (list-get-or xs 1 (json-null))))
-                (ok (pair w value)))
-              (operand (copy-map (json-object defs)) (copy-map (json-object scope))
-                (list-get-or xs 1 (json-null)) h d w (string-equal op "match-result"))))
-            (let-ok chosen (arm scope xs (field subject 1)))
-            (evaluate defs (field chosen 0) (field chosen 1) h d (field subject 0) #f))
-        (if (string-equal op "if")
-          (begin
-            (let-ok test (evaluate (copy-map (json-object defs)) (copy-map (json-object scope))
-              (list-get-or xs 1 (json-null)) h d w #f))
-            (let i (if (string-equal (atom (field test 1)) "#t") 2 3))
-            (evaluate defs scope (list-get-or xs i (json-null)) h d (field test 0) #f))
-        (if (string-equal op "for-each")
-          (begin
-            (let-ok out (replay-loop defs scope xs height depth work #f))
-            (ok (pair (field out 0) (json-null))))
-        (if (string-equal op "begin")
-          (begin
-            (let-ok out (block-state defs scope (tail (json-array xs)) h d w function-root #f))
-            (ok (pair (field out 0) (field (field out 1) 1))))
-          (begin
-            (let functions (copy-map (json-object defs)))
-            (let actuals (tail (json-array xs)))
-            (let terms (if (if (string-equal op "list") #t (string-equal op "result-err")) (tail (json-array actuals)) actuals))
-            (let-ok args (list-fold terms (ok (pair w (list Json)))
-              (lambda ((prior (Result (Pair U32 (List Json)))) (arg Json)) (Result (Pair U32 (List Json)))
-                (begin
-                  (let-ok acc prior)
-                  (let-ok value (evaluate (copy-map (json-object functions)) (copy-map (json-object scope))
-                    arg h d (field acc 0) #f))
-                  (ok (pair (field value 0) (list-push (field acc 1) (field value 1))))))))
-            (apply-op defs op (field args 1) h d (field args 0)))))))))))))))))
 
 ;; Derive coefficients structurally modulo 2^32. No binder can shadow the
 ;; single parameter within this grammar. Calls are deliberately not inlined.
@@ -342,13 +51,16 @@
 (def replay () ((table (Map Json)) (name String) (arg U32) (bound U32) (site Json)) (Pair Json Json)
   (begin
     (let call-tree (json-array (list Json (json-string (string-concat name "")) (json-string (format-u32 arg)))))
-    (match-result (evaluate table (map-empty Json) call-tree bound 256 10000 #f)
-      (ok value
-        (begin
-          (let output (literal (atom (field value 1))))
-          (if (field output 0) (evidence "Returns" name arg (field output 1))
-            (failure "replay produced a non-word" site))))
-      (err why (failure why site)))))
+    (let issue (replay-effects (copy-map (json-object table)) (string-concat name "")))
+    (if (string-equal issue "")
+      (match-result (evaluate (replay-plan table) (map-empty Json) call-tree bound 256 10000)
+        (ok value
+          (begin
+            (let output (literal (atom (field (field value 1) 1))))
+            (if (field output 0) (evidence "Returns" name arg (field output 1))
+              (failure "replay produced a non-word" site))))
+        (err why (failure why site)))
+      (failure issue site))))
 
 (def word-type () ((defs (List Json)) (public (List Json)) (expr Json) (span Json)) (Pair Json Json)
   (begin

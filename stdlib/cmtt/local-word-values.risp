@@ -3,7 +3,16 @@
 (import "syntax.risp" items head atom tail copy-map)
 (import "../../bootstrap/reader.risp" lex-equal)
 (import "std/test" expect)
-(export quoted arm capture primitive-op primitive unpack-result)
+(import "local-ops-signatures.risp" fixed-signature)
+(import "local-word-ops-encode.risp" truth word texts)
+(import "local-word-ops-codec.risp" json-op csv-op bytes-op)
+(import "local-word-ops-numeric.risp" numeric)
+(import "local-word-ops-text.risp" text-op regex-op protocol-op)
+(import "local-word-ops-sort.risp" (sort-values as ordered))
+(export quoted arm capture primitive-op primitive unpack-result sort-values)
+
+(def sort-values () ((ty String) (values (List Json)) (keys (List Json))) (Result Json)
+  (ordered ty values keys))
 
 (def tagged () ((tag String) (arg Json)) Json
   (json-array (list Json (json-string tag) arg)))
@@ -66,23 +75,37 @@
       (if (map-has scope key) (map-put saved (string-concat key "") (map-get-or scope key (json-null))) saved))))
 
 (def primitive-op () ((op String)) Bool
-  (string-contains (string-join (list String
-    " cons bool->datum u32->datum symbol->datum result-ok result-err from-checked from-tagged pair list list-len list-push list-get-or"
-    "parse-u32 string-concat string-equal string-contains string-trim symbol-equal format-u32"
-    "u32-to-i64 i64-equal i64-lt i64-le i64-gt i64-ge ") " ")
-    (string-join (list String " " op " ") "")))
+  (if (string-contains (string-join (list String
+        " cons bool->datum u32->datum symbol->datum symbol-equal result-ok result-err from-checked from-tagged"
+        "pair list list-len list-push list-get-or map-empty map-has map-keys map-get-or map-put map-len ") " ")
+      (string-join (list String " " (string-concat op "") " ") ""))
+    #t
+    ;; This table contains only fixed-signature pure operations. Host
+    ;; signatures and operations with callbacks are separate in Risp.
+    (if (is-zero (list-len (fixed-signature op))) #f #t)))
 
-(def bool-value () ((b Bool)) Json (json-string (if b "#t" "#f")))
-
-(def compare-int () ((op String) (a String) (b String)) (Result Json)
+(def map-op () ((op String) (data Json) (key String) (v Json)) (Result Json)
   (begin
-    (let-ok m (from-checked (parse-i64 a) "expected integer"))
-    (let-ok n (from-checked (parse-i64 b) "expected integer"))
-    (let equal (if (i64-le m n) (i64-ge m n) #f))
-    (ok (bool-value (if (string-equal op "i64-lt") (i64-lt m n)
-      (if (string-equal op "i64-le") (i64-le m n)
-      (if (string-equal op "i64-gt") (i64-gt m n)
-      (if (string-equal op "i64-ge") (i64-ge m n) equal))))))))
+    (let table (copy-map data))
+    (if (string-equal op "map-empty") (ok (json-object (map-empty Json)))
+    (if (string-equal op "map-has") (ok (truth (map-has table key)))
+    (if (string-equal op "map-keys") (ok (texts (map-keys table)))
+    (if (string-equal op "map-len") (ok (word (map-len table)))
+    (if (string-equal op "map-get-or") (ok (map-get-or table key v))
+    (if (string-equal op "map-put") (ok (json-object (map-put table key v)))
+      (err Json "unknown replay map operation")))))))))
+
+(def script-op () ((op String) (a Json) (b String) (c Json) (d String)) (Result Json)
+  (begin
+    (let group (list-get-or (string-split (string-concat op "") "-") 0 ""))
+    (if (string-equal group "map") (map-op op a b c)
+    (if (string-equal group "json") (json-op op a b)
+    (if (string-equal group "csv") (csv-op op a)
+    (if (string-equal group "bytes") (bytes-op op a b (atom c))
+    (if (string-equal group "regex") (regex-op op (atom a) b (atom c))
+    (if (if (string-equal group "http") #t (string-equal group "sqlite")) (protocol-op op a b c d)
+    (if (if (string-equal group "string") #t (string-equal group "path")) (text-op op a b)
+      (numeric op (atom a) b))))))))))
 
 (def unpack-result () ((value Json)) Json
   (begin
@@ -115,14 +138,6 @@
       (begin
         (let-ok i (from-checked (parse-u32 (atom b)) "expected list index"))
         (ok (list-get-or (items a) i (list-get-or args 2 (json-null)))))
-    (if (string-equal op "parse-u32")
-      (begin
-        (let n (parse-u32 (atom a)))
-        (ok (json-array (list Json (bool-value (field n 0)) (json-string (format-u32 (field n 1)))))))
-    (if (string-equal op "string-concat") (ok (json-string (string-concat (atom a) (atom b))))
-    (if (string-equal op "string-contains") (ok (bool-value (string-contains (atom a) (atom b))))
-    (if (string-equal op "string-trim") (ok (json-string (string-trim (atom a))))
-    (if (if (string-equal op "string-equal") #t (string-equal op "symbol-equal"))
-      (ok (bool-value (string-equal (atom a) (atom b))))
-    (if (if (string-equal op "format-u32") #t (string-equal op "u32-to-i64")) (ok a)
-      (compare-int op (atom a) (atom b))))))))))))))))))))))
+    (if (string-equal op "symbol-equal") (ok (truth (string-equal (atom a) (atom b))))
+      (script-op op a (atom b) (list-get-or args 2 (json-null))
+        (atom (list-get-or args 3 (json-null)))))))))))))))))))

@@ -2,7 +2,7 @@
 ;; binary. The checker under test takes the source string alone.
 (import "../cmtt.risp" cmtt-check-restricted)
 (import "../cmtt/binary.risp" risp-path)
-(import "../cmtt/syntax.risp" copy-map same-node)
+(import "../cmtt/syntax.risp" atom copy-map same-node)
 (import "std/test" expect)
 
 (def agreement () ((source String)) (Result Unit)
@@ -15,7 +15,10 @@
     (let local (copy-map (cmtt-check-restricted (string-concat source ""))))
     (let detail (string-join (list String source (json-stringify (json-object native))
       (json-stringify (json-object local))) "\n"))
-    (let matches (list-fold (list String "ok" "class" "offset") #t
+    (let keys (list String "ok" "class" "offset"))
+    (let read (string-equal (atom (map-get-or native "class" (json-null))) "ReadError"))
+    (let fields (if read (list-push keys "message") keys))
+    (let matches (list-fold fields #t
       (lambda ((same Bool) (key String)) Bool
         (if same
           (same-node (map-get-or native (string-concat key "") (json-null))
@@ -72,3 +75,17 @@
     "(view v (a) ((r (ref a U32))) (ref a U32) (let x U32 0 (project x)))"
     "(view v (a) ((r (ref a U32))) (ref a U32) (let r U32 0 (project r)))"
     "(view v (a) ((r (ref a U32))) (ref a U32) (project r))")))
+
+(def test-reader-diagnostics () () (Result Unit)
+  (compare-all (list String
+    "(def f () () U32 4294967296)"
+    "(def f () () I64 9223372036854775808i64)"
+    "(def f () () U32 naïve)"
+    "; comment π"
+    "\"unclosed"
+    "\"invalid\\q\""
+    "\"invalid\\u{110000}\""
+    "\"control\tcharacter\""
+    "(def f () () String \"日本語\\?\")"
+    "())"
+    "(def f () () String \"end\\")))

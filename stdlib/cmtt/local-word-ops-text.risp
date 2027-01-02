@@ -1,0 +1,74 @@
+;; Text transformations and pure protocol adapters. HTTP and SQLite
+;; transports are host operations and have no cases in this module.
+(import "syntax.risp" atom items copy-map)
+(import "local-word-ops-encode.risp" truth word raw text texts strings decoded-value)
+(export text-op regex-op protocol-op)
+
+(def text-op () ((op String) (value Json) (b String)) (Result Json)
+  (if (string-equal op "string-join") (ok (text (string-join (strings value) b)))
+    (begin
+      (let a (atom value))
+      (if (string-equal op "string-equal") (ok (truth (string-equal a b)))
+      (if (string-equal op "string-contains") (ok (truth (string-contains a b)))
+      (if (string-equal op "string-concat") (ok (text (string-concat a b)))
+      (if (string-equal op "string-split") (ok (texts (string-split a b)))
+      (if (string-equal op "string-trim") (ok (text (string-trim a)))
+      (if (string-equal op "string-tail") (ok (text (string-tail a)))
+      (if (string-equal op "path-join") (ok (text (path-join a b)))
+      (if (string-equal op "path-name") (ok (text (path-name a)))
+      (if (string-equal op "path-parent") (ok (text (path-parent a)))
+        (err Json "unknown text replay operation")))))))))))))
+
+(def regex-op () ((op String) (a String) (b String) (c String)) (Result Json)
+  (if (string-equal op "regex-test") (ok ((inst decoded-value Bool) (regex-test a b) (fn-val truth)))
+  (if (string-equal op "regex-replace") (ok ((inst decoded-value String) (regex-replace a b c) (fn-val text)))
+  (if (string-equal op "regex-find") (ok ((inst decoded-value (List String)) (regex-find a b) (fn-val texts)))
+  (if (string-equal op "regex-find-all") (ok ((inst decoded-value (List String)) (regex-find-all a b) (fn-val texts)))
+  (if (string-equal op "regex-split") (ok ((inst decoded-value (List String)) (regex-split a b) (fn-val texts)))
+    (err Json "unknown regex replay operation")))))))
+
+(def response () ((v (Pair U32 (Pair Json String)))) Json
+  (begin
+    (let data (field v 1))
+    (let fields (json-array (list Json (field data 0) (text (field data 1)))))
+    (json-array (list Json (word (field v 0)) fields))))
+
+(def headers () ((value Json)) (Map String)
+  (begin
+    (let source (copy-map value))
+    (let-mut out (map-empty String))
+    (for-each key (map-keys source)
+      (begin
+        (let v (atom (map-get-or source (string-concat key "") (json-null))))
+        (assign-root out (map-put out key v))
+        (unit)))
+    out))
+
+(def protocol-op () ((op String) (a Json) (b String) (c Json) (d String)) (Result Json)
+  (if (string-equal op "sqlite-driver-args")
+    (ok (texts (sqlite-driver-args (atom a) b (atom c) d)))
+  (if (string-equal op "http-curl-args")
+    (ok ((inst decoded-value (List String)) (http-curl-args (atom a) b (headers c) d) (fn-val texts)))
+    (begin
+      (let root (items a))
+      (let second (items (list-get-or root 1 (json-null))))
+      (let decoded (string-contains " http-decode-fields http-decode-response sqlite-decode-response "
+        (string-join (list String " " (string-concat op "") " ") "")))
+      (if decoded
+        (begin
+          (let success (string-equal (atom (list-get-or root 0 (json-null))) "#t"))
+          (let data (items (list-get-or second 0 (json-null))))
+          (let msg (atom (list-get-or second 1 (json-null))))
+          (let-ok status (from-checked (parse-u32 (atom (list-get-or data 0 (json-null)))) "invalid replay status"))
+          (let io (strings (list-get-or data 1 (json-null))))
+          (let streams (pair (list-get-or io 0 "") (list-get-or io 1 "")))
+          (let outcome (pair success (pair (pair status streams) msg)))
+          (if (string-equal op "http-decode-fields")
+            (ok ((inst decoded-value (Pair U32 (Pair Json String))) (http-decode-fields outcome) (fn-val response)))
+          (if (string-equal op "http-decode-response")
+            (ok ((inst decoded-value Json) (http-decode-response outcome) (fn-val raw)))
+            (ok ((inst decoded-value Json) (sqlite-decode-response outcome) (fn-val raw))))))
+        (if (string-equal op "http-status") (ok (list-get-or root 0 (json-null)))
+        (if (string-equal op "http-headers") (ok (list-get-or second 0 (json-null)))
+        (if (string-equal op "http-body") (ok (list-get-or second 1 (json-null)))
+          (err Json "unknown protocol replay operation")))))))))
