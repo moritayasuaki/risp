@@ -1,0 +1,35 @@
+;; Compare targeted type and control failures with the selected binary.
+;; The harness only checks subjects. It never invokes a submitted entry.
+(import "cmtt-parity.risp" compare-all)
+
+(def test-arity-diagnostics () () (Result Unit)
+  (compare-all (list String
+    "(def f () ((g (Fn (U32) U32))) U32 (invoke g))"
+    "(def g ((A)) ((x A)) A x) (def f () () U32 ((inst g U32) 1 2))"
+    "(effect E (read (U32) U32)) (def f () () U32 (perform E.read))"
+    "(effect E (read (U32) U32)) (def f () () U32 (handle (perform E.read 0) (E.read (k) (resume k 1))))"
+    "(def bad ((F64)) () Unit (unit))"
+    "(def f () ((k (Cont U32 Bool))) U32 (resume k 1))"
+    "(def f () ((k (Cont U32 Bool))) U32 missing)"
+    "(def f () ((x U32)) U32 x) (f)")))
+
+(def test-transfer-accounting () () (Result Unit)
+  (compare-all (list String
+    "(def f () ((g (Fn ((Cont U32 U32)) U32)) (k (Cont U32 U32))) U32 (if #t (invoke g k) (resume k 1)))"
+    "(def f () ((g (Fn ((Cont U32 U32)) U32)) (k (Cont U32 U32))) U32 (begin (drop (invoke g k)) (resume k 0)))"
+    "(def f () ((g (Fn ((Cont U32 U32)) U32)) (k (Cont U32 U32))) U32 (invoke (begin (drop (resume k 0)) g) k))"
+    "(def f () ((k (Cont U32 U32))) U32 (if #t (begin (drop (resume k 0)) (resume k 1)) (resume k 2)))"
+    "(def f () ((k (Cont U32 U32))) U32 (begin (drop (quote (resume k 0))) (resume k 1)))"
+    "(def f () ((k (Cont U32 U32))) U32 (resume k (invoke (lambda ((k U32)) U32 k) 1)))"
+    "(def f () ((k (Cont U32 U32))) U32 (resume k (invoke (invoke (lambda () (Fn () U32) (lambda () U32 (resume k 0)))))))")))
+
+(def test-lifted-scope () () (Result Unit)
+  (compare-all (list String
+    "(def f ((A)) ((x A)) (Fn () U32) (lambda () U32 x))"
+    "(def f () ((mut x U32)) (Fn () U32) (lambda () U32 (begin (drop x) #f)))"
+    "(def f () ((mut x U32)) (Fn () U32) (lambda () U32 (begin (let x 1) x)))"
+    "(def f () ((shared x U32)) (Fn () U32) (lambda () U32 (begin (let y (load x)) #f)))"
+    "(def f () ((x U32)) U32 (invoke (lambda ((n U32)) U32 n) (share x)))"
+    "(effect E (a () U32)) (def f ((A)) () U32 (handle (perform E.a) (E.a (k) (begin (drop (list A)) (resume k 0)))))"
+    "(effect E (a () U32)) (def f ((A)) () U32 (handle (perform E.a) (E.a (k) (begin (drop (map-empty A)) (resume k 0)))))"
+    "(effect E (a () U32)) (def f () () U32 (handle (perform E.a) (E.a (k) (begin (let t (resume k 0)) #f))))")))

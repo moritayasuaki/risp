@@ -1,0 +1,38 @@
+;; Keys have already been computed by the replay machine, including
+;; closure calls and their derivation heights. Sorting must not call the
+;; guest callback again. Equal keys keep their original order.
+(import "syntax.risp" atom)
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "std/test" expect)
+(export sort-values)
+
+(def kind-in () ((kind String) (supported String)) Bool
+  (string-contains supported (string-join (list String " " kind " ") "")))
+
+(def sort-values () ((ty String) (values (List Json)) (keys (List Json))) (Result Json)
+  (begin
+    (let-ok count (expect (lex-equal (list-len values) (list-len keys)) "missing replay sort keys"))
+    (let ints (kind-in (string-concat ty "") " U32 I64 "))
+    (let floats (string-equal ty "F64"))
+    ;; Canonical ISO dates and #f/#t have the same order as their text.
+    (let text (kind-in ty " Bool Symbol String Date "))
+    (let-ok known (expect (if ints #t (if floats #t text)) "invalid replay sort type"))
+    (let-mut zipped (list (Pair String Json)))
+    (let-mut valid #t)
+    (let-mut i 0)
+    (for-each key keys
+      (begin
+        (let label (atom key))
+        (let parsed (if ints (begin (let n (parse-i64 (string-concat label ""))) (field n 0))
+          (if floats (begin (let n (parse-f64 (string-concat label ""))) (field n 0)) #t)))
+        (assign-root valid (if valid parsed #f))
+        (assign-root zipped (list-push zipped (pair label (list-get-or values i (json-null)))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let-ok numbers (expect valid "invalid numeric replay key"))
+    (let sorted (if ints
+      (list-sort-by zipped (lambda ((p (Pair String Json))) I64 (begin (let n (parse-i64 (field p 0))) (field n 1))))
+      (if floats
+        (list-sort-by zipped (lambda ((p (Pair String Json))) F64 (begin (let n (parse-f64 (field p 0))) (field n 1))))
+        (list-sort-by zipped (lambda ((p (Pair String Json))) String (field p 0))))))
+    (ok (json-array (list-map sorted (lambda ((p (Pair String Json))) Json (field p 1)))))))

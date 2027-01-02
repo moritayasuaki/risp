@@ -1,11 +1,11 @@
 ;; Static analysis stops after the written templates and the generator
 ;; types. A generator may exceed its build budget and an LF declaration
 ;; may be false without affecting this operation.
-(import "reader.risp" core-read-spans core-error-site)
+(import "reader.risp" core-read-spans core-read-error)
 (import "syntax.risp" items copy-map)
 (import "unit.risp" split-unit with-import-sites)
 (import "locations.risp" project-site)
-(import "diagnostics.risp" problem front issue-text)
+(import "diagnostics.risp" front issue-text)
 (import "executable.risp" normalize)
 (import "annotate.risp" check-sites elaboration-error)
 (import "phase-core.risp" host-forms)
@@ -62,11 +62,7 @@
 (def analyze-with () ((source String) (check (Fn ((List Json) Json) Json))) (Result (List Json))
   (match-result (core-read-spans (string-concat source ""))
     (ok parsed (analyze-items (field parsed 0) (field parsed 1) check))
-    (err why
-      (begin
-        (let kind (if (string-equal why "source nesting exceeds 256") "Limit" "ReadError"))
-        (let pos (core-error-site source (string-concat why "")))
-        (err (List Json) (issue-text (problem kind why pos)))))))
+    (err why (err (List Json) (issue-text (core-read-error source why))))))
 
 (def analyze-source () ((source String)) (Result (List Json))
   (analyze-with source (fn-val host-forms)))

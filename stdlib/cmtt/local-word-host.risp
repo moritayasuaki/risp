@@ -1,0 +1,111 @@
+;; Host eligibility uses the kernel's closed-module address-taken set.
+;; Merely building a callback does not execute it. An indirect invocation
+;; may reach any callback in the same image, including otherwise dead code.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom head items tail copy-map)
+(import "local-ops.risp" op-host)
+(export host-free request-row)
+
+(def member () ((op String) (choices String)) Bool
+  (string-contains choices (string-join (list String " " op " ") "")))
+
+(def edge () ((seen (Map Json)) (callee String)) (Map Json)
+  (map-put seen callee (json-null)))
+
+;; In the address scan only pointer targets and the bodies of lifted
+;; functions are live. In a direct scan the enclosing definition is live.
+(def scan () ((expr Json) (seen (Map Json)) (addresses Bool) (live Bool)) (Map Json)
+  (if (string-equal (json-kind expr) "array")
+    (begin
+      (let row (items expr))
+      (let op (atom (list-get-or row 0 (json-null))))
+      (let n (list-len row))
+      (let last (if (is-zero n) 0 (lex-sub n 1)))
+      (if (member (string-concat op "") " quote symbol ") seen
+      (if (member (string-concat op "") " lambda cont ")
+        (if addresses (scan (list-get-or row 3 (json-null)) seen #t #t) seen)
+      (if (string-equal op "fn-val")
+        (if addresses (edge seen (atom (list-get-or row 1 (json-null)))) seen)
+        (begin
+          (let indirect (member (string-concat op "") " resume invoke "))
+          (let callback (member (string-concat op "") " list-map list-fold list-filter list-sort-by "))
+          (let arms (member (string-concat op "") " match-datum match-ref match-result handle "))
+          (let handler (string-equal op "handle"))
+          (let name (if (string-equal (head (list-get-or row 0 (json-null))) "inst")
+            (atom (list-get-or (items (list-get-or row 0 (json-null))) 1 (json-null))) op))
+          (let target (if (string-equal name "perform") (atom (list-get-or row 1 (json-null)))
+            (if (op-host (string-concat name "")) "#host" (if indirect "#invoke" name))))
+          (let-mut out (if live (edge seen target) seen))
+          (let-mut i 1)
+          (for-each child (tail (json-array row))
+            (begin
+              (let parts (items child))
+              (let part (atom (list-get-or parts 0 (json-null))))
+              (let arm (if arms (i64-ge (u32-to-i64 i) +2) #f))
+              (let call (if callback (lex-equal i last) #f))
+              (assign-root out
+                (if arm
+                  (scan (list-get-or parts (lex-sub (list-len parts) 1) (json-null))
+                    out addresses (if handler #t live))
+                (if (if call live #f)
+                  (if (string-equal part "fn-val")
+                    (edge out (atom (list-get-or parts 1 (json-null))))
+                  (if (string-equal part "lambda")
+                    (scan (list-get-or parts 3 (json-null)) out addresses #t)
+                    (scan (json-array parts) (edge out "#invoke") addresses live)))
+                  (scan (json-array parts) out addresses live))))
+              (assign-root i (add i 1))
+              (unit)))
+          out)))))
+    seen))
+
+(def body () ((table Json) (key String)) Json
+  (list-get-or (items (map-get-or (copy-map table) key (json-null))) 5 (json-null)))
+
+(def pointers () ((table (Map Json))) (Map Json)
+  (list-fold (map-keys table) (map-empty Json)
+    (lambda ((out (Map Json)) (name String)) (Map Json)
+      (scan (body (json-object table) name) out #t #f))))
+
+;; Each definition and the shared indirect vertex enter the queue once.
+(def reachable () ((table (Map Json)) (name String)) (Map Json)
+  (begin
+    (let-mut todo (list String (string-concat name "")))
+    (let-mut known (map-put (map-empty Bool) name #t))
+    (let-mut found (map-empty Json))
+    (let-mut i 0)
+    (for-each ignored (list-push (map-keys table) "#invoke")
+      (begin
+        (drop (if (i64-lt (u32-to-i64 i) (u32-to-i64 (list-len todo)))
+          (begin
+            (let key (list-get-or todo i ""))
+            (let refs (if (string-equal key "#invoke") (pointers (copy-map (json-object table)))
+              (scan (body (json-object table) key) (map-empty Json) #f #t)))
+            (for-each callee (map-keys refs)
+              (if (if (string-equal callee "#host") #t (string-contains callee "."))
+                (begin (assign-root found (map-put found callee (json-null))) (unit))
+              (if (if (map-has known callee) #f
+                    (if (string-equal callee "#invoke") #t (map-has table callee)))
+                (begin
+                  (assign-root todo (list-push todo (string-concat callee "")))
+                  (assign-root known (map-put known callee #t))
+                  (unit))
+                (unit))))
+            (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    found))
+
+(def host-free () ((table (Map Json)) (name String)) Bool
+  (begin
+    (let all (reachable table name))
+    (if (map-has all "#host") #f #t)))
+
+;; This conservative set is also used for custom effects when mutation
+;; or a shared load makes a callback's identity opaque to substitution.
+(def request-row () ((table (Map Json)) (name String)) Json
+  (begin
+    (let all (reachable table name))
+    (json-object (list-fold (map-keys all) (map-empty Json)
+      (lambda ((out (Map Json)) (key String)) (Map Json)
+        (if (string-equal key "#host") out (map-put out key (json-null))))))))

@@ -1,16 +1,16 @@
 ;; Both checker paths share reading, splitting and staging. Only the
 ;; external checker needs to render definitions or mask the envelope.
 (import "../../bootstrap/reader.risp" lex-equal lex-text)
-(import "reader.risp" core-read-spans core-error-site)
+(import "reader.risp" core-read-spans core-read-error)
 (import "syntax.risp" items atom head tail copy-map render)
 (import "locations.risp" offsets)
-(import "diagnostics.risp" index-of problem during front diagnostic prepared)
+(import "diagnostics.risp" index-of during front diagnostic prepared)
 (import "direct.risp" check-ordinary)
 (import "annotate.risp" elaboration-error)
 (import "unit.risp" split-unit with-import-sites)
 (import "phases.risp" stage-with)
 (import "phase-core.risp" host-forms)
-(export prepare-program prepare-with ordinary-image host-program mask-spans)
+(export prepare-program prepare-with prepare-parts ordinary-image host-program mask-spans)
 
 ;; Keep ordinary entry-file syntax, including its import/export boundary.
 ;; Only functions are callable. Views and effects still have origins.
@@ -143,11 +143,10 @@
           (check-ordinary (string-join (list String proofs core) "\n")))))
     (check-ordinary source)))
 
-(def prepare-items () ((source String) (forms (List Json)) (spans (List Json)) (budget U32)
+(def prepare-parts () ((source String) (part (Map Json)) (budget U32)
     (elaborate (Fn (Json) (Result Json))) (check (Fn ((List Json) Json) Json))
     (verify (Fn (String Json Bool) Json))) Json
   (begin
-    (let part (split-unit forms spans))
     (let blocks (items (map-get-or part "proofs" (json-null))))
     (let proof-sites (items (map-get-or part "proofSpans" (json-null))))
     (let issue (map-get-or part "issue" (json-null)))
@@ -186,13 +185,9 @@
     (check (Fn ((List Json) Json) Json)) (verify (Fn (String Json Bool) Json))) Json
   (begin
     (let result (match-result (core-read-spans (string-concat source ""))
-      (ok parsed (prepare-items (string-concat source "") (field parsed 0) (field parsed 1) budget
+      (ok parsed (prepare-parts (string-concat source "") (split-unit (field parsed 0) (field parsed 1)) budget
         elaborate check verify))
-      (err why
-        (begin
-          (let kind (if (string-equal why "source nesting exceeds 256") "Limit" "ReadError"))
-          (let offset (core-error-site (string-concat source "") (string-concat why "")))
-          (during "read" (problem kind why offset))))))
+      (err why (during "read" (core-read-error (string-concat source "") why)))))
     (let data (copy-map result))
     ;; A linked import may report its own file and coordinates.
     (let file (atom (map-get-or data "file" (json-null))))

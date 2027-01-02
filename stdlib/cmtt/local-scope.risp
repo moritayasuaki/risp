@@ -5,8 +5,16 @@
 (import "locations.risp" child)
 (import "diagnostics.risp" first-error front)
 (import "local-types.risp" bad invalid equal-type arg text size is either prefix check-type
-  copy-type substitute mode formal-type fn-type unary-type lookup)
-(export place-info borrow-info instantiate collect-scope)
+  copy-type ground substitute mode formal-type fn-type unary-type lookup)
+(export close-scope place-info borrow-info instantiate collect-scope declaration-header)
+
+;; Signatures, not bodies, are needed for recursive calls and imports.
+;; Keep the cost of copying a typing environment independent of body size.
+(def declaration-header () ((row (List Json))) Json
+  (if (is (list-get-or row 0 (json-null)) "effect") (json-array row)
+    (json-array (list Json (list-get-or row 0 (json-null)) (list-get-or row 1 (json-null))
+      (list-get-or row 2 (json-null)) (list-get-or row 3 (json-null))
+      (list-get-or row 4 (json-null)) (json-null)))))
 
 (def collect-scope () ((defs (Map Json))) (Map Json)
   (begin
@@ -24,10 +32,43 @@
               (unit)))
           (begin
             (let id (prefix (if (is (list-get-or row 0 (json-null)) "def") "f:" "v:") (string-concat key "")))
-            (assign-root env (map-put env id (json-array row)))
+            (assign-root env (map-put env id (declaration-header row)))
             (unit))))
         (unit)))
     env))
+
+(def capture-binding () ((env (Map Json)) (name String) (site Json)) Json
+  (begin
+    (let row (items (map-get-or env name (json-null))))
+    (let k (list-get-or row 1 (json-null)))
+    (let valid (if (lex-equal (list-len row) 2)
+      (if (is (list-get-or row 0 (json-null)) "owned")
+        (if (string-equal (head (list-get-or row 1 (json-null))) "Cont") #f (ground env k)) #f)
+      #t))
+    (if valid (json-array row)
+      (begin
+        (let issue (if (string-equal (head (list-get-or row 1 (json-null))) "Cont")
+          (bad "a closure cannot capture a continuation; tail-forward its owner instead" site)
+          (front "closures capture only immutable, owned bindings of ground type" site)))
+        (json-array (list-push row issue))))))
+
+;; Both handler clauses and functions are lifted to closed definitions.
+;; Remove enclosing type parameters. Defer any capture error until a free
+;; use, preserving the outermost closure site across nested functions.
+(def close-scope () ((env (Map Json)) (site Json)) (Map Json)
+  (begin
+    (let loc (items site))
+    (let-mut closed (map-put (map-empty Json) "#resolve" (json-null)))
+    (for-each key (map-keys env)
+      (if (if (string-contains key "t:") #t (string-equal key "#handler")) (unit)
+        (begin
+          (let binding (map-get-or env key (json-null)))
+          (let value (if (lex-equal (list-len (items binding)) 2)
+            (capture-binding (copy-map (json-object env)) (string-concat key "") (json-array loc))
+            (map-get-or env key (json-null))))
+          (assign-root closed (map-put closed key value))
+          (unit))))
+    closed))
 
 (def place-info () ((env (Map Json)) (term Json) (span Json) (handle-name Bool))
     (Pair Json Json)
@@ -36,15 +77,18 @@
     (if (string-equal (json-kind term) "string")
       (begin
         (let name (atom term))
+        (let resolving (map-has env "#resolve"))
         (let found (items (lookup env (string-concat name ""))))
         (let tag (atom (list-get-or found 0 (json-null))))
         (let valid (if handle-name (either tag "unique" "shared") (either tag "mut" "owned")))
         (if valid
-          (pair (json-array found) (if (string-equal (head (list-get-or found 1 (json-null))) "Cont")
-            (bad "a continuation may only be resumed or forwarded in tail position" (json-array loc))
-            (json-null)))
-          (pair (json-null) (front (if handle-name "expected a reference binder"
-            (string-concat "unresolved or wrong binding sort: " name)) (json-array loc)))))
+          (if (lex-equal (list-len found) 3)
+            (pair (json-null) (list-get-or found 2 (json-null)))
+            (pair (json-array found) (if (string-equal (head (list-get-or found 1 (json-null))) "Cont")
+              (bad "a continuation may only be resumed or forwarded in tail position" (json-array loc))
+              (json-null))))
+          (pair (json-null) (front (if resolving (prefix "unresolved or wrong binding sort: " name)
+            (if handle-name "expected a reference binder" (prefix "unknown owner " name))) (json-array loc)))))
       (begin
         (let row (items term))
         (if (if handle-name #f (if (is (list-get-or row 0 (json-null)) "field") (size (json-array row) 3) #f))
@@ -116,7 +160,7 @@
         (let param (items p))
         (drop (if (if value (string-equal (mode (json-array param)) "shared") #f)
           (begin (assign-root issue
-              (first-error issue (bad "function value needs owned parameters" (json-array loc)))) (unit))
+              (first-error issue (bad "function value needs owned parameters" (json-array sites)))) (unit))
           (unit)))
         (assign-root ins (list-push ins (substitute (copy-map (json-object table)) (formal-type (json-array param)))))
         (unit)))

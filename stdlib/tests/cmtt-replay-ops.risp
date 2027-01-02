@@ -1,0 +1,81 @@
+;; Minimum by-run heights measured against the native checker. A shorter
+;; proof and a false conclusion must both fail at the proof boundary.
+(import "../cmtt.risp" cmtt-check-restricted)
+(import "../cmtt/syntax.risp" atom copy-map same-node)
+(import "std/test" expect)
+(import "../../bootstrap/reader.risp" lex-sub)
+
+(def check-word () ((body String) (height U32) (answer U32) (accept Bool)) (Result Unit)
+  (begin
+    (let source (string-join (list String
+      "(def f () ((x U32)) U32 " body ")"
+      "(lf (theorem test (Returns (core f) 41 " (format-u32 answer) ") (by-run f 41 " (format-u32 height) ")))") ""))
+    (let report (copy-map (cmtt-check-restricted (string-concat source ""))))
+    (let flag (same-node (map-get-or report "ok" (json-null)) (json-bool accept)))
+    (let kind (string-equal (atom (map-get-or report "class" (json-null))) "StaticError"))
+    (let proof (string-equal (atom (map-get-or report "phase" (json-null))) "proof"))
+    (expect (if flag (if accept #t (if proof kind #f)) #f)
+      (string-concat source (json-stringify (json-object report))))))
+
+(def boundary () ((body String) (height U32)) (Result Unit)
+  (begin
+    (let-ok yes (check-word (string-concat body "") height 42 #t))
+    (let-ok short (check-word (string-concat body "") (lex-sub height 1) 42 #f))
+    (check-word body height 43 #f)))
+
+(def test-checked-scalars () () (Result Unit)
+  (begin
+    (let-ok addition (boundary
+      "(begin (let p (i64-to-u32 (i64-add (u32-to-i64 x) +1))) (field p 1))" 7))
+    (let-ok overflow (boundary
+      "(begin (let p (i64-checked-add +9223372036854775807 +1)) (if (field p 0) 0 (add x 1)))" 5))
+    (let-ok mixed (boundary
+      "(if (f64-equal (f64-add (i64-to-f64 +41) 0.5) 41.5f64) 42 0)" 6))
+    (let-ok nan (boundary
+      "(if (f64-is-nan (f64-div 0.0 0.0)) 42 0)" 5))
+    (boundary (string-concat
+      "(begin (let d (date-parse \"2024-02-28\")) (let y (date-add-days (field d 1) +1))"
+      " (if (string-equal (date-format (field y 1)) \"2024-02-29\") 42 0))") 6)))
+
+(def test-bytes-and-text () () (Result Unit)
+  (begin
+    (let-ok offset (boundary (string-concat
+      "(match-result (bytes-from-hex \"002aff\")"
+      " (ok b (match-result (bytes-at b +1) (ok y y) (err msg 0))) (err msg 1))") 6))
+    (let-ok invalid (boundary
+      "(match-result (bytes-from-list (list U32 x 256)) (ok data 0) (err msg (add x 1)))" 6))
+    (let-ok unicode (boundary
+      "(if (string-equal (string-join (string-split (string-tail \"α4:2\") \":\") \"\") \"42\") 42 0)" 7))
+    (let-ok regex (boundary (string-concat
+      "(match-result (regex-find-all \"[0-9]+\" \"x42z\") (ok xs (if (string-equal"
+      " (list-get-or xs 0 \"\") \"42\") 42 0)) (err msg 1))") 6))
+    (boundary
+      "(match-result (csv-parse \"a,b\") (ok rows (add x (list-len rows))) (err msg 0))" 5)))
+
+(def test-json-and-maps () () (Result Unit)
+  (begin
+    (let-ok decimal (boundary (string-concat
+      "(match-result (json-number \"42.00\") (ok num-value (if (string-equal"
+      " (json-stringify num-value) \"42.00\") 42 0)) (err msg 0))") 6))
+    (let-ok update (boundary (string-concat
+      "(begin (let m (map-put (map-empty U32) \"k\" x)) (let z (map-put"
+      " m \"k\" 42)) (if (map-has z \"k\") (map-get-or z \"k\" 0) 1))") 5))
+    (let-ok nested (boundary (string-concat
+      "(begin (let m (map-put (map-empty Json) \"nested\" (json-string \"42\")))"
+      (string-concat " (let obj (json-object m)) (let v (json-get obj \"nested\"))"
+        " (let s (json-as-string (field v 1))) (if (string-equal (field s 1) \"42\") 42 0))")) 6))
+    (boundary
+      "(http-status (pair 42 (pair (json-null) \"ok\")))" 5)))
+
+(def test-stable-order () () (Result Unit)
+  (begin
+    (let-ok integer-order (boundary
+      "(list-get-or (list-sort (list U32 120 42 54)) 0 0)" 5))
+    (let-ok lexical (boundary (string-concat
+      "(begin (let xs (list-sort (list String \"9\" \"42\"))) (if"
+      " (string-equal (list-get-or xs 0 \"\") \"42\") 42 0))") 6))
+    (let-ok stable (boundary
+      "(list-get-or (list-sort-by (list U32 42 43 41) (lambda ((n U32)) Bool (is-zero n))) 0 0)" 5))
+    (boundary (string-concat
+      "(list-get-or (list-sort-by (list U32 x 42) (lambda ((n U32))"
+      " F64 (if (i64-equal (u32-to-i64 n) +42) -0.0 0.0))) 0 0)") 7)))

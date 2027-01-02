@@ -4,11 +4,11 @@
 (import "analyze.risp" analyze-with)
 (import "syntax.risp" items copy-map)
 (import "phase-core.risp" phase-tokens)
-(import "local-core.risp" local-core)
+(import "local-core.risp" local-core local-core-with)
 (import "local-lf.risp" local-lf)
-(import "prepare.risp" prepare-with)
+(import "prepare.risp" prepare-with prepare-parts)
 (import "executable.risp" normalize)
-(export restricted-report check-restricted analyze-restricted verify-lf)
+(export prepare-module restricted-report check-restricted analyze-restricted verify-lf)
 
 (def check-forms () ((forms (List Json)) (span Json)) Json
   (local-core forms (items (list-get-or (items span) 2 (json-null)))))
@@ -20,18 +20,32 @@
 ;; templates and the final executable. Proofs can see only public names,
 ;; while replay can follow internal calls in the exact checked residual.
 (def verify () ((source String) (program Json) (generated Bool)) Json
+  (verify-with program generated (map-empty Json)))
+
+(def verify-with () ((program Json) (generated Bool) (modules (Map Json))) Json
   (begin
     (let data (copy-map program))
     (let blocks (items (map-get-or data "proofs" (json-null))))
     (let proofs (if (is-zero (list-len blocks)) #f #t))
     (let issue (if generated (json-null)
-      (local-core (items (map-get-or data "forms" (json-null)))
-        (items (map-get-or data "spans" (json-null))))))
+      (local-core-with (items (map-get-or data "forms" (json-null)))
+        (items (map-get-or data "spans" (json-null))) modules)))
     (if (string-equal (json-kind issue) "null")
       (if proofs (local-lf (items (map-get-or data "residual" (json-null)))
         (items (map-get-or data "public" (json-null))) blocks
         (items (map-get-or data "proofSpans" (json-null)))) (json-null))
       (during "check" issue))))
+
+;; Used only by the in-memory module walker. It derives all interfaces
+;; from checked dependencies before preparing a dependent source.
+(def prepare-module () ((source String) (parts (Map Json)) (budget U32) (modules (Map Json))) Json
+  (begin
+    (let deps (copy-map (json-object modules)))
+    (prepare-parts source parts budget (fn-val normalize)
+      (lambda ((forms (List Json)) (span Json)) Json
+        (local-core-with forms (items (list-get-or (items span) 2 (json-null))) (copy-map (json-object modules))))
+      (lambda ((text String) (program Json) (generated Bool)) Json
+        (verify-with program generated (copy-map (json-object deps)))))))
 
 ;; Make the trust boundary explicit, including on extracted images.
 (def restricted-report () ((source String) (budget U32)) Json

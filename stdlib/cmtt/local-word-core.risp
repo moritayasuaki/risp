@@ -1,11 +1,12 @@
 ;; An LF word index may mention only a public, closed word definition.
-;; A replay can follow private calls. Check their host operations as well,
-;; including under a lambda, in discarded branches and via fn-val or inst.
+;; A replay can follow private calls. Check their host operations as well.
+;; Use the closed-module host graph even for an unexecuted core index.
 (import "../../bootstrap/reader.risp" lex-between lex-equal lex-sub)
-(import "syntax.risp" items atom head tail copy-map)
-(import "local-lf-normal.risp" lf-require lf-fault)
-(import "local-ops.risp" op-host)
-(export word-arity param-name)
+(import "syntax.risp" items atom head)
+(import "local-lf-normal.risp" lf-require)
+(import "local-word-host.risp" host-free)
+(import "local-word-effects.risp" open-effects)
+(export word-arity param-name replay-effects)
 
 (def param-name () ((param Json)) String
   (begin
@@ -20,45 +21,8 @@
       (let owned (if (lex-equal n 2) #t (if (lex-equal n 3) (string-equal (head (json-array row)) "mut") #f)))
       (if ok-so-far (if owned (string-equal (atom (list-get-or row (lex-sub n 1) (json-null))) "U32") #f) #f)))))
 
-(def references () ((expr Json) (seen (Map Json))) (Map Json)
-  (if (string-equal (json-kind expr) "array")
-    (begin
-      (let row (items expr))
-      (let op (head (json-array row)))
-      (if (if (string-equal op "quote") #t (string-equal op "symbol")) seen
-        (begin
-          (let target (if (if (string-equal op "fn-val") #t (string-equal op "inst"))
-            (atom (list-get-or row 1 (json-null))) op))
-          (let includes (if (op-host (string-concat target "")) "#host" target))
-          (list-fold row (map-put seen includes (json-null))
-            (lambda ((acc (Map Json)) (term Json)) (Map Json) (references term acc))))))
-    seen))
-
-;; A worklist keeps even very long call chains off the Risp call stack.
-(def pure () ((table (Map Json)) (name String)) Bool
-  (begin
-    (let-mut todo (list String (string-concat name "")))
-    (let-mut known (map-put (map-empty Bool) name #t))
-    (let-mut clean #t)
-    (let-mut i 0)
-    (for-each ignored (map-keys table)
-      (begin
-        (drop (if (if clean (i64-lt (u32-to-i64 i) (u32-to-i64 (list-len todo))) #f)
-          (begin
-            (let decl (items (map-get-or table (list-get-or todo i "") (json-null))))
-            (let refs (references (list-get-or decl 5 (json-null)) (map-empty Json)))
-            (assign-root clean (if (map-has refs "#host") #f #t))
-            (for-each edge (map-keys refs)
-              (if (if (map-has known edge) #f (map-has table edge))
-                (begin
-                  (assign-root todo (list-push todo (string-concat edge "")))
-                  (assign-root known (map-put known edge #t))
-                  (unit))
-                (unit)))
-            (unit)) (unit)))
-        (assign-root i (add i 1))
-        (unit)))
-    clean))
+(def replay-effects () ((table (Map Json)) (name String)) String
+  (open-effects table name))
 
 (def word-arity () ((table (Map Json)) (public (List Json)) (name String) (site U32)) (Result U32)
   (begin
@@ -71,7 +35,8 @@
     (let-ok known (lf-require (map-has table name) "FrontError" "unknown executable function" site))
     (let-ok fn (lf-require (string-equal (head (json-array decl)) "def")
       "StaticError" "a view is ineligible for core" site))
-    (let-ok effects (lf-require (pure table name) "StaticError" "LF core functions must be free of host effects" site))
+    (let-ok effects (lf-require (host-free table name) "StaticError"
+        "LF core functions must be free of host effects" site))
     (let eligible (if visible (if (is-zero (list-len (items (list-get-or decl 2 (json-null)))))
       (if (lex-between k 1 4) (if (word-params params)
         (string-equal (atom (list-get-or decl 4 (json-null))) "U32") #f) #f) #f) #f))

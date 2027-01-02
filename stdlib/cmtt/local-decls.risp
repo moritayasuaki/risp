@@ -6,17 +6,34 @@
 (import "diagnostics.risp" first-error front)
 (import "local-ops.risp" literal-type)
 (import "local-types.risp" binder array-type bad invalid equal-type arg text size is either
-  check-type locals bound-env parameters make-pair)
-(export signature-issue valid-datum)
+  check-type locals bound-env resolve-parameters make-pair)
+(export signature-issue valid-datum datum-issue)
 
 (def valid-datum () ((node Json)) Bool
+  (string-equal (json-kind (datum-issue node (json-null))) "null"))
+
+;; Quoted lists are built from the last member. Diagnose the actual leaf.
+(def datum-issue () ((node Json) (span Json)) Json
   (if (string-equal (json-kind node) "array")
-    (list-fold (items node) #t (lambda ((prior Bool) (entry Json)) Bool
-      (if prior (valid-datum entry) #f)))
+    (begin
+      (let loc (items span))
+      (let-mut i 0)
+      (let-mut issue (json-null))
+      (for-each part (items node)
+        (begin
+          (let here (datum-issue part (child (json-array loc) i)))
+          (assign-root issue (first-error here issue))
+          (assign-root i (add i 1))
+          (unit)))
+      issue)
     (begin
       (let name (atom node))
-      (if (lex-identifier (string-concat name "")) #t
-        (either (atom (literal-type name)) "Bool" "U32")))))
+      (let ty (atom (literal-type (string-concat name ""))))
+      (if (if (lex-identifier name) #t (either (string-concat ty "") "Bool" "U32"))
+        (json-null)
+        (front (if (string-equal ty "String") "a string literal is a String, not a Datum"
+          (if (string-equal ty "") "qualified operations are not datum symbols"
+            "numeric datum must be a U32 word")) span)))))
 
 (def concrete () ((node Json)) Json
   (if (string-equal (json-kind node) "string") (literal-type (atom node))
@@ -38,7 +55,7 @@
             (if (string-equal (json-kind b) "null") (json-null) (make-pair a b))))
         (json-null))))))))
 
-(def view-tail () ((body Json) (site Json) (root-name String) (frame (Map Bool)) (from Json) (to Json)) Json
+(def view-tail () ((body Json) (site Json) (root-name String) (frame (Map Json)) (from Json) (to Json)) Json
   (begin
     (let r (items body))
     (let loc (items site))
@@ -49,18 +66,18 @@
         (let why (if (string-equal (json-kind k) "null") (front "expected view constant" (child (json-array loc) 3))
           (equal-type k (list-get-or r 2 (json-null)) (child (json-array loc) 3))))
         (let name (atom (list-get-or r 1 (json-null))))
-        (let issue (invalid (binder (string-concat name "")) "invalid view binder" (child (json-array loc) 1)))
-        (let locals (map-put frame name #t))
+        (let issue (invalid (binder (string-concat name "")) "expected nonreserved binding name" (child (json-array loc) 1)))
+        (let locals (map-put frame name (list-get-or r 2 (json-null))))
         (first-error (first-error issue (check-type (map-empty Json) (list-get-or r 2 (json-null))
               (child (json-array loc) 2) #f))
           (first-error why (view-tail (list-get-or r 4 (json-null)) (child (json-array loc) 4) root-name
               locals from to))))
     (if (if (string-equal op "project") (i64-ge (u32-to-i64 (list-len r)) +2) #f)
       (begin
-        (let-mut target from)
         (let key (atom (list-get-or r 1 (json-null))))
-        (let-mut issue (if (map-has frame key)
-          (bad "view returns an address into its own frame" (json-array loc))
+        (let local (map-has frame key))
+        (let-mut target (map-get-or frame (string-concat key "") from))
+        (let-mut issue (if local (json-null)
           (invalid (string-equal key root-name) "unknown view root" (child (json-array loc) 1))))
         (let-mut i 2)
         (for-each index (tail (json-array (tail (json-array r))))
@@ -77,8 +94,20 @@
                 (list-get-or pair-ty 2 (json-null))))
             (assign-root i (add i 1))
             (unit)))
-        (first-error issue (equal-type target to (json-array loc))))
+        (first-error issue (first-error (equal-type target to (json-array loc))
+          (if local (bad "view returns an address into its own frame" (json-array loc)) (json-null)))))
       (front "malformed view body" (json-array loc))))))
+
+(def reference-issue () ((life String) (ty Json) (site Json)) Json
+  (if (string-equal (json-kind ty) "array")
+    (begin
+      (let row (items ty))
+      (let good (if (size (json-array row) 3)
+        (if (either (atom (list-get-or row 0 (json-null))) "ref" "ref-mut")
+          (is (list-get-or row 1 (json-null)) life) #f) #f))
+      (if good (check-type (map-empty Json) (list-get-or row 2 (json-null)) (child site 2) #f)
+        (front "malformed view reference type" site)))
+    (front "expected list" site)))
 
 (def view-issue () ((r (List Json)) (loc (List Json))) Json
   (begin
@@ -87,24 +116,29 @@
     (let out (items (list-get-or r 4 (json-null))))
     (let life (text (list-get-or r 2 (json-null)) 0))
     (let ref-mode (atom (list-get-or input 0 (json-null))))
-    (let valid (if (size (list-get-or r 2 (json-null)) 1) (if (binder (string-concat life ""))
-      (if (size (list-get-or r 3 (json-null)) 1)
-        (if (size (json-array p) 2) (if (binder (atom (list-get-or p 0 (json-null))))
-      (if (size (json-array input) 3)
-        (if (size (json-array out) 3) (if (either (string-concat ref-mode "") "ref" "ref-mut")
-      (if (is (list-get-or out 0 (json-null)) ref-mode)
-        (if (is (list-get-or input 1 (json-null)) (string-concat life ""))
-          (is (list-get-or out 1 (json-null)) life) #f) #f)
-      #f) #f) #f) #f) #f) #f) #f) #f))
-    (if valid
-      (first-error (check-type (map-empty Json) (list-get-or input 2 (json-null))
-          (child (child (child (child (json-array loc) 3) 0) 1) 2) #f)
-        (first-error (check-type (map-empty Json) (list-get-or out 2 (json-null))
-            (child (child (json-array loc) 4) 2) #f)
-          (view-tail (list-get-or r 5 (json-null)) (child (json-array loc) 5)
-            (atom (list-get-or p 0 (json-null))) (map-empty Bool)
-            (list-get-or input 2 (json-null)) (list-get-or out 2 (json-null)))))
-      (front "malformed view reference type" (json-array loc)))))
+    (let life-loc (items (child (json-array loc) 2)))
+    (let arg-loc (items (child (child (json-array loc) 3) 0)))
+    (let variable (atom (list-get-or p 0 (json-null))))
+    (if (size (list-get-or r 2 (json-null)) 1)
+    (if (binder (string-concat life ""))
+    (if (size (list-get-or r 3 (json-null)) 1)
+    (if (size (json-array p) 2)
+    (if (binder (string-concat variable ""))
+      (begin
+        (let a (reference-issue (string-concat life "") (list-get-or p 1 (json-null)) (child (json-array arg-loc) 1)))
+        (let b (reference-issue life (list-get-or r 4 (json-null)) (child (json-array loc) 4)))
+        (let invalid-ref (first-error a b))
+        (if (string-equal (json-kind invalid-ref) "null")
+          (if (is (list-get-or out 0 (json-null)) ref-mode)
+            (view-tail (list-get-or r 5 (json-null)) (child (json-array loc) 5)
+              variable (map-empty Json) (list-get-or input 2 (json-null)) (list-get-or out 2 (json-null)))
+            (front "view changes reference mode" (json-array loc)))
+          invalid-ref))
+      (front "expected nonreserved binding name" (child (json-array arg-loc) 0)))
+      (front "malformed view input" (json-array arg-loc)))
+      (front "view needs one parameter" (child (json-array loc) 3)))
+      (front "expected nonreserved binding name" (child (json-array life-loc) 0)))
+      (front "view needs one lifetime" (json-array life-loc)))))
 
 ;; A CPS function type is legal on its own but cannot be hidden inside
 ;; an operation payload, even below another type constructor.
@@ -157,6 +191,8 @@
   (begin
     (let r (items tree))
     (let loc (items span))
+    (if (is-zero (list-len r)) (front "expected list" (json-array loc))
+    (if (size (json-array r) 1) (front "expected top-level item name" (json-array loc))
     (if (binder (atom (list-get-or r 1 (json-null))))
     (if (is (list-get-or r 0 (json-null)) "effect") (effects-issue r loc)
     (if (size (json-array r) 6)
@@ -171,21 +207,23 @@
             (begin
               (let row (items bound))
               (let key (atom (list-get-or row 0 (json-null))))
-              (let valid (if (binder (string-concat key ""))
-                (if (size (json-array row) 1) #t
-                  (if (size (json-array row) 2) (is (list-get-or row 1 (json-null)) "Copy") #f)) #f))
+              (let valid (if (size (json-array row) 1) #t
+                (if (size (json-array row) 2) (is (list-get-or row 1 (json-null)) "Copy") #f)))
               (let site (child (child (json-array loc) 2) i))
-              (let here (if (map-has seen key) (front "duplicate type parameter" site)
-                (invalid valid "malformed type parameter" site)))
+              (let here (if valid
+                (if (binder (string-concat key ""))
+                  (if (map-has seen key) (front "duplicate type parameter" site) (json-null))
+                  (front "expected nonreserved binding name" (child site 0)))
+                (front "malformed type parameter" site)))
               (assign-root issue (first-error issue here))
               (assign-root seen (map-put seen key #t))
               (assign-root i (add i 1))
               (unit)))
           (let env (bound-env (map-empty Json) (list-get-or r 2 (json-null))))
-          (let ps (parameters (copy-map (json-object env)) (list-get-or r 3 (json-null))
-              (list-get-or r 4 (json-null)) (child (json-array loc) 3) #t))
+          (let ps (resolve-parameters (copy-map (json-object env)) (list-get-or r 3 (json-null))
+              (child (json-array loc) 3) #t))
           (first-error issue (first-error ps (check-type env (list-get-or r 4 (json-null))
                 (child (json-array loc) 4) #f))))
         (front "expected ordinary def, view or effect" (json-array loc))))
-      (front "malformed declaration" (json-array loc))))
-    (front "expected nonreserved binding name" (child (json-array loc) 1)))))
+      (front "expected ordinary def, view or effect" (json-array loc))))
+    (front "expected nonreserved binding name" (child (json-array loc) 1)))))))

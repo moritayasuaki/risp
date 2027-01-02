@@ -1,0 +1,149 @@
+;; Split a checked handler at its transfer, following kernel/src/resumption.rs.
+;; No body runs while splitting. A non-tail resume first evaluates the
+;; preceding strict operands. Its remaining context becomes a function of
+;; the completed answer, to be called after leaving the matching handler.
+(import "../../bootstrap/reader.risp" lex-equal lex-sub)
+(import "syntax.risp" atom items join-args)
+(import "local-control.risp" direct contains-resume)
+(import "std/test" expect)
+(export lower-resume)
+
+(def member () ((op String) (names String)) Bool
+  (string-contains names (string-join (list String " " op " ") "")))
+
+(def before () ((a U32) (b U32)) Bool
+  (i64-lt (u32-to-i64 a) (u32-to-i64 b)))
+
+;; The row length is the not-found sentinel. Nested scopes and quoted
+;; data are opaque, exactly as in the static continuation check.
+(def first-resume () ((row (List Json)) (key String)) U32
+  (begin
+    (let n (list-len row))
+    (let-mut i 0)
+    (let-mut found n)
+    (for-each x row
+      (begin
+        (drop (if (if (lex-equal found n) (contains-resume (string-concat key "") x) #f)
+          (begin (assign-root found i) (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    found))
+
+(def first-operand () ((op String) (n U32) (err-fn Bool)) U32
+  (if (member (string-concat op "") " let let-mut let-ok assign-root replace-place write-ref ")
+    (lex-sub n 1)
+    (if (member (string-concat op "") " perform list result-err ") 2
+      (if (if err-fn #f (string-equal op "err")) 2 1))))
+
+;; @ is outside the source identifier alphabet. Each answer function
+;; scopes its own result. Prefix names count all earlier operands along
+;; the path, even when the hole is several calls deep.
+(def answer () () Json (json-string "@cmtt-answer"))
+
+;; Return the strict prefix, the direct transfer and the context with
+;; the hole replaced by the synthetic answer binder.
+(def extract () ((row (List Json)) (key String) (err-fn Bool) (prefix (List Json)))
+    (Result (Pair (List Json) (Pair Json Json)))
+  (if (direct (string-concat key "") (items (json-array row)))
+    (ok (pair prefix (pair (json-array row) (answer))))
+    (begin
+      (let found (first-resume (items (json-array row)) (string-concat key "")))
+      (let-ok valid (expect (before found (list-len row)) "expected a direct handler resume"))
+      (let first (first-operand (atom (list-get-or row 0 (json-null))) (list-len row) err-fn))
+      (let-ok operand (expect (if (before found first) #f #t) "resume must occur in a value position"))
+      (let-mut pending prefix)
+      (let-mut left (list Json))
+      (let-mut right (list Json))
+      (let-mut i 0)
+      (for-each x (items (json-array row))
+        (begin
+          (drop (if (before i first)
+            (begin (assign-root left (list-push left x)) (unit))
+          (if (before i found)
+            (begin
+              (let name (string-concat "@cmtt-arg-" (format-u32 (list-len pending))))
+              ;; Checked inspecting operands are already inert values.
+              (let stmt (json-array (list Json (json-string "let") (json-string (string-concat name "")) x)))
+              (assign-root pending (list-push pending stmt))
+              (assign-root left (list-push left (json-string name)))
+              (unit))
+          (if (before found i)
+            (begin (assign-root right (list-push right x)) (unit)) (unit)))))
+          (assign-root i (add i 1))
+          (unit)))
+      (let-ok inner (extract (items (list-get-or row found (json-null))) key err-fn pending))
+      (let split (field inner 1))
+      (let new-row (join-args (list-push left (field split 1)) right))
+      (ok (pair (field inner 0) (pair (field split 0) (json-array new-row)))))))
+
+(def finish () ((row (List Json)) (rest (List Json)) (key String) (err-fn Bool)) (Result Json)
+  (begin
+    (let discard (if (is-zero (list-len rest)) #f (direct (string-concat key "") (items (json-array row)))))
+    (let-ok parts (extract row key err-fn (list Json)))
+    (let prefix (field parts 0))
+    (let split (field parts 1))
+    (let rhs (if discard (json-array (list Json (json-string "drop") (field split 1))) (field split 1)))
+    (let action (if (is-zero (list-len rest)) rhs
+      (json-array (join-args (list Json (json-string "begin") rhs) rest))))
+    ;; The type was checked before replay. Runtime closures erase types,
+    ;; so the synthetic annotation is a placeholder and never a premise.
+    (let param (json-array (list Json (answer) (json-string "Unit"))))
+    (let callback (json-array (list Json (json-string "lambda") (json-array (list Json param))
+      (json-string "Unit") action)))
+    (let transfer (json-array (list Json (json-string "@after") (field split 0) callback)))
+    (ok (if (is-zero (list-len prefix)) transfer
+      (json-array (join-args (list Json (json-string "begin")) (list-push prefix transfer)))))))
+
+(def block () ((row (List Json)) (key String) (err-fn Bool)) (Result Json)
+  (begin
+    (let found (first-resume (items (json-array row)) (string-concat key "")))
+    (let-ok valid (expect (before found (list-len row)) "missing resumption in handler block"))
+    (let-mut prefix (list Json))
+    (let-mut rest (list Json))
+    (let-mut i 0)
+    (for-each x (items (json-array row))
+      (begin
+        (drop (if (before i found)
+          (begin (assign-root prefix (list-push prefix x)) (unit))
+          (if (before found i) (begin (assign-root rest (list-push rest x)) (unit)) (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (let target (list-get-or row found (json-null)))
+    (let-ok lowered (if (is-zero (list-len rest)) (lower-resume target key err-fn)
+      (finish (items target) rest key err-fn)))
+    (ok (json-array (list-push prefix lowered)))))
+
+(def lower-arm () ((row (List Json)) (key String) (err-fn Bool)) (Result Json)
+  (begin
+    (let-ok valid (expect (if (is-zero (list-len row)) #f #t) "empty match arm"))
+    (let last (lex-sub (list-len row) 1))
+    (let-ok body (lower-resume (list-get-or row last (json-null)) key err-fn))
+    (ok (json-array (if (lex-equal last 1)
+      (list Json (list-get-or row 0 (json-null)) body)
+      (list Json (list-get-or row 0 (json-null)) (list-get-or row 1 (json-null)) body))))))
+
+(def branches () ((row (List Json)) (key String) (err-fn Bool) (pattern Bool)) (Result Json)
+  (begin
+    (let-ok parts (list-fold row (ok (list Json))
+      (lambda ((out (Result (List Json))) (x Json)) (Result (List Json))
+        (begin
+          (let-ok done out)
+          (let-ok next (if (before (list-len done) 2) (ok x)
+            (if pattern (lower-arm (items x) (string-concat key "") err-fn)
+              (lower-resume x (string-concat key "") err-fn))))
+          (ok (list-push done next))))))
+    (ok (json-array parts))))
+
+(def lower-resume () ((rhs Json) (key String) (err-is-function Bool)) (Result Json)
+  (begin
+    (let row (items rhs))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (direct (string-concat key "") (items (json-array row))) (ok (json-array row))
+    (if (contains-resume (string-concat key "") (json-array row))
+      (if (string-equal op "begin") (block row key err-is-function)
+        (begin
+          (let branch (member (string-concat op "") " if match-datum match-result match-ref "))
+          (let nested (if branch (contains-resume (string-concat key "") (list-get-or row 1 (json-null))) #t))
+          (if nested (finish row (list Json) key err-is-function)
+            (branches row key err-is-function (if (string-equal op "if") #f #t)))))
+      (ok (json-array row))))))

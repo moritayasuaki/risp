@@ -2,7 +2,8 @@
 ;; original spelling so generated templates can be printed without coercion.
 (import "../../bootstrap/reader.risp" lex-equal lex-between lex-sub lex-text lex-valid-string
   lex-identifier lex-valid-atom lex-tokens lex-scan lex-scan-sites lex-trees)
-(export core-read core-read-spans core-valid-token core-error-site)
+(import "diagnostics.risp" problem)
+(export core-read core-read-spans core-valid-token core-error-site core-read-error)
 
 ;; An absent or repeated suffix gives the empty string, never a number.
 (def unsuffix () ((raw String) (suffix String)) String
@@ -206,3 +207,22 @@
           (token-error-site (field scanned 0) (field scanned 1)
             (list-get-or (string-split message "invalid atom ") 1 "")))
         (err _ 0)))))
+
+;; Keep scanner bookkeeping out of the diagnostic. The token scanner
+;; reports a quoted literal's opening byte. The kernel distinguishes its
+;; first invalid escape or control character from an unclosed literal.
+(def core-read-error () ((source String) (message String)) Json
+  (begin
+    (let site (core-error-site (string-concat source "") (string-concat message "")))
+    (let tag (list-get-or (string-split (string-concat message "") " at byte ") 0 ""))
+    (let limit (string-equal tag "source nesting exceeds 256"))
+    (let byte (list-get-or (bytes-to-list (bytes-from-utf8 source)) site 0))
+    (let atom-text (list-get-or (string-split (string-concat message "") "invalid atom ") 1 ""))
+    (let description (if limit "Limit(read): source nesting"
+      (if (if (string-equal tag "invalid string literal") #t (string-equal tag "unclosed string"))
+        (if (lex-equal byte 92) "invalid string escape"
+          (if (lex-equal byte 34) "unclosed string literal" "unescaped control character in string"))
+      (if (if (string-equal tag "non-ASCII comment") #t (lex-between byte 128 255))
+        "non-ASCII outside string literal"
+      (if (string-equal atom-text "") message (string-concat "invalid token " atom-text))))))
+    (problem (if limit "Limit" "ReadError") description site)))

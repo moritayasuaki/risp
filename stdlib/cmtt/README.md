@@ -110,6 +110,7 @@ An executable built before this change still contains its previous evaluator. To
 | `contextual-direct tree` | Direct function calls for compact boxes, phased evaluation for explicit phases |
 | `cmtt-analyze-restricted source` | Check ordinary code and written templates, returning public names as `(Result (List Json))`. Skip generation and LF replay. |
 | `cmtt-check-restricted source` | In-process JSON verdict for ordinary code and inline LF, with staging disabled |
+| `cmtt-check-restricted-modules entry sources ticks` | Check a supplied graph of ordinary or staged modules. Return a JSON verdict with the failing file and source location on error. |
 | `cmtt-prepare-restricted source` | In-process `(Result Json)` for a whole program, including CMTT staging |
 | `cmtt-prepare-restricted-report source ticks` | In-process preparation with a build budget and structured diagnostics |
 | `cmtt-verify-lf-restricted blocks` | In-process `(Result Unit)` for a list of structured LF blocks without executable definitions |
@@ -126,7 +127,7 @@ The [phase API](phases.risp) provides `inspect-phase`, `inspect-through`, `inspe
 
 ## Restricted in-process checking
 
-The five restricted entry points use a [checker implemented in Risp](restricted.risp). Each has an empty host-effect row. They use no child processes, environment variables, filesystem access or native checker calls. The caller supplies all input. The regular `cmtt-prepare` entry points retain the full native checker.
+The six restricted entry points use a [checker implemented in Risp](restricted.risp). Each has an empty host-effect row. They use no child processes, environment variables, filesystem access or native checker calls. The caller supplies all input. The regular `cmtt-prepare` entry points retain the full native checker.
 
 Use `cmtt-check-restricted` to validate ordinary definitions and LF without running a generator. Use `cmtt-prepare-restricted` to handle `staged` or `contextual` envelopes too. The same in-process checker validates every written template before evaluation and the reachable definitions and wrappers after linking. Proofs may name public functions only. Replay follows internal calls in the checked residual. The report and any returned image carry `"checker":"risp-restricted"` to distinguish their trust boundary. An error never triggers a retry through the native checker.
 
@@ -138,9 +139,32 @@ Use `cmtt-check-restricted` to validate ordinary definitions and LF without runn
 | [Word evidence](local-word.risp) | `core` for public monomorphic functions with one to four owned word arguments and a word result, unary `by-run` and `by-affine`, and [guarded single and mutual induction](local-word-induction.risp). |
 | [File evidence](local-lf-write.risp) | Writer functions and factories, indexed paths and text. Proofs inspect the checked syntax. They never read or write the referenced files. |
 
-[Embedded interfaces](local-imports.risp) supply the exports of `std/cli`, `std/core`, `std/csv`, `std/date`, `std/http`, `std/json`, `std/os`, `std/sqlite` and `std/test`. Whole-module imports, selected names and aliases are available to ordinary bodies and written templates. File and package imports require the file-aware checker. In-process residuals retain standard imports. Raw kernel output requires a module without imports. As in the regular linker, a source with `import` or `export` cannot also include inline LF. For proof-only input, pass a `(List Json)` of complete `(lf ...)` trees to `cmtt-verify-lf-restricted`. This checks the tokens directly without executable bindings.
+[Embedded interfaces](local-imports.risp) supply the exports of `std/cli`, `std/core`, `std/csv`, `std/date`, `std/http`, `std/json`, `std/os`, `std/sqlite` and `std/test`. Whole-module imports, selected names and aliases are available to ordinary bodies and written templates. Single-buffer review cannot open file or package imports. Supply their sources in memory as shown below, or use the file-aware checker. In-process residuals retain standard imports. Raw kernel output requires a module without imports. As in the regular linker, a source with `import` or `export` cannot also include inline LF. For proof-only input, pass a `(List Json)` of complete `(lf ...)` trees to `cmtt-verify-lf-restricted`. This checks the tokens directly without executable bindings.
 
-**Limits of comparison.** The [differential tests](../tests/cmtt-parity.risp) compare acceptance, diagnostic class and byte offset against the selected Risp binary. Wording and the first diagnostic in a program with several errors can differ. In-process `by-run` replays a bounded set of pure operations. It handles direct and higher-order calls, closures, pattern matching, Result propagation, loans, views, pair updates and loops. It can reject native proofs involving unsupported primitives, handler execution, nested mutation or shadowing during an update. The host-effect check follows referenced functions conservatively, including untaken branches.
+### Check a module graph in memory
+
+Pass a `(Map String)` of source texts keyed by canonical, slash-separated names. The [module checker](local-modules.risp) resolves relative imports against each importing source, including `.` and `..` components. Absolute names and paths that escape the supplied root are rejected. A `pkg/` import names an already resolved source in the map. The checker does not download packages or resolve versions. Entries cannot override `std/` modules.
+
+```lisp
+(import "stdlib/cmtt.risp" cmtt-check-restricted-modules)
+
+(def review () () Json
+  (begin
+    (let library "(contextual (emit answer (box () U32 42)))")
+    (let entry "(import \"lib.risp\" (answer as value)) (def f () () U32 (value))")
+    (let files (map-put (map-empty String) "lib.risp" library))
+    (cmtt-check-restricted-modules "main.risp" (map-put files "main.risp" entry) 100)))
+```
+
+Only reachable modules are visited. Each is prepared once with the supplied per-module build budget. Private bodies are checked before the public interface is available to importers. Cycle, missing source and type errors identify the source that failed. A successful verdict does not expose an executable image that could resolve imports against different files later. See the [module tests](../tests/cmtt-restricted-modules.risp) for ordinary, contextual and package dependencies.
+
+### Replay and comparison with the native checker
+
+[Replay planning](local-word-plan.risp) assigns a distinct location to each binding and records implicit Result conversions and sort key types. The [evaluator](local-word-run.risp) threads updates through operands, nested scopes, branches and loops in execution order. The [state tests](../tests/cmtt-replay-state.risp) include shadowing an owner while writing through an existing loan. The [primitive tests](../tests/cmtt-replay-ops.risp) cover numbers, text, bytes, maps, JSON and stable sorting.
+
+The checker distinguishes [host effects](local-word-host.risp) from [unhandled operations](local-word-effects.risp). Replay supports continuation calls, grouped handlers, forwarding and [non-tail resumption](local-word-resume.risp). A clause runs outside the matching group. Deferred callbacks run on the completed answer in reverse order. The [handler tests](../tests/cmtt-replay-handlers.risp) check derivation heights as well as results.
+
+The [differential tests](../tests/cmtt-parity.risp) use the existing Risp binary only as a reference. No checker API starts a child process. Test agreement does not establish equivalence on every input. In particular, multiple errors may be reported in a different order, and higher-order effect analysis can be conservative when callback bindings are mutated.
 
 Preparation uses the same [build limits](#safety-and-limits) as the other CMTT APIs. Restricted LF checking and conversion share 1,000,000 visits with a depth limit of 256 and a 16,384-byte limit on individual encoded normal forms. Word replay and affine checks allow 10,000 visits and 256 levels per proof. Replay also bounds aggregate values at 16,384 bytes. Exceeding a written `by-run` height gives `StaticError`. Exhausting a local safeguard gives `Limit` in the proof phase, including for some proofs the native checker accepts.
 
@@ -156,7 +180,7 @@ script="$(mktemp)"
   "$RISP" restricted "$script" --json --
 ```
 
-The expected effect row is `()`. A successful restricted invocation exits with status zero and prints nothing. The script checks ordinary and staged examples, verifies and rejects proofs, and exercises the visibility, ownership and resource checks.
+The expected effect row is `()`. A successful restricted invocation exits with status zero and prints nothing. The script checks ordinary and staged examples, supplied imports, loan updates, sorting, handlers and both successful and rejected proofs.
 
 ## Whole-program preparation
 

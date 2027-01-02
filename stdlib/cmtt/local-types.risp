@@ -6,8 +6,8 @@
 (import "diagnostics.risp" first-error front problem start-of)
 (import "local-ops.risp" op-arity type-label)
 (export binder missing array-type bad invalid equal-type arg text size is either
-  prefix subpath note remember compare-type check-type copy-type substitute
-  mode formal-type formal-name locals bound-env parameters
+  prefix subpath note remember compare-type check-type copy-type ground substitute
+  mode formal-type formal-name locals bound-env parameters resolve-parameters control-signature
   fn-type make-pair unary-type result-item lookup role owner-type bind)
 
 (def missing () ((x Json)) Bool (string-equal (json-kind x) "null"))
@@ -121,6 +121,12 @@
         (invalid (if (in-set (string-concat name "") " Unit Bool U32 Symbol Datum I64 F64 Date Bytes Json String ") #t
           (map-has env (prefix "t:" name))) "unknown data type" (json-array loc))))))
 
+(def ground () ((env (Map Json)) (ty Json)) Bool
+  (if (string-equal (json-kind ty) "array")
+    (list-fold (items ty) #t (lambda ((ok-so-far Bool) (part Json)) Bool
+      (if ok-so-far (ground (copy-map (json-object env)) part) #f)))
+    (if (map-has env (string-concat "t:" (atom ty))) #f #t)))
+
 (def copy-type () ((env (Map Json)) (ty Json)) Bool
   (if (string-equal (json-kind ty) "array")
     (begin
@@ -166,12 +172,11 @@
       (let row (items p))
       (map-put out (prefix "t:" (atom (list-get-or row 0 (json-null)))) (list-get-or row 1 (json-null)))))))
 
-(def parameters () ((env (Map Json)) (params Json) (result Json) (span Json) (shared-ok Bool)) Json
+(def resolve-parameters () ((env (Map Json)) (params Json) (span Json) (shared-ok Bool)) Json
   (begin
     (let loc (items span))
     (let-mut problem (invalid (string-equal (json-kind params) "array") "expected parameters" (json-array loc)))
     (let ps (items params))
-    (let answer (list Json result))
     (let-mut seen (map-empty Bool))
     (let-mut i 0)
     (for-each p (items (json-array ps))
@@ -179,7 +184,6 @@
         (let site (items (child (json-array loc) i)))
         (let r (items p))
         (let name (formal-name (json-array r)))
-        (let k (items (formal-type (json-array r))))
         (let m (mode (json-array r)))
         (let small (lex-equal (list-len r) 2))
         (let valid (if small #t (if (lex-equal (list-len r) 3)
@@ -190,15 +194,39 @@
               (check-type (copy-map (json-object env)) (formal-type (json-array r))
                 (child (json-array site) (if small 1 2)) #t))
             (front "expected nonreserved binding name" (child (json-array site) (if small 0 1))))
-          (front "malformed formal" (json-array site))))
+          (front (if (size (json-array r) 3) "invalid parameter mode" "malformed formal") (json-array site))))
         (assign-root problem (first-error problem issue))
-        (drop (if (string-equal (head (json-array k)) "Cont")
-          (begin
-            (let why (if (if small (lex-equal (add i 1) (list-len ps)) #f)
-              (equal-type (list-get-or k 2 (json-null)) (list-get-or answer 0 (json-null)) (json-array loc))
-              (bad "a continuation must be the final immutable owned parameter" (json-array loc))))
-            (assign-root problem (first-error problem why)) (unit)) (unit)))
         (assign-root seen (map-put seen name #t))
         (assign-root i (add i 1))
         (unit)))
     problem))
+
+;; Checking continuation placement is distinct from resolving the written
+;; type. A misplaced owner permits further name resolution in the body.
+(def control-signature () ((params Json) (result Json) (owner Json)) Json
+  (begin
+    (let ps (items params))
+    (let answer (list Json result))
+    (let whole (items owner))
+    (let-mut problem (json-null))
+    (let-mut i 0)
+    (for-each param (items (json-array ps))
+      (begin
+        (let r (items param))
+        (let k (items (formal-type (json-array r))))
+        (let small (lex-equal (list-len r) 2))
+        (drop (if (string-equal (head (json-array k)) "Cont")
+          (begin
+            (let why (if (if small (lex-equal (add i 1) (list-len ps)) #f)
+              (equal-type (list-get-or k 2 (json-null)) (list-get-or answer 0 (json-null)) (json-array whole))
+              (bad "a continuation must be the final immutable owned parameter" (json-array whole))))
+            (assign-root problem (first-error problem why)) (unit)) (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    problem))
+
+(def parameters () ((env (Map Json)) (params Json) (result Json) (span Json) (shared-ok Bool) (owner Json)) Json
+  (begin
+    (let ps (list Json params))
+    (let issue (resolve-parameters env (list-get-or ps 0 (json-null)) span shared-ok))
+    (first-error issue (control-signature (list-get-or ps 0 (json-null)) result owner))))

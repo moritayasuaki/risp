@@ -3,15 +3,15 @@
 (import "../../bootstrap/reader.risp" lex-equal lex-sub lex-identifier)
 (import "syntax.risp" atom items head tail copy-map)
 (import "locations.risp" child)
-(import "diagnostics.risp" front)
+(import "diagnostics.risp" front index-of number)
 (import "local-ops.risp" op-arity literal-type check-op)
 (import "local-types.risp" binder array-type bad invalid equal-type arg text size is either
   prefix subpath note remember compare-type check-type copy-type mode formal-type locals
   parameters fn-type make-pair unary-type result-item lookup owner-type bind)
 (import "local-ops-signatures.risp" host-signature)
-(import "local-decls.risp" valid-datum)
-(import "local-scope.risp" place-info borrow-info instantiate)
-(import "local-control.risp" require-tail handler-check-with)
+(import "local-decls.risp" datum-issue)
+(import "local-scope.risp" close-scope place-info borrow-info instantiate)
+(import "local-control.risp" counted-tail handler-check-with contains-resume)
 (import "phase-core.risp" after-fields)
 (export infer)
 
@@ -57,26 +57,23 @@
     (facts (Map Json)) (control Bool)) (Pair Json (Map Json))
   (begin
     (let err-params (parameters (map-empty Json) (list-get-or row 1 (json-null))
-        (list-get-or row 2 (json-null)) (child (json-array loc) 1) #f))
+        (list-get-or row 2 (json-null)) (child (json-array loc) 1) #f (json-array loc)))
     (let err-result (check-type (map-empty Json) (list-get-or row 2 (json-null)) (child (json-array loc) 2) #f))
     (let ps (items (list-get-or row 1 (json-null))))
     (let valid (if control (if (size (json-array ps) 1) (if (size (list-get-or ps 0 (json-null)) 2)
       (if (string-equal (head (formal-type (list-get-or ps 0 (json-null)))) "Cont") #f #t) #f) #f) #t))
-    (let issue (if valid (if control (json-null) (require-tail (list-get-or row 1 (json-null))
-            (list-get-or row 3 (json-null)) (child (json-array loc) 3)))
+    (let issue (if valid (json-null)
       (bad "a continuation takes one immutable owned argument" (json-array loc))))
-    ;; Literal function annotations have no access to enclosing type variables.
-    (let-mut closed (map-empty Json))
-    (for-each key (map-keys env)
-      (if (string-contains key "t:") (unit)
-        (begin
-          (let binding (map-get-or env key (json-null)))
-          (assign-root closed (map-put closed key binding))
-          (unit))))
-    (let scope (locals closed (list-get-or row 1 (json-null))))
+    (let scope (locals (close-scope env (json-array loc)) (list-get-or row 1 (json-null))))
+    ;; Each nested lambda gets an independent continuation use count.
+    (let outer (map-get-or facts "#uses" (json-null)))
     (let checked (note (note (note facts err-params) err-result) issue))
-    (let out (expect-expr scope (list-get-or row 3 (json-null)) (child (json-array loc) 3)
-        (subpath (string-concat path "") 3) checked (list-get-or row 2 (json-null))))
+    (let inside (expect-expr scope (list-get-or row 3 (json-null)) (child (json-array loc) 3)
+        (subpath path 3) (map-put checked "#uses" (number 0)) (list-get-or row 2 (json-null))))
+    (let tail-issue (if control (json-null)
+      (counted-tail (json-array ps) (list-get-or row 3 (json-null))
+        (child (json-array loc) 3) (index-of (map-get-or inside "#uses" (json-null))))))
+    (let out (map-put (note inside tail-issue) "#uses" outer))
     (let ty (if control (json-array
           (list Json (json-string "Cont") (formal-type (list-get-or ps 0 (json-null)))
             (list-get-or row 2 (json-null))))
@@ -88,16 +85,24 @@
   (begin
     (let ty (items (owner-type (copy-map (json-object env)) (string-concat name ""))))
     (let handler (is (map-get-or env "#handler" (json-null)) (string-concat name "")))
+    (let role (head (map-get-or env name (json-null))))
+    (let capture (arg (map-get-or env name (json-null)) 2))
+    (if (string-equal (json-kind capture) "object")
+      (reject facts capture)
+    (if (either role "shared" "unique")
+      (reject facts (front (prefix "unresolved or wrong binding sort: " name) span))
     (if (is (list-get-or ty 0 (json-null)) "Cont")
       ;; A forwarded continuation transfers the operation output B to
       ;; perform. Consuming resume locally instead produces the answer A.
       (if (if forward handler #f)
         (pair (json-array (list Json (json-string "Cont")
           (list-get-or ty 1 (json-null)) (list-get-or ty 1 (json-null)))) facts)
-        (pair (json-array ty) facts))
+        (begin
+          (let uses (index-of (map-get-or facts "#uses" (json-null))))
+          (pair (json-array ty) (if handler facts (map-put facts "#uses" (number (add uses 1)))))))
       (if (if (binder (string-concat name "")) (if (map-has env name) #f #t) #f)
         (reject facts (front (string-concat "unresolved or wrong binding sort: " name) span))
-        (reject facts (bad "expected an owned continuation parameter" span))))))
+        (reject facts (bad "expected an owned continuation parameter" span))))))))
 
 (def control-arg () ((env (Map Json)) (node Json) (span Json) (path String) (facts (Map Json)))
     (Pair Json (Map Json))
@@ -107,7 +112,11 @@
       (let r (items node))
       (if (if (is (list-get-or r 0 (json-null)) "cont") (size (json-array r) 4) #f)
         (closure env r (items span) path facts #t)
-        (reject facts (bad "construct a continuation as a final argument" span))))))
+        (begin
+          (let loc (items span))
+          (let pending (note facts (bad "expected an owned continuation parameter" (json-array loc))))
+          (let rhs (infer (map-put env "#resolve" (json-null)) (json-array r) (json-array loc) path pending))
+          (pair (json-null) (field rhs 1)))))))
 
 (def actual () ((env (Map Json)) (expr Json) (span Json) (path String) (facts (Map Json))
     (kind String) (wanted Json)) (Map Json)
@@ -121,17 +130,18 @@
       (if (size (list-get-or term 0 (json-null)) 2)
         (begin
           (let again (string-equal marker "reborrow"))
-          (let ref-info (place-info env (arg (list-get-or term 0 (json-null)) 1) (child (json-array loc) 1) again))
+          (let ref-info (place-info (if borrowed env (map-put env "#resolve" (json-null))) (arg (list-get-or term 0 (json-null)) 1) (child (json-array loc) 1) again))
           (let info (items (field ref-info 0)))
           (let valid (if borrowed (if again (is (list-get-or info 0 (json-null)) "shared") #t) #f))
           (let issue (if valid (equal-type (list-get-or info 1 (json-null))
                 (list-get-or expect 0 (json-null)) (json-array loc))
-            (bad "argument passing mode mismatch" (json-array loc))))
+            (bad (if (if borrowed again #f) "reborrow requires shared handle"
+              "argument passing mode mismatch") (json-array loc))))
           (note (note facts (field ref-info 1)) issue))
         (note facts (front "malformed argument marker" (json-array loc))))
       (if borrowed
         (begin
-          (let rhs (infer env (list-get-or term 0 (json-null)) (json-array loc) path facts))
+          (let rhs (infer (map-put env "#resolve" (json-null)) (list-get-or term 0 (json-null)) (json-array loc) path facts))
           (note (field rhs 1) (bad "argument passing mode mismatch" (json-array loc))))
         (if (string-equal (head (list-get-or expect 0 (json-null))) "Cont")
           (begin
@@ -146,14 +156,24 @@
     (facts (Map Json)) (params (List Json)) (types (List Json)) (first U32)) (Map Json)
   (begin
     (let enough (lex-equal (list-len row) (add first (list-len types))))
-    (let-mut out (if enough facts (note facts (bad "wrong call arity" (child (json-array loc) 0)))))
+    (let direct (lex-equal first 1))
+    (let-mut out (if enough facts
+      (note facts (if direct
+        (bad "wrong call arity" (if (array-type (list-get-or row 0 (json-null)))
+          (child (child (json-array loc) 0) 1) (child (json-array loc) 0)))
+        (if (is (list-get-or row 0 (json-null)) "invoke") (bad "wrong invoke arity" (json-array loc))
+          (bad (string-join (list String (text (json-array row) 1) " takes "
+            (format-u32 (list-len types)) " arguments") "") (child (json-array loc) 1)))))))
     (let-mut j 0)
     (for-each operand (after-fields (items (json-array row)) first)
       (begin
         (let i (add j first))
         (let kind (mode (list-get-or params j (json-null))))
-        (assign-root out (actual (copy-map (json-object env)) operand (child (json-array loc) i)
-            (subpath (string-concat path "") i) out kind (list-get-or types j (json-null))))
+        (let arg (list Json operand))
+        (let marker (if direct #f (either (head (list-get-or arg 0 (json-null))) "share" "reborrow")))
+        (assign-root out (if marker (note out (front "malformed core expression" (child (json-array loc) i)))
+          (actual (copy-map (json-object env)) (list-get-or arg 0 (json-null)) (child (json-array loc) i)
+            (subpath (string-concat path "") i) out kind (list-get-or types j (json-null)))))
         (assign-root j (add j 1))
         (unit)))
     out))
@@ -486,9 +506,28 @@
     (facts (Map Json))) (Pair Json (Map Json))
   (begin
     (let op (items (lookup (copy-map (json-object env)) (prefix "o:" (atom (list-get-or row 1 (json-null)))))))
-    (if (is-zero (list-len op)) (reject facts (front "unknown effect operation" (child (json-array loc) 1)))
+    (if (is-zero (list-len op)) (reject facts (front (prefix "unknown effect operation " (text (json-array row) 1))
+        (child (json-array loc) 1)))
       (pair (list-get-or op 2 (json-null)) (arguments env row loc path facts (list Json)
           (items (list-get-or op 1 (json-null))) 2)))))
+
+(def answer-site () ((key String) (body Json) (span Json)) Json
+  (begin
+    (let row (items body))
+    (let loc (items span))
+    (let-mut found 0)
+    (let-mut i 1)
+    ;; A non-tail resume in a statement synthesizes a lambda over the
+    ;; rest of the block, located at the statement that split the block.
+    (drop (if (is (list-get-or row 0 (json-null)) "begin")
+      (for-each stmt (tail (json-array row))
+        (begin
+          (drop (if (if (is-zero found) (contains-resume (string-concat key "") stmt) #f)
+            (begin (assign-root found i) (unit)) (unit)))
+          (assign-root i (add i 1))
+          (unit)))
+      (unit)))
+    (if (is-zero found) (json-array loc) (child (json-array loc) found))))
 
 (def clause () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String)
     (facts (Map Json)) (answer Json)) (Map Json)
@@ -499,22 +538,26 @@
           (list-get-or result 0 (json-null)))))
     (let types (list-push (items (list-get-or op 1 (json-null))) cont-ty))
     (let args (items (list-get-or row 1 (json-null))))
-    (let-mut scope env)
+    (let-mut scope (close-scope env (json-array loc)))
     (let-mut out facts)
     (let-mut seen (map-empty Bool))
     (let-mut i 0)
     (let well-formed (if (size (json-array row) 3) (array-type (list-get-or row 1 (json-null))) #f))
     (let issue (if well-formed
-      (if (is-zero (list-len op)) (front "unknown effect operation" (child (json-array loc) 0))
+      (if (is-zero (list-len op)) (front (prefix "unknown effect operation " (text (json-array row) 0))
+        (child (json-array loc) 0))
         (if (lex-equal (list-len args) (list-len types)) (json-null)
-          (bad "wrong number of handler parameters" (json-array loc))))
+          (bad (string-join (list String "handler for " (text (json-array row) 0) " needs "
+            (format-u32 (list-len (items (list-get-or op 1 (json-null))))) " arguments and a continuation") "")
+            (json-array loc))))
       (front "malformed handler clause" (json-array loc))))
     (assign-root out (note out issue))
     (for-each arg-name (items (json-array args))
       (begin
         (let name (atom arg-name))
         (let valid (if (map-has seen name) #f (binder (string-concat name ""))))
-        (assign-root out (note out (invalid valid "invalid or duplicate handler binder"
+        (assign-root out (note out (invalid valid
+              (if (map-has seen name) "duplicate handler binder" "expected nonreserved binding name")
               (child (child (json-array loc) 1) i))))
         (assign-root seen (map-put seen (string-concat name "") #t))
         (assign-root scope (bind scope name "owned" (list-get-or types i (json-null))))
@@ -527,8 +570,12 @@
     (let control-issue (handler-check-with (atom (list-get-or args last (json-null)))
       (list-get-or row 2 (json-null)) (child (json-array loc) 2)
       (list-get-or result 0 (json-null)) (map-has scope "f:err")))
-    (expect-expr scope (list-get-or row 2 (json-null)) (child (json-array loc) 2)
-      (subpath (string-concat path "") 2) (note out control-issue) (list-get-or result 0 (json-null)))))
+    (let checked (infer scope (list-get-or row 2 (json-null)) (child (json-array loc) 2)
+      (subpath path 2) out))
+    (let at (answer-site (atom (list-get-or args last (json-null)))
+      (list-get-or row 2 (json-null)) (child (json-array loc) 2)))
+    (let typed (compare-type (field checked 1) (field checked 0) (list-get-or result 0 (json-null)) at))
+    (note typed control-issue)))
 
 (def handled () ((env (Map Json)) (row (List Json)) (loc (List Json)) (path String)
     (facts (Map Json))) (Pair Json (Map Json))
@@ -544,7 +591,8 @@
         (let arm (items entry))
         (let key (atom (list-get-or arm 0 (json-null))))
         (drop (if (map-has seen key)
-          (begin (assign-root out (note out (front "duplicate handler" (child (child (json-array loc) i) 0)))) (unit))
+          (begin (assign-root out (note out (front (prefix "duplicate handler for " (string-concat key ""))
+            (child (child (json-array loc) i) 0)))) (unit))
           (unit)))
         (assign-root seen (map-put seen key #t))
         (assign-root out (clause (copy-map (json-object env)) arm (items (child (json-array loc) i))
@@ -582,8 +630,7 @@
             "expected literal symbol" (child (json-array loc) 1))))
     (if (if (string-equal op "quote") one #f)
       (pair (json-string "Datum")
-        (note facts (invalid (valid-datum (list-get-or row 1 (json-null))) "invalid Datum literal"
-            (child (json-array loc) 1))))
+        (note facts (datum-issue (list-get-or row 1 (json-null)) (child (json-array loc) 1))))
     (if (if (string-equal op "pair") two #f)
       (begin
         (let left (infer (copy-map (json-object env)) (list-get-or row 1 (json-null))
@@ -610,7 +657,7 @@
     (if (known (string-concat op "") " list map-empty result-err err ") (container env row loc path facts op)
       (primitive-call env row loc path facts op)))))))))))))))))))))))
 
-(def infer () ((env (Map Json)) (term Json) (span Json) (path String) (facts (Map Json)))
+(def infer-step () ((env (Map Json)) (term Json) (span Json) (path String) (facts (Map Json)))
     (Pair Json (Map Json))
   (if (string-equal (json-kind term) "array")
     (expression env (items term) (items span) path facts)
@@ -620,3 +667,15 @@
       (if (string-equal (json-kind literal) "null")
         (value-at env (json-string s) span facts #f)
         (pair literal facts)))))
+
+;; Proof replay needs the original type at each expression, including
+;; operands whose implicit conversions leave no node in the syntax tree.
+(def infer () ((env (Map Json)) (term Json) (span Json) (path String) (facts (Map Json)))
+    (Pair Json (Map Json))
+  (if (map-has facts "#replay")
+    (begin
+      (let result (infer-step env term span (string-concat path "") facts))
+      (let ty (list Json (field result 0)))
+      (pair (list-get-or ty 0 (json-null))
+        (remember (field result 1) (string-concat "#type:" path) (list-get-or ty 0 (json-null)))))
+    (infer-step env term span path facts)))

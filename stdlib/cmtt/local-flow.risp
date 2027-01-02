@@ -5,7 +5,7 @@
 (import "syntax.risp" atom head items copy-map join-args tail)
 (import "locations.risp" child)
 (import "diagnostics.risp" front problem start-of number index-of)
-(import "local-types.risp" subpath copy-type formal-type formal-name mode bound-env either)
+(import "local-types.risp" subpath copy-type ground formal-type formal-name mode bound-env either)
 (import "local-ops.risp" op-inspects)
 (import "local-flow-analysis.risp" validate-flow)
 (export check-flow)
@@ -76,12 +76,6 @@
         (unit)))
     scope))
 
-(def ground () ((env (Map Json)) (ty Json)) Bool
-  (if (string-equal (json-kind ty) "array")
-    (list-fold (items ty) #t (lambda ((ok-so-far Bool) (part Json)) Bool
-      (if ok-so-far (ground (copy-map (json-object env)) part) #f)))
-    (if (map-has env (string-concat "t:" (atom ty))) #f #t)))
-
 (def first-use () ((events (List Json)) (id String)) Json
   (begin
     (let-mut found (json-null))
@@ -121,7 +115,7 @@
             (let control (string-equal (head (list-get-or binding 1 (json-null))) "Cont"))
             (let valid (if (string-equal role "owned") (ground (copy-map (json-object env)) k) #f))
             (let accesses
-              (if control (list Json (node "error" (problem "StaticError" "a closure cannot capture a continuation"
+              (if control (list Json (node "error" (problem "StaticError" "a closure cannot capture a continuation; tail-forward its owner instead"
                 (start-of (json-array loc)))))
               (if valid (read-owner (copy-map (json-object env)) (json-array loc) (json-array binding) #f)
                 (list Json (node "error"
@@ -411,7 +405,7 @@
             (assign-root env (map-put env (string-concat "v:" (string-concat key ""))
               (json-string (head (list-get-or defn 4 (json-null))))))
             (unit)) (unit)))
-        (if (string-equal key "err")
+        (if (if (string-equal key "err") (string-equal (atom (list-get-or defn 0 (json-null))) "def") #f)
           (begin (assign-root env (map-put env ":err" (json-bool #t))) (unit)) (unit))))
     (let scope (params env (list-get-or row 3 (json-null)) "3" #f))
     (validate-flow (walk scope (list-get-or row 5 (json-null)) (child site 5) "5" #f))))

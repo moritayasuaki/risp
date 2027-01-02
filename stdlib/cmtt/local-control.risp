@@ -6,7 +6,7 @@
 (import "locations.risp" child)
 (import "diagnostics.risp" first-error)
 (import "local-types.risp" binder bad either is missing formal-name formal-type)
-(export require-tail handler-check handler-check-with)
+(export require-tail counted-tail handler-check handler-check-with direct contains-resume)
 
 (def member () ((name String) (words String)) Bool
   (string-contains words (string-join (list String " " name " ") "")))
@@ -97,7 +97,6 @@
     (let end (lex-sub (list-len row) 1))
     (let-mut i 1)
     (let-mut done #f)
-    (let-mut early #f)
     (let-mut issue (json-null))
     (for-each x (tail (json-array row))
       (begin
@@ -108,7 +107,6 @@
             (let span (child (json-array loc) i))
             (let transfer (contains-resume (string-concat key "") (json-array stmt)))
             (let split (if handler transfer #f))
-            (assign-root early (if early #t (if (lex-equal i end) #f transfer)))
             (let shadows (if (member (string-concat op "") " let let-mut let-ok borrow ")
               (is (list-get-or stmt 1 (json-null)) (string-concat key "")) #f))
             (assign-root done (if (lex-equal i end) #t (if split #t (if shadows #t (string-equal op "let-ok")))))
@@ -122,11 +120,7 @@
                 (unit)) (unit)))))
         (assign-root i (add i 1))
         (unit)))
-    (if done
-      (if (if handler #f early)
-        (first-error issue (bad "resume and forwarding a continuation require tail position" (json-array loc)))
-        issue)
-      (required loc))))
+    (if done issue (required loc))))
 
 (def match-tail () ((key String) (row (List Json)) (loc (List Json))
     (handler Bool) (closed Bool) (err-fn Bool)) Json
@@ -178,6 +172,38 @@
     (let last (if (is-zero n) 0 (lex-sub n 1)))
     (if (string-equal (head (formal-type (list-get-or ps last (json-null)))) "Cont")
       (tail-check (formal-name (list-get-or ps last (json-null))) body site #f #f #f)
+      (json-null))))
+
+(def last-item () ((row (List Json))) Json
+  (list-get-or row (if (is-zero (list-len row)) 0 (lex-sub (list-len row) 1)) (json-null)))
+
+;; After each leaf has been verified as a transfer, count only those leaves.
+;; A greater total from expression inference means an extra transfer was
+;; hidden in a statement, operand, loop or branch condition.
+(def tail-count () ((tree Json)) U32
+  (begin
+    (let row (items tree))
+    (let op (atom (list-get-or row 0 (json-null))))
+    (if (string-equal op "if")
+      (add (tail-count (list-get-or row 2 (json-null))) (tail-count (list-get-or row 3 (json-null))))
+    (if (string-equal op "begin") (tail-count (last-item row))
+    (if (member op " match-datum match-ref match-result ")
+      (list-fold (tail (json-array (tail (json-array row)))) 0
+        (lambda ((total U32) (arm Json)) U32 (add total (tail-count (last-item (items arm))))))
+      1)))))
+
+(def counted-tail () ((params Json) (body Json) (site Json) (uses U32)) Json
+  (begin
+    (let ps (items params))
+    (if (string-equal (head (formal-type (last-item (items (json-array ps))))) "Cont")
+      (begin
+        (let row (items body))
+        (let loc (items site))
+        (let issue (require-tail (json-array ps) (json-array row) (json-array loc)))
+        (if (string-equal (json-kind issue) "null")
+          (if (lex-equal uses (tail-count (json-array row))) (json-null)
+            (bad "resume and forwarding a continuation require tail position" (json-array loc)))
+          issue))
       (json-null))))
 
 (def handler-check-with () ((key String) (rhs Json) (span Json) (answer Json) (err-fn Bool)) Json

@@ -1,0 +1,170 @@
+;; Verify a graph supplied as source text. Imports can never open a file,
+;; fetch a package, or inject an unchecked interface. The cache is local
+;; to one request and contains only exports of fully checked modules.
+(import "../../bootstrap/reader.risp" lex-equal)
+(import "syntax.risp" atom items copy-map)
+(import "reader.risp" core-read-spans core-read-error)
+(import "unit.risp" split-unit)
+(import "local-scope.risp" declaration-header)
+(import "local-ops.risp" literal-string)
+(import "restricted.risp" prepare-module)
+(import "diagnostics.risp" front during diagnostic number)
+(export check-modules)
+
+(def parent () ((path String)) String
+  (begin
+    (let parts (string-split path "/"))
+    (let-mut out (list String))
+    (let n (list-len parts))
+    (let-mut i 1)
+    (for-each part parts
+      (begin
+        (drop (if (lex-equal i n) (unit)
+          (begin (assign-root out (list-push out part)) (unit))))
+        (assign-root i (add i 1))
+        (unit)))
+    (string-join out "/")))
+
+(def first () ((path String)) String (list-get-or (string-split path "/") 0 ""))
+
+;; Names use slash-separated components, independent of the host OS.
+;; pkg/ keys identify sources the caller has already resolved.
+(def resolve () ((base String) (path String)) String
+  (begin
+    (let top (first (string-concat path "")))
+    (let absolute (if (string-equal top "pkg") #t (string-equal top "")))
+    (let start (if absolute "" (parent base)))
+    (let-mut current start)
+    (let-mut valid (if (string-equal top "") #f #t))
+    (for-each part (string-split path "/")
+      (begin
+        (drop (if (if (string-equal part "") #t (string-equal part ".")) (unit)
+          (if (string-equal part "..")
+            (begin
+              (assign-root valid (if (string-equal current "") #f valid))
+              (assign-root current (parent current)) (unit))
+            (begin
+              (assign-root current (if (string-equal current "") part
+                (string-join (list String current part) "/")))
+              (unit)))))
+        (unit)))
+    (if (if valid (string-equal (first (string-concat current "")) "std") #t) "" current)))
+
+(def located () ((file String) (report Json)) Json
+  (json-object (map-put (copy-map report) "file" (json-string file))))
+
+(def problem () ((path String) (src String) (site Json) (why String)) Json
+  (located path (diagnostic src (during "check" (front why site)))))
+
+;; An ordinary module may export views and effects. Staged modules
+;; publish their public definitions alone. Never export imported names.
+(def interface () ((image Json)) Json
+  (begin
+    (let data (copy-map image))
+    (let names (items (map-get-or data "exports" (map-get-or data "public" (json-null)))))
+    (let public (list-fold names (map-empty Bool) (lambda ((prev (Map Bool)) (key Json)) (Map Bool)
+      (map-put prev (atom key) #t))))
+    (let-mut out (list Json))
+    (for-each form (items (map-get-or data "residual" (json-null)))
+      (begin
+        (let row (items form))
+        (drop (if (map-has public (atom (list-get-or row 1 (json-null))))
+          (begin
+            (let decl (declaration-header row))
+            (assign-root out (list-push out decl)) (unit)) (unit)))
+        (unit)))
+    (json-array out)))
+
+(def dependency () ((sources (Map Json)) (path String) (stack (Map Json)) (known (Map Json))
+    (budget U32) (raw String) (child String) (site Json)) (Pair (Map Json) Json)
+  (if (map-has stack child)
+    (pair known (problem (string-concat path "") (atom (map-get-or sources path (json-null))) site
+      (string-concat "import cycle through " child)))
+  (if (if (string-equal child "") #t (if (map-has sources child) #f #t))
+    (pair known (problem (string-concat path "") (atom (map-get-or sources path (json-null))) site
+      (string-concat "missing supplied module " raw)))
+  (if (map-has known child) (pair known (json-null))
+    (visit sources child stack known budget)))))
+
+;; Use the same split unit for import discovery, template checking and
+;; final verification. A reader or checker error stays in its own source.
+(def visit () ((sources (Map Json)) (path String) (active (Map Json)) (cache (Map Json))
+    (budget U32)) (Pair (Map Json) Json)
+  (begin
+    (let source (atom (map-get-or sources path (json-null))))
+    (match-result (core-read-spans (string-concat source ""))
+      (ok parsed
+        (begin
+          (let parts (split-unit (field parsed 0) (field parsed 1)))
+          (let proofs (items (map-get-or parts "proofSpans" (json-null))))
+          (let linked (if (is-zero (map-len active)) #f (if (is-zero (list-len proofs)) #f #t)))
+          (if linked
+            (pair cache (problem path source (list-get-or proofs 0 (json-null))
+              "inline LF cannot accompany import or export"))
+            (check-imports sources path source parts active cache budget))))
+      (err why
+        (pair cache (located path (diagnostic (string-concat source "")
+          (during "read" (core-read-error source why)))))))))
+
+(def check-imports () ((sources (Map Json)) (path String) (source String) (parts (Map Json))
+    (active (Map Json)) (cache (Map Json)) (budget U32)) (Pair (Map Json) Json)
+  (begin
+    (let stack (map-put active (string-concat path "") (json-null)))
+    (let spans (items (map-get-or parts "importSpans" (json-null))))
+    (let-mut known cache)
+    (let-mut modules (map-empty Json))
+    (let-mut issue (json-null))
+    (let-mut i 0)
+    (for-each form (items (map-get-or parts "imports" (json-null)))
+      (begin
+        (let row (items form))
+        (drop (if (string-equal (json-kind issue) "null")
+          (match-result (literal-string (atom (list-get-or row 1 (json-null))))
+            (ok raw
+              (if (string-equal (first (string-concat raw "")) "std") (unit)
+                (begin
+                  (let child (resolve (string-concat path "") (string-concat raw "")))
+                  (let dep (dependency (copy-map (json-object sources)) (string-concat path "")
+                    (copy-map (json-object stack)) known budget (string-concat raw "") (string-concat child "")
+                    (list-get-or spans i (json-null))))
+                  (assign-root known (field dep 0))
+                  (assign-root issue (field dep 1))
+                  (let binding (list Json (json-string (string-concat child ""))
+                      (map-get-or known child (json-null))))
+                  (assign-root modules (map-put modules raw (json-array binding)))
+                  (unit))))
+            (err _ (begin
+              (assign-root issue (problem (string-concat path "") (string-concat source "")
+                (list-get-or spans i (json-null)) "expected quoted import path"))
+              (unit))))
+          (unit)))
+        (assign-root i (add i 1))
+        (unit)))
+    (if (string-equal (json-kind issue) "null")
+      (begin
+        (let report (copy-map (prepare-module (string-concat source "") parts budget modules)))
+        (if (map-has report "program")
+          (pair (map-put known path (interface (map-get-or report "program" (json-null)))) (json-null))
+          (pair known (located path (diagnostic source (json-object report))))))
+      (pair known issue))))
+
+;; Return a verdict only. A checked source graph is not a flat residual
+;; and must never be passed to a host loader that could resolve it anew.
+(def check-modules () ((entry String) (files (Map String)) (budget U32)) Json
+  (begin
+    (let-mut sources (map-empty Json))
+    (for-each key (map-keys files)
+      (begin
+        (let source (map-get-or files (string-concat key "") ""))
+        (assign-root sources (map-put sources key (json-string source)))
+        (unit)))
+    (let file (resolve "" (string-concat entry "")))
+    (let issue (if (if (string-equal file "") #f (map-has sources file))
+      (begin
+        (let done (visit sources file (map-empty Json) (map-empty Json) budget))
+        (field done 1))
+      (problem entry "" (json-null) "missing supplied entry module")))
+    (let report (if (string-equal (json-kind issue) "null")
+      (map-put (map-put (map-empty Json) "version" (number 1)) "ok" (json-bool #t))
+      (copy-map issue)))
+    (json-object (map-put report "checker" (json-string "risp-restricted")))))

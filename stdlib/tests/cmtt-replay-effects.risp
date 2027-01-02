@@ -1,0 +1,46 @@
+;; The selected branch always returns 42. The static operation row must
+;; still account for callbacks invoked in the other branch.
+(import "cmtt-parity.risp" compare-all)
+
+(def program () ((body String)) String
+  (string-join (list String
+    "(effect E (ask () U32)) (def f () ((x U32)) U32 (if #t 42 "
+    body ")) (lf (theorem t (Returns (core f) 41 42) (by-run f 41 100)))") ""))
+
+(def test-callback-substitution () () (Result Unit)
+  (compare-all (list String
+    (program "(begin (let g (lambda ((a (Fn () U32))) U32 (invoke a))) (invoke g (lambda () U32 (perform E.ask))))")
+    (program "(begin (let g (lambda ((a (Fn () U32))) U32 0)) (invoke g (lambda () U32 (perform E.ask))))")
+    (program "(begin (let g (lambda ((a (Fn () U32))) (Fn () U32) a)) (invoke (invoke g (lambda () U32 (perform E.ask)))))")
+    (program "(begin (for-each fn (list (Fn () U32) (lambda () U32 (perform E.ask))) (begin (drop (invoke fn)) (unit))) 0)")
+    (program "(begin (for-each fn (list (Fn () U32) (lambda () U32 (perform E.ask))) (unit)) 0)"))))
+
+(def test-callback-collections () () (Result Unit)
+  (compare-all (list String
+    (program "(begin (let gs (list-map (list (Fn () U32) (lambda () U32 (perform E.ask))) (lambda ((g (Fn () U32))) (Fn () U32) (lambda () U32 42)))) (invoke (list-get-or gs 0 (lambda () U32 0))))")
+    (program "(begin (let gs (list-map (list (Fn () U32) (lambda () U32 (perform E.ask))) (lambda ((g (Fn () U32))) (Fn () U32) g))) (invoke (list-get-or gs 0 (lambda () U32 0))))")
+    (program "(begin (let g (lambda () U32 (perform E.ask))) (invoke (list-fold (list (Fn () U32) g) (lambda () U32 0) (lambda ((a (Fn () U32)) (item (Fn () U32))) (Fn () U32) a))))")
+    (program "(begin (let g (lambda () U32 (perform E.ask))) (invoke (list-fold (list (Fn () U32) g) (lambda () U32 0) (lambda ((a (Fn () U32)) (item (Fn () U32))) (Fn () U32) item))))"))))
+
+(def test-callback-mutations () () (Result Unit)
+  (compare-all (list String
+    (program "(begin (let-mut g (lambda () U32 42)) (assign-root g (lambda () U32 (perform E.ask))) (invoke g))")
+    (program "(begin (let-mut g (lambda () U32 42)) (assign-root g (lambda () U32 (perform E.ask))) 0)")
+    (program "(begin (let-mut g (lambda () U32 42)) (for-each i (list U32 1) (begin (assign-root g (lambda () U32 (perform E.ask))) (unit))) (invoke g))")
+    (program "(begin (let-mut g (lambda () U32 42)) (for-each i (list U32 1) (begin (assign-root g (lambda () U32 0)) (unit))) (invoke g))")
+    (program "(begin (let-mut pair1 (pair (lambda () U32 42) 0)) (replace-place (field pair1 0) (lambda () U32 (perform E.ask))) (invoke (field pair1 0)))")
+    (program "(begin (let-mut g (lambda () U32 42)) (let n (invoke g)) (assign-root g (lambda () U32 (perform E.ask))) n)")
+    (program "(begin (let-mut g (lambda () U32 42)) (drop (if #t (begin (assign-root g (lambda () U32 (perform E.ask))) 1) 2)) (invoke g))")
+    (program "(begin (let-mut g (lambda () U32 42)) (for-each i (list U32 1) (begin (drop (invoke g)) (assign-root g (lambda () U32 (perform E.ask))) (unit))) 0)")
+    (program "(begin (let-mut g (lambda () U32 42)) (for-each i (list (Fn () U32) (lambda () U32 (perform E.ask))) (begin (assign-root g i) (unit))) (invoke g))")
+    (program "(begin (let-mut g (lambda () U32 42)) (borrow r unique g) (write-ref r (lambda () U32 (perform E.ask))) (invoke (load r)))"))))
+
+;; Same indirect call, with and without a genuine capture. Native uses
+;; the module's address-taken set when no closure captures a value.
+(def test-captured-callback-cells () () (Result Unit)
+  (compare-all (list String
+    (program "(begin (let-mut a (lambda () U32 1)) (assign-root a (lambda () U32 1)) (drop (lambda () U32 (perform E.ask))) (invoke a))")
+    (program "(begin (let-mut a (lambda () U32 1)) (assign-root a (lambda () U32 (perform E.ask))) (drop (lambda () U32 x)) (invoke a))")
+    (program "(begin (let-mut a (lambda () U32 1)) (assign-root a (lambda () U32 1)) (drop (lambda () U32 (perform E.ask))) (drop (lambda () U32 x)) (invoke a))")
+    (program "(begin (let-mut a (lambda () U32 1)) (assign-root a (lambda () U32 1)) (drop (lambda () U32 (perform E.ask))) (drop (lambda ((x U32)) U32 x)) (invoke a))")
+    (program "(begin (let-mut a (lambda () U32 1)) (assign-root a (lambda () U32 1)) (drop (lambda () U32 (perform E.ask))) (drop (quote (lambda () U32 x))) (invoke a))"))))
